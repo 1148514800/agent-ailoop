@@ -83,7 +83,10 @@ async function fixture(t: TestContext) {
   `);
   await writeFile(join(bin, "test-agent.cmd"), '@ECHO off\r\nnode "%~dp0\\agent-fixture.cjs" %*\r\n');
   await writeFile(join(bin, "agent-fixture.cjs"), `
-    process.stdout.write("模拟执行 " + process.cwd() + " " + process.argv[2]);
+    const expected = "检查中文目录";
+    if (!process.argv[2]?.includes(expected)) throw new Error("missing Unicode prompt: " + process.argv[2]);
+    // The Hub summary uses the first line of a multiline response.
+    process.stdout.write("模拟执行 " + process.cwd() + " " + expected);
   `);
   const path = [bin, join(process.env.SystemRoot!, "System32")].join(delimiter);
   const env = { ...process.env, LOCALAPPDATA: local, APPDATA: appdata, PATH: path, npm_config_prefix: "",
