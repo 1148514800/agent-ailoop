@@ -25,6 +25,8 @@ export function LocalAgents({ act }: { act: Act }) {
         <div><strong>{item.name}</strong>
           {item.program && <small className="local-agent-path">{item.program} · {item.version ?? "版本未知"}</small>}
           {item.registered.length > 0 && <small>已注册 {item.registered.join("、")}</small>}
+          {item.reason && <small>{item.reason}</small>}
+          {item.capabilities.length > 0 && <small>已确认 CLI 选项 {item.capabilities.join("、")}</small>}
           {item.program && <small>{item.executionVerified ? "已有成功执行记录" : "真实任务待验证"}</small>}
         </div>
         <Badge tone={item.adapter ? "green" : "neutral"}>

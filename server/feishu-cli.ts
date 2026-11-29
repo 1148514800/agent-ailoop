@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
+import { isAbsolute } from "node:path";
 import type { Readable } from "node:stream";
-import { commandLine } from "../agent-autoloop/host/command.ts";
+import { commandLine, findOnPath } from "../agent-autoloop/host/command.ts";
 import { openId } from "./feishu-config.ts";
 
 const eventKey = "im.message.receive_v1";
@@ -45,8 +46,17 @@ export class FeishuCliError extends Error {
   }
 }
 
+function feishuCommand(program: string, args: string[]) {
+  if (process.platform === "win32" && !isAbsolute(program)) {
+    const found = findOnPath(program, [".exe", ".cmd", ".ps1"]);
+    if (!found) throw new FeishuCliError("missing");
+    return commandLine([found, ...args]);
+  }
+  return commandLine([program, ...args]);
+}
+
 export async function consumeFeishu(program: string, signal: AbortSignal, ready: () => void, receive: (message: FeishuMessage) => Promise<void>) {
-  const [file, args] = commandLine([program, "event", "consume", eventKey, "--as", "bot"]);
+  const [file, args] = feishuCommand(program, ["event", "consume", eventKey, "--as", "bot"]);
   if (signal.aborted) return;
   const child = spawn(file, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   let missing = false, listening = false, auth = false;
@@ -88,7 +98,7 @@ export async function consumeFeishu(program: string, signal: AbortSignal, ready:
 }
 
 export async function replyFeishu(program: string, id: string, text: string, uuid: string, signal: AbortSignal) {
-  const [file, args] = commandLine([program, "im", "+messages-reply", "--message-id", id, "--as", "bot", "--idempotency-key", uuid, "--text", "-"]);
+  const [file, args] = feishuCommand(program, ["im", "+messages-reply", "--message-id", id, "--as", "bot", "--idempotency-key", uuid, "--text", "-"]);
   return new Promise<void>((resolve, reject) => {
     const child = execFile(file, args, { timeout: 20_000, maxBuffer: 128 * 1024, signal, encoding: "utf8", windowsHide: true }, (error, stdout) => {
       try {

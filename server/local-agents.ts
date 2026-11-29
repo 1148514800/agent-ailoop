@@ -39,7 +39,7 @@ async function executable(kind: LocalAgentKind) {
 
 async function inspect(kind: LocalAgentKind, signal: AbortSignal) {
   const program = await executable(kind);
-  if (!program) return { kind, name: names[kind], program, version: null, adapter: false };
+  if (!program) return { kind, name: names[kind], program, version: null, adapter: false, capabilities: [], reason: "未找到 CLI。请安装后重新扫描。" };
   const call = async (args: string[]) => {
     const [command, argv] = (await import("../agent-autoloop/host/command.ts")).commandLine([program, ...args]);
     const { stdout } = await run(command, argv, { cwd: homedir(), signal, timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true });
@@ -49,7 +49,11 @@ async function inspect(kind: LocalAgentKind, signal: AbortSignal) {
   const help = await call(kind === "dsh" ? ["headless", "--help"] : kind === "codex" ? ["exec", "--help"] : ["--help"]).catch(() => "");
   const expected = kind === "dsh" ? ["--json", "--approval-policy", "--permission-mode", "--session-id"]
     : kind === "codex" ? ["--json", "--model", "--sandbox"] : ["--print", "--output-format", "--permission-mode", "--model"];
-  return { kind, name: names[kind], program, version, adapter: !!version && expected.every((flag) => help.includes(flag)) };
+  const capabilities = expected.filter((flag) => help.includes(flag));
+  const adapter = !!version && capabilities.length === expected.length;
+  const reason = !version ? "CLI 无法启动或未返回版本。请检查安装及脚本执行权限。"
+    : adapter ? null : "CLI 缺少适配器所需选项。请检查版本及帮助输出。";
+  return { kind, name: names[kind], program, version, adapter, capabilities, reason };
 }
 
 export async function scanAgents(rules: Rules, workerName: string | undefined, signal: AbortSignal, verified: ReadonlySet<string>) {

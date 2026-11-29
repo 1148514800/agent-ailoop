@@ -1,3 +1,4 @@
+import { consoleIdentityHeader } from "./console-identity.ts";
 import { routerChain, routerHistory } from "./router-history.ts";
 import type { Fact } from "../shared/types.ts";
 import type { FeishuChatStatus } from "../shared/types.ts";
@@ -135,6 +136,7 @@ export function createConsole(options: {
   loadHub(): Promise<Hub>; router?: RouterHandler;
   pickFolder?: typeof pickProjectFolder;
   feishuStatus?: () => FeishuChatStatus;
+  instance?: string;
   frontend?(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
 }) {
   const sessions = new Map<string, Session>();
@@ -167,7 +169,10 @@ export function createConsole(options: {
       const session = sessions.get(id);
       if (session && session.until <= now) remove(id);
       if (url.pathname === "/api/session" && !url.search) {
-        if (req.method === "HEAD") return void res.writeHead(204).end();
+        if (req.method === "HEAD") {
+          if (options.instance) res.setHeader(consoleIdentityHeader, options.instance);
+          return void res.writeHead(204).end();
+        }
         if (req.method === "GET") {
           if (session && sessions.has(id)) return json(res, 200, { csrf: session.csrf });
           for (const [old, entry] of sessions) if (entry.until <= now) remove(old);

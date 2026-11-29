@@ -32,6 +32,7 @@ export type LocalAgentKind = "codex" | "dsh" | "claude";
 export type AgentScan = { workers: string[]; agents: {
   kind: LocalAgentKind; name: string; program: string | null; version: string | null;
   adapter: boolean; registered: string[]; executionVerified: boolean;
+  capabilities: string[]; reason: string | null;
 }[] };
 export const TASK_TYPES = ["coding", "research", "operation", "general"] as const;
 export const TOOL_CAPABILITIES = ["browser_use", "desktop_use"] as const;

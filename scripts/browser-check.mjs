@@ -96,7 +96,7 @@ async function openConsole(page, address) {
 }
 const capture = async (page, name) => {
   const representative = /^(router-(?:light-.+|dark-.+|mobile(?:-nav|-chain)?|history|approval|continued|chain-done|archived))$/;
-  if (shot && representative.test(name)) await page.screenshot({ path: join(screenshots, "v0.4.5-" + name + ".png"), fullPage: true, animations: "disabled" });
+  if (shot && (representative.test(name) || name === "router-full-result")) await page.screenshot({ path: join(screenshots, "v0.4.6-" + name + ".png"), fullPage: true, animations: "disabled" });
 };
 const noOverflow = async (page) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
@@ -509,7 +509,8 @@ try {
   await removeProject.getByRole("alert").getByText(/1 个未完成任务/).waitFor();
   const job = (await hub.claimRouter()).job;
   assert.equal(job.rule.cwd, absoluteDirectory);
-  await hub.finish(job, { outcome: "done", summary: "网页项目执行完成。" });
+  await hub.finish(job, { outcome: "done", summary: "网页项目执行完成。",
+    detail: "## 检查报告\n\n| 检查项 | 结果 |\n| --- | --- |\n| 测试入口 | npm test |\n\n完整结果末行。" });
   await removeProject.getByRole("button", { name: "确认移除" }).click();
   await removeProject.waitFor({ state: "detached" });
   await newTask();
@@ -518,6 +519,10 @@ try {
   await rail.getByText("历史项目", { exact: true }).click();
   await rail.getByRole("link", { name: /检查网页添加的项目/ }).click();
   await routerPanel.getByText(/历史项目（已移除或目录已变更）/).waitFor();
+  await routerPanel.getByRole("heading", { name: "检查报告" }).waitFor();
+  await routerPanel.getByRole("cell", { name: "npm test" }).waitFor();
+  await routerPanel.getByText("完整结果末行。", { exact: true }).waitFor();
+  await capture(page, "router-full-result");
   assert.equal(await historyTarget.inputValue(), "");
   await taskInput.fill("确认选择前不能提交");
   assert.equal(await taskButton.isDisabled(), true);
