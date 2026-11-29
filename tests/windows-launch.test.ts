@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import type { RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -52,6 +52,10 @@ async function fixture(t: TestContext) {
   const url = (port: number) => "http://127.0.0.1:" + port;
   const logfileRoot = join(local, "Agent Autoloop", "Logs");
   for (const dir of [workspace, home, bin, local]) await mkdir(dir, { recursive: true });
+  // The launcher puts the selected Node directory first to prefer its bundled npm.
+  // Keep the fixture's node.exe and npm shim together so CI never installs real dependencies.
+  const node = join(bin, "node.exe");
+  await link(process.execPath, node).catch(() => copyFile(process.execPath, node));
   for (const item of ["scripts", "server", "shared", "src", "public", "package.json", "package-lock.json", "index.html",
     "tsconfig.json", "启动控制台.bat", "agent-autoloop/bin", "agent-autoloop/cli", "agent-autoloop/host", "agent-autoloop/kernel",
     "agent-autoloop/worker", "agent-autoloop/protocol", "agent-autoloop/plugins"]) {
@@ -80,7 +84,7 @@ async function fixture(t: TestContext) {
   await writeFile(join(bin, "agent-fixture.cjs"), `
     process.stdout.write("模拟执行 " + process.cwd() + " " + process.argv[2]);
   `);
-  const path = [bin, dirname(process.execPath), join(process.env.SystemRoot!, "System32")].join(delimiter);
+  const path = [bin, join(process.env.SystemRoot!, "System32")].join(delimiter);
   const env = { ...process.env, LOCALAPPDATA: local, APPDATA: appdata, PATH: path, npm_config_prefix: "",
     AUTOLOOP_ROUTER_ENABLED: "false", AGENT_AUTOLOOP_HOME: home, AGENT_AUTOLOOP_RULES: join(home, "rules.json"),
     AUTOLOOP_CONSOLE_PORT: String(webPort), AUTOLOOP_HUB_URL: "", AUTOLOOP_OPEN_BROWSER: "0" };
