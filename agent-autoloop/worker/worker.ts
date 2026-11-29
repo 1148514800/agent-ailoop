@@ -80,6 +80,12 @@ export type WorkerOptions = {
   unreachable?: string[];
   wait?: number;
   now?: () => number;
+  executionPolicy?: {
+    launch(job: Job, resume: string | null): Pick<Turn, "program">;
+    allowsAdapter(use: string): boolean;
+    paused(): boolean;
+    remember(job: Job, session: string): void;
+  };
 };
 
 function save(entry: Entry) {
@@ -189,6 +195,7 @@ export function createWorker({
   unreachable,
   wait = WAIT,
   now = Date.now,
+  executionPolicy,
 }: WorkerOptions) {
   let claim = randomUUID();
   let unreachableSince: number | null = null;
@@ -215,6 +222,7 @@ export function createWorker({
 
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string) {
+    const local = executionPolicy?.launch(entry.job, entry.resume);
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -237,12 +245,24 @@ export function createWorker({
       access: agent.access as Turn["access"],
       command: agent.command,
       program: agent.program,
+      ...local,
       contextFile: path.join(entry.dir, "context.json"),
       folder: entry.dir,
+      remote: !!executionPolicy,
     };
     if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
     const argv = adapter.command(turn);
-    const env = { ...agentEnvironment(entry), ...adapter.environment?.(turn) };
+    const baseEnv = agentEnvironment(entry);
+    const env = {
+      ...(executionPolicy
+        ? Object.fromEntries(
+            Object.entries(baseEnv).filter(([key]) =>
+              /^(HOME|USER|LOGNAME|PATH|TMPDIR|LANG|LC_[A-Z_]+|AGENT_AUTOLOOP_CONTEXT)$/.test(key),
+            ),
+          )
+        : baseEnv),
+      ...adapter.environment?.(turn),
+    };
     const { out, err, exit, command } = files(entry);
     if (process.platform === "win32") {
       writeFileSync(command, JSON.stringify({ argv, cwd, exit }), { mode: 0o600 });
@@ -294,7 +314,9 @@ export function createWorker({
       ":",
     ].join("\n");
     // The login shell gives it the PATH and sign-in its owner has in a terminal; launchd and systemd give neither.
-    const login = [process.env.SHELL ?? "/bin/sh", "-lc", 'exec /bin/sh "$AGENT_AUTOLOOP_COMMAND"'];
+    const login = executionPolicy
+      ? ["/bin/sh", command]
+      : [process.env.SHELL ?? "/bin/sh", "-lc", 'exec /bin/sh "$AGENT_AUTOLOOP_COMMAND"'];
     const child = spawn("/bin/sh", ["-c", script, marker(entry), out, err, exit, ...login], {
       cwd,
       env: { ...env, AGENT_AUTOLOOP_COMMAND: command },
@@ -309,11 +331,32 @@ export function createWorker({
   }
 
   function endWith(entry: Entry, result: Result) {
+    if (result.session) executionPolicy?.remember(entry.job, result.session);
+    if (executionPolicy && result.outcome === "failed") {
+      const summary = "远程执行未确认成功，请核对本机状态。";
+      result = {
+        outcome: "nothing",
+        summary,
+        session: result.session,
+        usage: result.usage,
+        notice: [
+          {
+            title: summary,
+            text: entry.turn ? "本轮可能已修改工程，需人工核对后再提交。" : (result.error ?? "启动前检查未通过。"),
+          },
+        ],
+      };
+    }
     entry.result = result;
     save(entry);
   }
 
-  async function start(job: Job) {
+  function checkedAdapter(use: string) {
+    if (executionPolicy && !executionPolicy.allowsAdapter(use)) throw new Error("Mac 未启用该远程 Agent 适配器");
+    return adapterFor(use);
+  }
+
+  async function start(job: Job, cancelled = false) {
     const dir = path.join(RUNS, `${job.run}-${job.attempt}`);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const entry: Entry = {
@@ -331,9 +374,11 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
+    if (cancelled || executionPolicy?.paused())
+      return endWith(entry, { outcome: "cancelled", summary: "本轮启动前已取消" });
     try {
       writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
-      const adapter = await adapterFor(job.agent.use);
+      const adapter = await checkedAdapter(job.agent.use);
       entry.prompt = promptFor(job, path.join(dir, "context.json"));
       save(entry);
       launch(entry, adapter, entry.prompt);
@@ -406,7 +451,7 @@ export function createWorker({
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
-      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
+      if (!executionPolicy && entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
         log(`run ${entry.run}: couldn't go on in ${entry.resume} (${error}); starting a new session`);
         entry.triedFresh = true;
         entry.resume = null;
@@ -429,7 +474,7 @@ export function createWorker({
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
     if (!problem) return endWith(entry, result);
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
-    if (entry.repairs < REPAIRS && seen.session) {
+    if (!executionPolicy && entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
       entry.repairs += 1;
       entry.resume = seen.session;
@@ -448,7 +493,7 @@ export function createWorker({
     if (entry.result) return;
     let adapter: Adapter;
     try {
-      adapter = await adapterFor(entry.job.agent.use);
+      adapter = await checkedAdapter(entry.job.agent.use);
     } catch (error) {
       return endWith(entry, { outcome: "failed", error: String((error as Error).message).slice(0, 500) });
     }
@@ -465,6 +510,11 @@ export function createWorker({
       }
     }
     const { exit } = files(entry);
+    if (executionPolicy && !entry.pid && !existsSync(exit)) {
+      // A crash between spawn and persisting the PID leaves no proof that the process stopped.
+      sayOnce(`run ${entry.run}: 进程标识未持久化，保留轮次供人工确认`);
+      return;
+    }
     const exitCode = () => (existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     if (entry.stopping !== undefined) {
       const going = await groupAlive(entry);
@@ -477,6 +527,7 @@ export function createWorker({
         // The forced kill is the last thing that can be done to it, and whether it worked can't be seen.
         if (!overdue) return;
         signal(entry, "SIGKILL");
+        if (executionPolicy && entry.why === "cancel") return;
         // A turn that was over, or a timeout, ends on what it said: `failed` there is tried again, redoing work done.
         if (entry.why !== "cancel") return conclude(entry, adapter, exitCode());
         // Reporting `cancelled` would release the item while a process may still be in it, which the protocol forbids
@@ -488,10 +539,16 @@ export function createWorker({
       }
       return conclude(entry, adapter, exitCode());
     }
-    if (existsSync(exit)) return conclude(entry, adapter, exitCode());
+    if (existsSync(exit)) {
+      if (executionPolicy && (await groupAlive(entry)) !== false) return stop(entry, "finished");
+      return conclude(entry, adapter, exitCode());
+    }
     // The shell can publish its exit between the first file check and ps returning.
     const looking = await alive(entry);
-    if (looking === false) return conclude(entry, adapter, exitCode());
+    if (looking === false) {
+      if (executionPolicy && (await groupAlive(entry)) !== false) return stop(entry, "finished");
+      return conclude(entry, adapter, exitCode());
+    }
     // Unable to look, the run counts as still going, so its timeout and its finished turn still end it.
     if (looking === null && !blind) log(`couldn't inspect processes; runs count as going until they end or time out`);
     blind = looking === null;
@@ -504,6 +561,7 @@ export function createWorker({
     const session = seen.session ?? madeUp(entry, adapter, seen);
     if (session && session !== entry.told) {
       try {
+        if (seen.session) executionPolicy?.remember(entry.job, session);
         await hub.started(entry.run, entry.token, { session, ...(adapter.link && { link: adapter.link(session) }) });
         entry.told = session;
         save(entry);
@@ -590,6 +648,12 @@ export function createWorker({
       tidied = now();
       tidy(tidied);
     }
+    if (executionPolicy?.paused())
+      await eachEntry(async (entry) => {
+        if (entry.result) return;
+        if (!entry.turn) endWith(entry, { outcome: "cancelled", summary: "Mac 已停止接单，本轮未启动" });
+        else stop(entry, "cancel");
+      });
     await eachEntry(check);
     await eachEntry(settle);
     const held = entries();
@@ -599,8 +663,8 @@ export function createWorker({
         claim,
         wait: held.length ? 1 : wait,
         running: held.map((entry) => entry.run),
-        capacity: held.length < capacity,
-        providers: true,
+        capacity: held.length < capacity && !executionPolicy?.paused(),
+        providers: !executionPolicy,
       });
       for (const id of answer?.cancel ?? []) {
         const entry = held.find((entry) => entry.run === id);
@@ -608,7 +672,9 @@ export function createWorker({
       }
       if (answer?.job) {
         claim = randomUUID();
-        await start(answer.job);
+        if (!held.some((entry) => entry.run === answer.job!.run)) {
+          await start(answer.job, answer.cancel?.includes(answer.job.run));
+        }
       }
     } catch (error) {
       log(`couldn't reach the hub: ${error}`);

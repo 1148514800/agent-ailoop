@@ -106,9 +106,11 @@ export function planManagement(deps: {
   validate(rules: Rules, id: string, source: string): Promise<string>;
   confirm(hub: Hub, rules: Rules, file: string, raw: string): Promise<void>;
   secrets(hub: Hub): Promise<string[]>;
+  validateVariant?(rules: Rules, project: string, rule: Rule): void;
 }) {
   async function changePlan(body: Record<string, unknown>, signal: AbortSignal) {
     const { id, name, agentId, model, effort, tasks, complexity, projects, enabled, priority, provider } = body;
+    if (provider !== undefined && deps.validateVariant) throw new RouterError(409, "远程 DSH 使用 Mac 上的默认供应商配置。");
     if (Object.keys(body).length !== (provider === undefined ? 10 : 11) || typeof id !== "string" || (id && !uuid.test(id)) ||
         typeof name !== "string" || !name.trim() || name.length > 80 || !name.isWellFormed() || /[\x00-\x1f\x7f]/.test(name) ||
         typeof agentId !== "string" || typeof model !== "string" || (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
@@ -171,6 +173,7 @@ export function planManagement(deps: {
         const base = rules.rules.find((rule) => rule.name === ruleName(project))!;
         if (!eventRule(base)) throw new RouterError(409, "项目规则不是事件规则。");
         const candidate = variant(base, plan, rules, project);
+        deps.validateVariant?.(rules, project, candidate);
         const prior = rules.rules.find((rule) => rule.name === candidate.name);
         if (overlaps(rules, candidate) || (prior && JSON.stringify(prior) !== JSON.stringify(candidate))) {
           throw new RouterError(409, "方案规则与现有规则冲突。");

@@ -222,3 +222,12 @@ npm run test:browser -- --screenshots
 - 时间线展示中台日志。CLI 或模型服务未回传实际采用的模型和思考强度，控制台显示已确认的配置。
 - 外部定时任务只展示计划。中台规则的暂停、运行和补跑操作只针对中台可控制的规则。
 - 上游版本较旧时，可能缺少用量、规则控制或其他扩展字段。浏览器验收在 macOS 上执行，Windows 与 Linux 的本地启动流程尚未实机验证。
+
+## v0.5 Remote Execution
+
+服务器运行 Console、AI Router 与 Hub，Mac Worker 主动领取任务。设备、项目和 Agent 由管理员登记，工作目录、CLI 和访问权限由 Mac 本机授权。
+
+- [架构](docs/V0.5_ARCHITECTURE.md)
+- [部署、升级与恢复](docs/V0.5_DEPLOYMENT.md)
+- [安全边界](docs/V0.5_SECURITY.md)
+- [验收报告](docs/V0.5_REPORT.md)

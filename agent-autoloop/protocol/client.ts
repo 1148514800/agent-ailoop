@@ -17,6 +17,7 @@ export function hubClient(url: string, key: string) {
   ) {
     const response = await fetch(base + path, {
       method,
+      redirect: "error",
       headers: { authorization: `Bearer ${token}`, ...(body !== undefined && { "content-type": "application/json" }) },
       ...(body !== undefined && { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(timeout * 1000),

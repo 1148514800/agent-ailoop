@@ -1,6 +1,8 @@
 // Codex: the user's own, installed and signed in by them. A run is a `codex exec` in the background; its thread is kept
 // on disk, so a retry or an answer can go on in it, and the link opens it in the app.
 import { execFileSync } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { commandLine, powershell, psQuote } from "../../host/command.ts";
 import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
 
@@ -9,6 +11,66 @@ export const IN_THE_APP = [
   "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
   "/Applications/Codex.app/Contents/Resources/codex",
 ];
+
+export function macPythonRuntime() {
+  if (process.platform !== "darwin") return undefined;
+  const versions = "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions";
+  try {
+    const runtime = realpathSync(join(versions, "Current"));
+    if (dirname(runtime) !== versions) return undefined;
+    const python = realpathSync(join(runtime, "bin", "python3"));
+    if (dirname(python) !== join(runtime, "bin")) return undefined;
+    const directory = statSync(runtime);
+    const executable = statSync(python);
+    if (!directory.isDirectory() || !executable.isFile()) return undefined;
+    if ([directory, executable].some(({ uid, mode }) => uid !== 0 || (mode & 0o022) !== 0)) return undefined;
+    return runtime;
+  } catch {
+    return undefined;
+  }
+}
+
+export function remotePermissions(cwd: string, contextFile: string, access: "read" | "edit") {
+  const python = macPythonRuntime();
+  // Explicit paths cover aliases into the writable macOS data volume as well as its usual mount points.
+  const filesystem = Object.fromEntries([
+    ...[
+      ":root",
+      "/Users",
+      "/private",
+      "/Volumes",
+      "/Network",
+      "/Applications",
+      "/Library",
+      "/opt",
+      "/System/Volumes/Data",
+    ].map((path) => [path, "deny"]),
+    [":minimal", "read"],
+    [cwd, access === "edit" ? "write" : "read"],
+    [contextFile, "read"],
+    ...(python ? [[python, "read"]] : []),
+  ]);
+  const rules = Object.entries(filesystem).map(
+    ([path, permission]) => `${JSON.stringify(path)}=${JSON.stringify(permission)}`,
+  );
+  return [
+    "-c",
+    'default_permissions="ailoop-remote"',
+    "-c",
+    `permissions.ailoop-remote.filesystem={${rules.join(",")}}`,
+    "-c",
+    "permissions.ailoop-remote.network.enabled=false",
+    // /usr/bin/python3 is an xcode-select shim. Use the read-only framework directly and keep path_helper from moving it behind the shim.
+    ...(python
+      ? [
+          "-c",
+          "allow_login_shell=false",
+          "-c",
+          `shell_environment_policy.set.PATH=${JSON.stringify(`${join(python, "bin")}:${process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`)}`,
+        ]
+      : []),
+  ];
+}
 
 export default {
   command: (turn) => {
@@ -28,13 +90,24 @@ export default {
       ...(turn.resume ? ["resume"] : []),
       "--json",
       "--skip-git-repo-check",
+      ...(turn.remote
+        ? [
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--strict-config",
+            ...remotePermissions(turn.cwd, turn.contextFile, turn.access === "edit" ? "edit" : "read"),
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            'web_search="disabled"',
+          ]
+        : []),
       ...(turn.model ? ["-m", turn.model] : []),
       ...(turn.effort ? ["-c", `model_reasoning_effort="${turn.effort}"`] : []),
       // Unset, a run takes the tier in ~/.codex/config.toml, a file the Codex app shares: "priority" is its Fast.
       ...(turn.tier ? ["-c", `service_tier="${turn.tier}"`] : []),
       // As config, because `codex exec resume` takes no -s.
-      "-c",
-      `sandbox_mode="${SANDBOX[turn.access]}"`,
+      ...(!turn.remote ? ["-c", `sandbox_mode="${SANDBOX[turn.access]}"`] : []),
       "-c",
       'approval_policy="never"',
       ...(turn.resume ? [turn.resume] : []),

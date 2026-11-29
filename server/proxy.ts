@@ -13,6 +13,7 @@ import type { Hub } from "./hub.ts";
 import { pickProjectFolder } from "./project-folder-picker.ts";
 import { RouterError } from "./router.ts";
 import type { RouterHandler } from "./router-dispatch.ts";
+import type { RemoteConfig } from "./remote-config.ts";
 
 const COOKIE = "autoloop_console";
 const SESSION_AGE = 12 * 60 * 60;
@@ -91,10 +92,22 @@ function route(method: string | undefined, url: URL, req: IncomingMessage): Rout
   return null;
 }
 
-function stateForBrowser(value: Row, hub: Hub) {
+function stateForBrowser(value: Row, hub: Hub, remote?: RemoteConfig) {
   const { agents, rulesRevision, ...rest } = value;
+  const agentRows = Array.isArray(agents) ? agents as Row[] : [];
+  const runs = Array.isArray(rest.runs) ? rest.runs as Row[] : [];
+  const devices = remote && Object.entries(remote.devices).map(([id, device]) => {
+    const registered = agentRows.filter((agent) => agent.worker === id);
+    return { id, ...device, online: registered.some((agent) => agent.online === true),
+      seenAt: registered.flatMap((agent) => typeof agent.seenAt === "string" ? [agent.seenAt] : []).sort().at(-1) ?? null,
+      agents: registered.map(({ id, name, use }) => ({ id, name, use })),
+      projects: Object.keys(remote.projects).filter((project) => remote.projects[project].device === id),
+      runs: runs.filter((run) => (run.state === "claimed" || run.state === "unknown") &&
+        registered.some((agent) => agent.id === run.agent)).map(({ id, state }) => ({ id, state })) };
+  });
   return {
     ...rest, hubIdentity: createHmac("sha256", hub.owner).update("autoloop-console:" + hub.url).digest("hex"),
+    ...(devices && { devices }),
     ...(typeof rulesRevision === "string" && /^[a-f0-9]{64}$/.test(rulesRevision) && { rulesRevision }),
     agents: Array.isArray(agents) ? (agents as Row[]).map(({ id, name, use, worker, seenAt, online, totals }) =>
       ({ id, name, use, worker, seenAt, online, totals })) : agents,
@@ -135,10 +148,13 @@ export function createConsole(options: {
   loadHub(): Promise<Hub>; router?: RouterHandler;
   pickFolder?: typeof pickProjectFolder;
   feishuStatus?: () => FeishuChatStatus;
+  production?: { origin: string; proxyKey: string; remote: RemoteConfig };
   frontend?(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
 }) {
   const sessions = new Map<string, Session>();
-  const cookie = (id: string) => COOKIE + "=" + id + "; Path=/; Max-Age=" + SESSION_AGE + "; HttpOnly; SameSite=Strict";
+  const production = options.production;
+  const cookieName = production ? "__Host-" + COOKIE : COOKIE;
+  const cookie = (id: string) => cookieName + "=" + id + "; Path=/; Max-Age=" + SESSION_AGE + "; HttpOnly; SameSite=Strict" + (production ? "; Secure" : "");
   const remove = (id: string) => { sessions.get(id)?.stop.abort(); sessions.delete(id); };
   const server = createServer(async (req, res) => {
     res.setHeader("cache-control", "no-store");
@@ -146,13 +162,17 @@ export function createConsole(options: {
     res.setHeader("x-frame-options", "DENY");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("content-security-policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; img-src 'self' data:");
-    const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+    const origin = production?.origin ?? "http://127.0.0.1:" + (server.address() as AddressInfo).port;
     try {
       if (req.headers.host !== new URL(origin).host || !req.url?.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) {
         throw new RequestError(403, "请用终端显示的本机地址打开控制台。");
       }
+      if (production && (req.socket.remoteAddress !== "127.0.0.1" ||
+          !equal(typeof req.headers["x-naijia-console-key"] === "string" ? req.headers["x-naijia-console-key"] : "", production.proxyKey))) {
+        throw new RequestError(401, "需要通过奶家 Owner 认证访问中控台。");
+      }
       const url = new URL(req.url, origin);
-      if (url.pathname.startsWith("/router-browser-check/") && await serveBrowserCheck(req, res, url)) return;
+      if (!production && url.pathname.startsWith("/router-browser-check/") && await serveBrowserCheck(req, res, url)) return;
       if (!url.pathname.startsWith("/api/")) {
         if ((req.method === "GET" || req.method === "HEAD") && options.frontend) return await options.frontend(req, res);
         throw new RequestError(404, "没有这个地址。");
@@ -162,21 +182,22 @@ export function createConsole(options: {
           (req.method === "POST" && req.headers.origin !== origin)) {
         throw new RequestError(403, "请求来源与控制台地址不一致。");
       }
-      const id = req.headers.cookie?.split(/;\s*/).find((part) => part.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1) ?? "";
+      const id = req.headers.cookie?.split(/;\s*/).find((part) => part.startsWith(cookieName + "="))?.slice(cookieName.length + 1) ?? "";
       const now = Date.now();
       const session = sessions.get(id);
       if (session && session.until <= now) remove(id);
       if (url.pathname === "/api/session" && !url.search) {
         if (req.method === "HEAD") return void res.writeHead(204).end();
         if (req.method === "GET") {
-          if (session && sessions.has(id)) return json(res, 200, { csrf: session.csrf });
+          const mode = production ? { remote: true } : {};
+          if (session && sessions.has(id)) return json(res, 200, { csrf: session.csrf, ...mode });
           for (const [old, entry] of sessions) if (entry.until <= now) remove(old);
           if (sessions.size >= 32) remove(sessions.keys().next().value!);
           const fresh = token();
           const csrf = token();
           sessions.set(fresh, { csrf, until: now + SESSION_AGE * 1000, stop: new AbortController() });
           res.setHeader("set-cookie", cookie(fresh));
-          return json(res, 200, { csrf });
+          return json(res, 200, { csrf, ...mode });
         }
       }
       if (!session || !sessions.has(id)) throw new RequestError(401, "本机会话已失效，请刷新页面。");
@@ -188,6 +209,7 @@ export function createConsole(options: {
         return json(res, 200, options.feishuStatus?.() ?? { entry: "disabled", receive: "unverified", error: null });
       }
       if (req.method === "POST" && url.pathname === "/api/router/projects/pick-folder" && !url.search) {
+        if (production) throw new RequestError(409, "请在服务器登记项目，并在对应 Mac 上授权目录。");
         if (req.socket.remoteAddress !== "127.0.0.1" && req.socket.remoteAddress !== "::ffff:127.0.0.1") {
           throw new RequestError(403, "文件夹选择只能从本机控制台打开。");
         }
@@ -205,12 +227,14 @@ export function createConsole(options: {
       const agentScan = req.method === "GET" && url.pathname === "/api/router/agents/scan";
       const planList = req.method === "GET" && url.pathname === "/api/router/plans";
       const planWrite = req.method === "POST" && ["/api/router/plans", "/api/router/plans/probe", "/api/router/plans/verify"].includes(url.pathname);
+      if (production && planWrite && url.pathname !== "/api/router/plans") throw new RequestError(409, "远程模式尚未验证浏览器或桌面操作能力。");
       const registerAgent = req.method === "POST" && url.pathname === "/api/router/agents";
       const modelOptions = req.method === "GET" && url.pathname === "/api/router/model-options";
       const agentModels = req.method === "GET" && url.pathname === "/api/router/agent-models";
       const profileSave = req.method === "POST" && url.pathname === "/api/router/projects/profile";
       const projectOptions = req.method === "GET" && url.pathname === "/api/router/project-options";
       const projectChange = req.method === "POST" && ["/api/router/projects", "/api/router/projects/remove"].includes(url.pathname);
+      if (production && projectChange) throw new RequestError(409, "远程项目由管理员在服务器登记，Mac 本地另行授权。");
       if ((routerProjects || routerSubmit || projectOptions || projectChange || agentModels || modelOptions || profileSave || agentScan || registerAgent || planList || planWrite) && !url.search) {
         if (!options.router) throw new RouterError(503, "控制台未加载 AI Router。");
         const gone = new AbortController();
@@ -283,7 +307,7 @@ export function createConsole(options: {
           });
           return json(res, 200, { history, chain }, hub);
         }
-        return json(res, upstream.status, target.why ? (value as Row[]).map((fact) => safeFact(fact, true)) : target.path.startsWith("/v1/state") ? stateForBrowser(value, hub) : value, hub);
+        return json(res, upstream.status, target.why ? (value as Row[]).map((fact) => safeFact(fact, true)) : target.path.startsWith("/v1/state") ? stateForBrowser(value, hub, production?.remote) : value, hub);
       } catch (error) {
         if (error instanceof RequestError) throw error;
         if (res.headersSent) { res.end(); return; }

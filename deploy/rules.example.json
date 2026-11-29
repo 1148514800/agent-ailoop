@@ -1,0 +1,17 @@
+{
+  "timezone": "Asia/Shanghai",
+  "sources": { "console": { "name": "AI 中控台" } },
+  "agents": {
+    "mac-codex": { "name": "Mac Codex", "worker": "work-mac", "use": "codex", "access": "edit" }
+  },
+  "channels": {},
+  "rules": [{
+    "name": "ai-router",
+    "when": { "source": "console", "types": ["router.task.direct", "router.task.plan"] },
+    "to": "mac-codex",
+    "cwd": "/Users/operator/RemoteWork/test",
+    "parallel": 1,
+    "resume": false,
+    "prompt": "读取本轮 context.json 里的事件与 detail。.plan 先制定计划再执行。使用独立测试工程并运行相关测试。需要审批时提交 ask 回执。"
+  }]
+}

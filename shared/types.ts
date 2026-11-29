@@ -25,7 +25,12 @@ export type Agent = Presence & { use: string; worker: string; totals: Totals };
 export type Channel = Presence & { lastFailure?: { card: number; tries: number; error: string; givenUp: boolean } };
 export type Elsewhere = { id: string; name: string; agent: string; source: string; every: string; next: string; where: string };
 export type Timer = { rule: string; lane: string; key: string; about: string; at: string };
+export type Device = Presence & {
+  os: string; agents: { id: string; name: string; use: string }[]; projects: string[];
+  runs: { id: number; state: "claimed" | "unknown" }[];
+};
 export type State = {
+  devices?: Device[];
   rulesRevision?: string;
   hubIdentity?: string;
   seq: number; now: string; timezone: string; totals: Totals; spending?: { today: Spending; week: Spending };

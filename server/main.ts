@@ -9,9 +9,22 @@ import { loadHub } from "./hub.ts";
 import { createConsole } from "./proxy.ts";
 import { createRouter } from "./router-dispatch.ts";
 import { localRouterConfig, localRouterKey } from "./router.ts";
+import { loadRemoteConfig } from "./remote-config.ts";
 
 const root = join(import.meta.dirname, "..");
 const dev = process.argv.includes("--dev");
+const mode = process.env.AUTOLOOP_CONSOLE_MODE ?? "local";
+if (mode !== "local" && mode !== "server") throw new Error("AUTOLOOP_CONSOLE_MODE 无效");
+function serverConfig() {
+  const origin = process.env.AUTOLOOP_CONSOLE_ORIGIN ?? "";
+  const proxyKey = process.env.AUTOLOOP_CONSOLE_PROXY_KEY ?? "";
+  if (dev || !/^https:\/\/[a-z0-9.-]+$/.test(origin) || !/^[a-f0-9]{64}$/.test(proxyKey) ||
+      !process.env.AGENT_AUTOLOOP_HOME || !process.env.AUTOLOOP_REMOTE_CONFIG) {
+    throw new Error("Server Mode 缺少 HTTPS Origin、代理密钥或独立配置目录");
+  }
+  return { origin, proxyKey, remote: loadRemoteConfig(process.env.AUTOLOOP_REMOTE_CONFIG) };
+}
+const production = mode === "server" ? serverConfig() : undefined;
 if (dev) {
   const { build } = await import("vite");
   const watcher = await build({ root, build: { watch: {} } });
@@ -51,22 +64,22 @@ if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port > 65535) {
   console.error("AUTOLOOP_CONSOLE_PORT 必须在 0 到 65535 之间。");
   process.exit(1);
 }
-const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub });
-const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
-const server = createConsole({ loadHub, router, frontend: serve, feishuStatus: feishu.status });
+const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub, remote: production?.remote });
+const feishu = production ? undefined : createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
+const server = createConsole({ loadHub, router, frontend: serve, feishuStatus: feishu?.status, production });
 server.on("error", (error: NodeJS.ErrnoException) => {
   console.error(error.code === "EADDRINUSE" ? "端口已占用，请指定其他 AUTOLOOP_CONSOLE_PORT。" : "无法启动本地控制台。");
   process.exit(1);
 });
 server.listen(port, "127.0.0.1", () => {
-  feishu.start();
+  feishu?.start();
   console.log("本地控制台 http://127.0.0.1:" + (server.address() as AddressInfo).port);
 });
 
 function close() {
   server.close();
   server.closeAllConnections();
-  void feishu.close();
+  void feishu?.close();
 }
 process.once("SIGINT", close);
 process.once("SIGTERM", close);

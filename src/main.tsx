@@ -22,13 +22,14 @@ const navigation = [
   { id: "runs", name: "任务轮次", icon: ListTodo },
   { id: "rules", name: "自动化规则", icon: Workflow },
   { id: "agents", name: "Agent", icon: Bot },
+  { id: "devices", name: "执行设备", icon: Server },
   { id: "approvals", name: "审批中心", icon: ClipboardCheck },
   { id: "events", name: "事件动态", icon: Activity },
   { id: "settings", name: "运行设置", icon: Settings2 },
 ] as const;
 
 const defaultRoute = { id: "router", name: "新建任务" } as const;
-type Session = { csrf: string };
+type Session = { csrf: string; remote?: boolean };
 type Theme = "dark" | "light";
 
 function readRoute() {
@@ -48,7 +49,7 @@ function Brand() {
   return <div className="brand"><img src="/mark.svg" alt="" width="39" height="39" /><div><strong>Autoloop</strong><small>AGENT 工作台</small></div></div>;
 }
 
-function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): void; theme: Theme; setTheme(value: Theme): void }) {
+function Shell({ csrf, remote, expired, theme, setTheme }: { csrf: string; remote?: boolean; expired(): void; theme: Theme; setTheme(value: Theme): void }) {
   const [route, setRoute] = useState(() => ({ ...readRoute(), visit: 0 }));
   const [taskTarget, setTaskTarget] = useState<{ visit: number; epoch: AbortSignal; id: string }>();
   const [mobileNav, setMobileNav] = useState(false);
@@ -94,7 +95,11 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     setReset((value) => value + 1);
     navigate("#router");
   };
-  const addProject = () => { setMobileNav(false); setAdding(true); };
+  const addProject = () => {
+    setMobileNav(false);
+    if (remote) setToast("远程项目由管理员在服务器登记，Mac 本地另行授权。");
+    else setAdding(true);
+  };
   const write: Act = async (path, body) => {
     try {
       return await api(path, { body, csrf });
@@ -137,9 +142,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       </div>
       <nav aria-label="主导航" className="rail-management">
         <div className="rail-section-label">管理</div>
-        {navigation.map(({ id, name, icon: Icon }) =>
+        {navigation.filter(({ id }) => remote || id !== "devices").map(({ id, name, icon: Icon }) =>
           <a key={id} href={"#" + id} aria-current={pid === id ? "page" : undefined} onClick={() => setMobileNav(false)}>
             <Icon size={16} /><span>{name}</span>{id === "approvals" && !!state?.cards.length && <small className="nav-count">{state.cards.length}</small>}</a>)}
+        {remote && <a href="https://naijia.site/"><span>返回奶家首页</span></a>}
       </nav>
     </aside>
     <div className="workspace">
@@ -168,7 +174,18 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}
             disabled={writeDisabled} resumed={resumed} setResumed={(name, pause) => setResumed((previous) => new Map(previous).set(name, pause))} />}
-          {pid === "agents" && <Agents state={state} act={write} />}
+          {pid === "agents" && <Agents state={state} act={write} remote={remote} />}
+          {pid === "devices" && <>
+            <Heading title="执行设备" description="在线状态来自 Worker 心跳。离线任务等待设备重新连接。" />
+            {state.devices?.length ? state.devices.map((device) => <section key={device.id} className="panel">
+              <h2>{device.name} <Badge tone={device.online ? "green" : "neutral"} dot>{device.online ? "在线" : "离线"}</Badge></h2>
+              <p>{device.id} · {device.os} · 最近心跳 {device.seenAt ? fmtDate(device.seenAt, state.timezone, "full") : "尚未连接"}</p>
+              <p>Agent {device.agents.map((agent) => agent.name).join("、") || "未登记"}</p>
+              <p>项目 {device.projects.join("、") || "未登记"}</p>
+              <p>当前任务 {device.runs.length ? device.runs.map((run) =>
+                <a key={run.id} href={`#runs/${run.id}`}>#{run.id}{run.state === "unknown" ? "（状态未知）" : ""} </a>) : "无"}</p>
+            </section>) : <Empty title="尚未登记设备" icon={Server} />}
+          </>}
           {pid === "approvals" && <Approvals key={live.generation} state={state} act={write} disabled={writeDisabled} id={detailId} navigate={navigate} />}
           {pid === "events" && <EventFeed facts={live.facts} state={state} connection={live.stream} />}
           {pid === "runs" && detailId && <RunDetail key={live.generation + ":" + detailId} id={detailId} state={state} facts={live.facts} act={write}
@@ -191,11 +208,11 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
 
 function App() {
   const [theme, setTheme] = useState<Theme>(() => localStorage.getItem("autoloop-theme") === "light" ? "light" : "dark");
-  const [csrf, setCsrf] = useState("");
+  const [session, setSession] = useState<Session>();
   const [failure, setFailure] = useState("");
   const [attempt, setAttempt] = useState(0);
   const expired = useCallback(() => {
-    setCsrf("");
+    setSession(undefined);
     setFailure("");
     setAttempt((value) => value + 1);
   }, []);
@@ -207,11 +224,11 @@ function App() {
     const controller = new AbortController();
     void api<Session>("/session", { signal: controller.signal }).then((session) => {
       if (typeof session.csrf !== "string" || !session.csrf) throw new Error("无法打开本机会话，请重启 Web 控制台。");
-      setCsrf(session.csrf);
+      setSession(session);
     }).catch((reason) => { if (!controller.signal.aborted) setFailure(messageOf(reason)); });
     return () => controller.abort();
   }, [attempt]);
-  if (csrf) return <Shell csrf={csrf} expired={expired} theme={theme} setTheme={setTheme} />;
+  if (session) return <Shell csrf={session.csrf} remote={session.remote} expired={expired} theme={theme} setTheme={setTheme} />;
   return <main className="session-entry">
     {failure ? <><ErrorLine>{failure}</ErrorLine><Button icon={RefreshCw} onClick={expired}>重新连接</Button></>
       : <p role="status" className="loading-line"><LoaderCircle className="spin" size={17} /> 正在连接本地控制台…</p>}

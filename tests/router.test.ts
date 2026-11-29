@@ -26,6 +26,16 @@ test("a standard Chat Completions reply is validated and sent without tools", as
   assert.equal(result.action, "reply");
 });
 
+test("configured reasoning effort is validated and included in model requests", async () => {
+  const low = routerConfig({ ...settings, AUTOLOOP_ROUTER_REASONING_EFFORT: "low" });
+  await classify(low, "你好", AbortSignal.timeout(1000), async (_url, options) => {
+    assert.equal(JSON.parse(String(options?.body)).reasoning_effort, "low");
+    assert.equal(new Headers(options?.headers).get("user-agent"), "AgentAiloop/0.5");
+    return payload('{"action":"reply","needs_plan":false,"answer":"你好"}');
+  });
+  assert.throws(() => routerConfig({ ...settings, AUTOLOOP_ROUTER_REASONING_EFFORT: "invalid" }), /REASONING_EFFORT/);
+});
+
 test("strict decisions reject invalid JSON, extra permissions, incompatible fields and oversized answers", async () => {
   for (const value of [
     "not JSON", '{"action":"execute","needs_plan":true,"answer":"","cwd":"/"}',

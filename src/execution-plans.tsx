@@ -10,7 +10,7 @@ import { Button, ErrorLine, Notice } from "./ui.tsx";
 export const taskLabels = { coding: "编程", research: "研究", operation: "操作", general: "通用" };
 const toolLabels = { browser_use: "浏览器操作", desktop_use: "桌面操作" };
 const complexityLabels = { simple: "简单", complex: "复杂", any: "不限" };
-type PlanData = { agents: { id: string; use: string; access: string; name: string }[]; plans: ExecutionPlan[]; dshCatalog: DshCatalogEntry[] };
+type PlanData = { agents: { id: string; use: string; access: string; name: string }[]; plans: ExecutionPlan[]; dshCatalog: DshCatalogEntry[]; remote?: boolean };
 
 const apiLabels = {
   "openai-completions": "OpenAI Chat Completions",
@@ -195,7 +195,8 @@ export function PlanDialog({ projects, act, close, changed }: {
           <option value="">选择已注册 Agent</option>
           {data.agents.map(({ id, name, access }) => <option key={id} value={id}>{name} · {access === "full" ? "完全访问" : access === "edit" ? "工作区可写" : "只读"}</option>)}
         </select></label>
-        {agent?.use === "dsh" && <DshFields key={agent.id} plan={plan?.agentId === agentId ? plan : undefined} plans={data.plans} catalog={data.dshCatalog} busy={busy} />}
+        {agent?.use === "dsh" && (data.remote ? <p className="muted">使用 Mac 上的 DSH 默认供应商和模型。</p>
+          : <DshFields key={agent.id} plan={plan?.agentId === agentId ? plan : undefined} plans={data.plans} catalog={data.dshCatalog} busy={busy} />)}
         {agent && agent.use !== "dsh" && <div key={agent.id}>
           <ModelPicker initial={plan?.agentId === agentId ? plan.model : ""} models={agent.use === "codex" ? catalog : []}
             defaultLabel={agent.use === "codex" ? undefined : "继承 Claude Code 默认"} disabled={busy} />
@@ -223,7 +224,8 @@ export function PlanDialog({ projects, act, close, changed }: {
           <Button type="submit" variant="primary" busy={busy}>保存方案</Button>
         </div>
       </form>
-      {plan && <div className="router-form">
+      {data.remote && <p className="muted">远程模式尚未验证浏览器或桌面交互能力。</p>}
+      {plan && !data.remote && <div className="router-form">
         <strong>已验证工具能力</strong>
         <p>{plan.capabilities.map((tool) => toolLabels[tool]).join("、") || "暂无"}。桌面交互目前无法核验。</p>
         {plan.enabled && data.agents.some((agent) => agent.id === plan.agentId && agent.use === "codex") && <form

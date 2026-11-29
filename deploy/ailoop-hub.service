@@ -1,0 +1,30 @@
+[Unit]
+Description=Agent Ailoop hub v0.5
+Wants=network-online.target
+After=network-online.target
+
+
+[Service]
+Type=simple
+User=ailoop
+Group=ailoop
+WorkingDirectory=/opt/ailoop/current
+Environment=AGENT_AUTOLOOP_HOME=/var/lib/ailoop
+
+ExecStart=/usr/local/bin/node /opt/ailoop/current/scripts/remote-hub.ts
+Restart=on-failure
+RestartSec=3
+UMask=0077
+StateDirectory=ailoop
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

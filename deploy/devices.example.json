@@ -1,0 +1,7 @@
+{
+  "devices": { "work-mac": { "name": "Mac", "os": "macOS" } },
+  "projects": {
+    "default": { "device": "work-mac", "directory": "/Users/operator/RemoteWork/test", "agents": ["mac-codex"] }
+  },
+  "codexModels": []
+}

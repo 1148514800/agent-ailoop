@@ -359,6 +359,10 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
           </div>
         </div>
       </form>
+      {state?.devices && project?.execution && (() => {
+        const device = state.devices.find(({ id }) => id === project.execution?.worker);
+        return device && <div className="composer-note"><span>执行设备 {device.name} · {device.online ? "在线" : "离线，任务将排队"}</span></div>;
+      })()}
       {thread && <div className="composer-note">
         {!!projects.length && <label className="task-composer-project">下一项任务
           <span className="task-project-select"><Folder size={13} /><select aria-label="下一项任务的项目" value={projectId} disabled={!!busy || work.loading} onChange={(event) => selectProject(event.target.value)}>

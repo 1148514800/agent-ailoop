@@ -126,7 +126,7 @@ export function Rules({ state, name, close, act, choose, disabled, resumed, setR
   </>;
 }
 
-export function Agents({ state, act }: { state: State; act: Act }) {
+export function Agents({ state, act, remote }: { state: State; act: Act; remote?: boolean }) {
   const [models, setModels] = useState<Record<string, ExecutionConfig>>({});
   const rulesRevision = state.rulesRevision;
   useEffect(() => {
@@ -150,7 +150,7 @@ export function Agents({ state, act }: { state: State; act: Act }) {
         <td className="mono">{agent.totals.running}</td><td className="mono">{agent.totals.done}</td><td className="mono">{agent.totals.nothing}</td><td>{fmtDate(agent.seenAt, state.timezone)}</td>
       </tr>)}</tbody></table></div> : <Empty title="暂无已配置的 Agent" icon={Bot} />}
     </Panel>
-    <LocalAgents act={act} />
+    {remote ? <p className="muted">远程 Agent 由管理员登记，CLI 和登录由 Mac Worker 检查。</p> : <LocalAgents act={act} />}
   </>;
 }
 

@@ -13,7 +13,7 @@ export class RouterError extends Error {
   }
 }
 
-type Config = { endpoint: URL; key: string; model: string };
+type Config = { endpoint: URL; key: string; model: string; reasoningEffort?: string };
 type Decision = RouterReply | ExecuteDecision;
 const BAD_OUTPUT = "Router 模型没有返回符合协议的 JSON，任务未提交。";
 
@@ -24,9 +24,13 @@ export function routerConfig(env: NodeJS.ProcessEnv): Config {
   const base = env.AUTOLOOP_ROUTER_BASE_URL?.trim();
   const key = env.AUTOLOOP_ROUTER_API_KEY?.trim();
   const model = env.AUTOLOOP_ROUTER_MODEL?.trim();
+  const reasoningEffort = env.AUTOLOOP_ROUTER_REASONING_EFFORT?.trim();
   if (!base) throw new RouterError(503, "请配置 AUTOLOOP_ROUTER_BASE_URL。");
   if (!key || !/^[\x21-\x7e]+$/.test(key)) throw new RouterError(503, "请配置有效的 AUTOLOOP_ROUTER_API_KEY。");
   if (!model) throw new RouterError(503, "请配置 AUTOLOOP_ROUTER_MODEL。");
+  if (reasoningEffort && !["low", "medium", "high"].includes(reasoningEffort)) {
+    throw new RouterError(503, "AUTOLOOP_ROUTER_REASONING_EFFORT 必须为 low、medium 或 high。");
+  }
   try {
     const url = new URL(base);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
@@ -34,7 +38,7 @@ export function routerConfig(env: NodeJS.ProcessEnv): Config {
     if (url.username || url.password || url.search || url.hash) throw new Error();
     const prefix = url.pathname.replace(/\/+$/, "");
     url.pathname = prefix + (prefix.endsWith("/chat/completions") ? "" : "/chat/completions");
-    return { endpoint: url, key, model };
+    return { endpoint: url, key, model, ...(reasoningEffort && { reasoningEffort }) };
   } catch {
     throw new RouterError(503, "AUTOLOOP_ROUTER_BASE_URL 必须使用 HTTPS，回环地址可使用 HTTP。");
   }
@@ -111,9 +115,9 @@ export async function classify(
   try {
     const response = await request(config.endpoint, {
       method: "POST", redirect: "error", signal: AbortSignal.any([signal, deadline]),
-      headers: { authorization: "Bearer " + config.key, "content-type": "application/json" },
+      headers: { authorization: "Bearer " + config.key, "content-type": "application/json", "user-agent": "AgentAiloop/0.5" },
       body: JSON.stringify({
-        model: config.model, max_tokens: 480,
+        model: config.model, max_tokens: 480, ...(config.reasoningEffort && { reasoning_effort: config.reasoningEffort }),
         messages: [{ role: "system", content: prompt }, { role: "user", content: message }],
       }),
     });

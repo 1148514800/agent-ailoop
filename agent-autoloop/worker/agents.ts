@@ -27,6 +27,7 @@ export type Turn = {
   program?: string;
   contextFile: string;
   folder: string;
+  remote?: boolean;
 };
 export type Reading = {
   text?: string;

@@ -15,6 +15,7 @@ import { dshCatalog } from "./dsh-catalog.ts";
 import { choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
+import { validateRemoteRoute, type RemoteConfig } from "./remote-config.ts";
 
 import { configSnapshot, dataHome, digest, eventPrefix, loadRules, parseRouterRules, replaceConfig, metadataFile, PROJECT_PREFIX,
   projectScopeOf, readProjectMetadata, ruleName, rulesFile, validProject, withProjectLock } from "./router-rule-config.ts";
@@ -75,7 +76,7 @@ function projectRule(rules: Rules, id: string) {
   return rule;
 }
 
-async function validateProject(rules: Rules, id: string, source: string) {
+async function validateProjectRoute(rules: Rules, id: string, source: string, remote?: RemoteConfig) {
   const rule = projectRule(rules, id);
   if (!eventRule(rule) || rule.when.source !== source || !Object.hasOwn(rules.sources, source)) {
     throw new RouterError(409, "项目规则的 when.source 必须与 config.json 的 source.name 一致，并在 rules.json 登记。任务未提交。");
@@ -94,6 +95,10 @@ async function validateProject(rules: Rules, id: string, source: string) {
   if (rules.rules.some((other) => other !== rule && eventRule(other) && other.when.source === source &&
       types.some((type) => typeMatches(other.when.types, type)))) {
     throw new RouterError(409, "项目事件也会命中其他规则。请缩小其他规则的事件类型范围，任务未提交。");
+  }
+  if (remote) {
+    const project = validateRemoteRoute(remote, rules, id, rule);
+    return digest(JSON.stringify([project, rule.cwd, rule.to, rules.agents[rule.to]]));
   }
   const cwd = rule.cwd.replace(/^~(?=[/\\])/, homedir());
   const resolved = isAbsolute(cwd) ? await realpath(cwd).catch(() => null) : null;
@@ -124,7 +129,10 @@ export function createRouter(options: {
   config(): Promise<ReturnType<typeof routerConfig>>;
   loadHub(): Promise<Hub>;
   modelKey?(): Promise<string | undefined>;
+  remote?: RemoteConfig;
 }) {
+  const remoteConfig = options.remote;
+  const validateProject = (rules: Rules, id: string, source: string) => validateProjectRoute(rules, id, source, remoteConfig);
   const recent = new Map<string, RecordOfRequest>();
   async function loadSource(): Promise<HubSource> {
     const hub = await options.loadHub().catch(() => null);
@@ -146,7 +154,7 @@ export function createRouter(options: {
   }
 
   async function modelOptions(signal: AbortSignal) {
-    const ids = await codexModelIds(signal);
+    const ids = remoteConfig?.codexModels ?? await codexModelIds(signal);
     if (!ids.length) return { models: ids };
     const secrets = await safeSecrets(await options.loadHub().catch(() => null));
     return { models: ids.filter((id) => !secrets.some((key) => id.includes(key))) };
@@ -174,7 +182,7 @@ export function createRouter(options: {
       if (entry?.removed) return [];
       const managed = entry?.fingerprint === digest(JSON.stringify(rule));
       return [{ id, name: redactText(managed ? entry.name : basename(rule.cwd) || rule.name, secrets), rule: rule.name,
-        ...(managed && { directory: redactText(rule.cwd, secrets) }) }];
+        ...((managed || remoteConfig) && { directory: redactText(rule.cwd, secrets) }) }];
     });
     entries.sort((a, b) => a.id === "default" ? -1 : b.id === "default" ? 1 : a.id.localeCompare(b.id));
     const classifier = await options.config().catch(() => null);
@@ -189,7 +197,10 @@ export function createRouter(options: {
         const selected = profileRule(rules, entry.id, level);
         return selected ? [[level, publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets)]] : [];
       }));
-      const availablePlans = matchingPlans(plans, rules, entry.id).map(({ plan, rule }) => ({
+      const availablePlans = matchingPlans(plans, rules, entry.id).filter(({ rule }) => {
+        if (!remoteConfig) return true;
+        try { validateRemoteRoute(remoteConfig, rules, entry.id, rule); return true; } catch { return false; }
+      }).map(({ plan, rule }) => ({
         ...plan, execution: publicExecution(executionConfig(rules, rule.to, rule.execution)!, secrets),
       }));
       return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, plans: availablePlans };
@@ -261,7 +272,7 @@ export function createRouter(options: {
         })
         : [];
       const offered = new Map(available);
-      const structured = !saved && mode === "auto" && (!!remote || (await readPlans()).entries.some(({ plan }) =>
+      const structured = !saved && mode === "auto" && (!!remote || !!remoteConfig || (await readPlans()).entries.some(({ plan }) =>
         plan.enabled && plan.projects.includes(projectId)));
       let planning = saved?.needsPlan;
       let requirements = saved?.requirements ?? declared;
@@ -342,6 +353,10 @@ export function createRouter(options: {
             throw new RouterError(409, "项目已暂停。请恢复项目后再提交档位任务。");
           }
           const selected = variant ?? projectRule(rules, projectId);
+          if (remoteConfig) {
+            validateRemoteRoute(remoteConfig, rules, projectId, selected);
+            if (requirements?.tools.length) throw new RouterError(409, "远程模式尚未验证浏览器或桌面操作能力。");
+          }
           const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
             : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
           const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
@@ -406,7 +421,8 @@ export function createRouter(options: {
     finally { record.pending = undefined; }
   }
   const { confirmLoaded, ...management } = projectManagement({ loadSource, activeState, guardRevision, validateProject, modelKey: options.modelKey });
-  const plans = planManagement({ hub: loadSource, guard: guardRevision, validate: validateProject, confirm: confirmLoaded, secrets: safeSecrets });
+  const plans = planManagement({ hub: loadSource, guard: guardRevision, validate: validateProject, confirm: confirmLoaded, secrets: safeSecrets,
+    validateVariant: remoteConfig && ((rules, project, rule) => validateRemoteRoute(remoteConfig, rules, project, rule)) });
 
   async function listPlans(signal: AbortSignal) {
     const [hub, rules, saved] = await Promise.all([loadSource(), loadRules(), readPlans()]);
@@ -414,12 +430,13 @@ export function createRouter(options: {
     const secrets = await safeSecrets(hub);
     const safe = (fields: string[]) => !fields.some((field) => secrets.some((key) => field.includes(key)));
     const agents = Object.entries(rules.agents).flatMap(([id, { use, name, access }]) =>
-      ["codex", "dsh", "claude"].includes(use) && safe([id, name]) ? [{ id, use, name, access }] : []);
-    return { agents, dshCatalog: await dshCatalog(), plans: saved.entries.map(({ plan }) => plan)
+      (remoteConfig ? use === "codex" : ["codex", "dsh", "claude"].includes(use)) && safe([id, name]) ? [{ id, use, name, access }] : []);
+    return { agents, dshCatalog: remoteConfig ? [] : await dshCatalog(), ...(remoteConfig && { remote: true }), plans: saved.entries.map(({ plan }) => plan)
       .filter((plan) => safe([plan.name, plan.agentId, plan.model, ...plan.projects])) };
   }
 
   async function planProbe(body: Record<string, unknown>, signal: AbortSignal, origin: string) {
+    if (remoteConfig) throw new RouterError(409, "远程模式尚未验证浏览器或桌面操作能力。");
     const { projectId, id, tool } = body;
     if (Object.keys(body).length !== 3 || !validProject(projectId) || typeof id !== "string" ||
         (tool !== "browser_use" && tool !== "desktop_use")) throw new RouterError(400, "请选择方案、项目和验证能力。");
@@ -441,6 +458,7 @@ export function createRouter(options: {
   }
 
   async function agentScan(signal: AbortSignal) {
+    if (remoteConfig) throw new RouterError(409, "远程模式由管理员登记 Agent，CLI 由对应 Mac 检查。");
     const [rules, hub] = await Promise.all([loadRules(), options.loadHub()]);
     const active = await guardRevision(hub, rules, signal);
     const verified = new Set(active.runs.filter((run) => run.state === "done" && run.session)
@@ -453,6 +471,7 @@ export function createRouter(options: {
   }
 
   async function registerAgent(body: Record<string, unknown>, signal: AbortSignal) {
+    if (remoteConfig) throw new RouterError(409, "请在服务器规则和 Mac 授权文件中登记 Agent。");
     const file = rulesFile();
     return withProjectLock(file, signal, async () => {
       const hub = await options.loadHub();
