@@ -39,8 +39,8 @@ function ResultText({ value, label }: { value: string; label: string }) {
   </section>;
 }
 
-export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTarget, work, send, act, add, navigate, setPending, online }: {
-  visible: boolean; reset: number; id: number | null; state: State | null; epoch: AbortSignal; visit: number; setTaskTarget(target: Target): void; work: RouterWorkspace;
+export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTarget, work, send, act, add, navigate, setPending, online, simple }: {
+  simple: boolean; visible: boolean; reset: number; id: number | null; state: State | null; epoch: AbortSignal; visit: number; setTaskTarget(target: Target): void; work: RouterWorkspace;
   send: SendRouterMessage; act: Act; add(): void; navigate(route: string): void; setPending(value: boolean): void; online: boolean | null;
 }) {
   const [text, setText] = useState("");
@@ -86,12 +86,14 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
     setTaskTarget({ visit, epoch, id: projectId });
     if (projectId) work.setProjectId(projectId);
   }, [id, projectId, visible, visit, epoch, setTaskTarget, work.setProjectId]);
+  const effectiveMode = simple ? "auto" : mode;
+  const effectiveChoice = simple ? "auto" : choice;
   const custom = project?.plans?.find((plan) => "plan:" + plan.id === choice);
   const selected = choice.startsWith("plan:") ? custom?.execution
     : choice === "fast" || choice === "strong" ? project?.profiles?.[choice] : project?.execution;
   const count = [...text].length;
-  const canSend = !!project?.scope && !project.error && !work.projectError && !work.loading && online === true && !uncertain &&
-    !!text.trim() && count <= ROUTER_MESSAGE_LIMIT && !!selected;
+  const canSend = (!simple || !!work.classifierModel) && !!project?.scope && !project.error && !work.projectError && !work.loading && online === true && !uncertain &&
+    !!text.trim() && count <= ROUTER_MESSAGE_LIMIT && !!(simple ? project?.execution : selected);
 
   useEffect(() => {
     if (!uncertain && (!pending.current || pendingEpoch.current === epoch)) setText("");
@@ -112,7 +114,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
     if (visible && !id && matchMedia("(pointer: fine)").matches) field.current?.focus({ preventScroll: true });
   }, [visible, id, reset]);
   useEffect(() => {
-    if (!advanced) return;
+    if (!advanced || simple) return;
     const closeOutside = (event: PointerEvent) => {
       if (event.target instanceof Node && !options.current?.contains(event.target)) setAdvanced(false);
     };
@@ -128,7 +130,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
       document.removeEventListener("pointerdown", closeOutside);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [advanced]);
+  }, [advanced, simple]);
 
   useEffect(() => {
     setPicked(undefined);
@@ -174,10 +176,13 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
   const execution = history?.execution ?? dispatch?.execution;
   const original = busy?.body.message || history?.message || draft?.body.message;
   const projectName = historicalProject?.name ?? draft?.projectName ?? history?.projectId;
-  const progress = task && taskProgress(task.chain);
+  const progress = task && taskProgress(task.chain, simple);
   const chainUnavailable = !!page?.error || task === null;
-  const provisional = run && (run.state === "queued" || run.state === "claimed") ? runLabels[run.state] : null;
+  const provisional = run && (run.state === "queued" || run.state === "claimed") ? [simple ? (run.state === "queued" ? "等待执行" : "正在处理") : runLabels[run.state][0], runLabels[run.state][1]] : null;
   const thread = !!(id || result || busy);
+  const originalRequest = suspectSubmit.current ? pending.current : null;
+  const canRetryOriginal = !!originalRequest && !work.loading && !work.projectError && online === true &&
+    projects.some((item) => item.id === originalRequest.body.projectId && item.scope === originalRequest.body.projectScope && !item.error);
   const canPlan = needsPlan && mode === "direct";
   const projectOptions = projects.map((item) => <option value={item.id} key={item.id} disabled={!!item.error}>
     {item.name}{item.error ? "（不可用）" : ""}
@@ -226,7 +231,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
     if (value === "auto" && choice === "default") setChoice("auto");
   };
 
-  return <section className={"router-panel task-workbench " + (thread ? "task-thread" : "task-blank")} aria-label="AI Router 工作台">
+  return <section className={"router-panel task-workbench " + (thread ? "task-thread" : "task-blank")} aria-label={simple ? "任务工作台" : "AI Router 工作台"}>
     {!thread && <div className="task-welcome">
       <img src="/mark.svg" alt="" width="48" height="48" />
       <h1>今天想完成什么？</h1>
@@ -238,34 +243,34 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
     </div>}
     {thread && <article className="router-result">
       <header className="task-title">
-        <h1>{taskTitle(original ?? "", id ? "任务 #" + id : "新任务")}</h1>
-        <p>{[history ? "原任务项目 " + projectName : projectName, !busy && run ? "Run #" + run.id : null].filter(Boolean).join(" · ")}
+        <h1>{taskTitle(original ?? "", id ? (simple ? "任务详情" : "任务 #" + id) : "新任务")}</h1>
+        <p>{[history ? "原任务项目 " + projectName : projectName, !simple && !busy && run ? "Run #" + run.id : null].filter(Boolean).join(" · ")}
           {history && !work.loading && !historicalProject && <span> · 历史项目（已移除或目录已变更）</span>}</p>
       </header>
       {original && <div className="task-message">{original}</div>}
       {busy ? <p className="task-progress" role="status"><LoaderCircle size={16} className="spin" />
-        {busy.mode === "auto" ? "正在判断任务…" : "正在确认任务…"}
+        {simple ? "正在理解任务…" : busy.mode === "auto" ? "正在判断任务…" : "正在确认任务…"}
       </p> : result?.action === "reply" ? <ResultText key={result.answer} value={result.answer} label="AI 回复" /> :
       (dispatch || run) ? <>
-        {execution && <details className="task-execution">
+        {!simple && execution && <details className="task-execution">
           <summary><Settings2 size={15} /><span>{history?.planName || dispatch?.planName || planLabel(dispatch?.execution_profile)}</span>
             <small>{execution.name} · {configValue(execution, "model")} · {configValue(execution, "effort")}</small><ChevronDown size={15} /></summary>
           <ModelDetails config={execution} />
         </details>}
         <div className="task-run-state" aria-live="polite">
-          {run && <p><Check size={15} />任务已创建</p>}
-          {(history?.needsPlan ?? dispatch?.needs_plan) && <p><Check size={15} />先规划再执行</p>}
+          {!simple && run && <p><Check size={15} />任务已创建</p>}
+          {!simple && (history?.needsPlan ?? dispatch?.needs_plan) && <p><Check size={15} />先规划再执行</p>}
           {run && <p className={"task-state task-state-" + (chainUnavailable ? "amber" : progress?.tone ?? provisional?.[1] ?? "neutral")}>
             <span className={"task-dot task-dot-" + (chainUnavailable ? "amber" : progress?.tone ?? provisional?.[1] ?? "neutral")} />
-            {chainUnavailable ? "执行链路待核对" : progress?.label ?? provisional?.[0] ?? "正在核对执行链路…"}
+            {chainUnavailable ? (simple ? "暂时无法确认执行状态" : "执行链路待核对") : progress?.label ?? provisional?.[0] ?? (simple ? "正在读取任务状态…" : "正在核对执行链路…")}
           </p>}
           {progress?.waiting.map((card) => <p key={card.id} className="task-state-amber"><ClipboardCheck size={16} />
-            <TextLink to={"#approvals/" + card.id}>等待审批 · {card.title || "卡片 #" + card.id}</TextLink></p>)}
-          {!run && dispatch && <p className="task-state-amber"><CircleAlert size={15} />{dispatch.status === "paused" ? "规则已暂停，等待补跑。" : "事件已记录，未匹配规则。"} 事件 #{dispatch.eventId}</p>}
+            <TextLink to={"#approvals/" + card.id}>{simple ? "等待你确认" : "等待审批"} · {card.title || (simple ? "查看事项" : "卡片 #" + card.id)}</TextLink></p>)}
+          {!run && dispatch && <p className="task-state-amber"><CircleAlert size={15} />{dispatch.status === "paused" ? "执行已暂停，等待恢复。" : "没有找到可用的执行方式。"} {simple ? <TextLink to="#settings">检查设置</TextLink> : "事件 #" + dispatch.eventId}</p>}
         </div>
         {page?.error && <><ErrorLine>{page.error}</ErrorLine><Button onClick={() => setRetry((value) => value + 1)}>重新读取任务</Button></>}
         {task?.chain.incomplete && !page?.error && <Button onClick={() => setRetry((value) => value + 1)}>重新核对执行链路</Button>}
-        {task && progress && <details className="task-stages">
+        {!simple && task && progress && <details className="task-stages">
           <summary>执行过程 · {task.chain.runs.length} 轮</summary>
           <ol>{task.chain.runs.map(({ run: stage, approvals }) => <li key={stage.id}>
             <div className="task-stage-head"><strong>Run #{stage.id} · {stageLabel(stage)}</strong>
@@ -282,12 +287,17 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
         </details>}
         {!page?.error && progress?.finished && progress.leaf.filter(({ run: stage }) => stage.summary || stage.detail).map(({ run: stage }) =>
           <ResultText key={stage.id + stage.summary} value={[stage.summary, stage.detail].filter(Boolean).join("\n\n")}
-            label={(stage.detail ? "任务结果" : "任务摘要") + (progress.leaf.length > 1 ? " · Run #" + stage.id : "")} />)}
+            label={(simple || stage.detail ? "任务结果" : "任务摘要") + (!simple && progress.leaf.length > 1 ? " · Run #" + stage.id : "")} />)}
         {task?.chain.runs.filter(({ run: stage }) => stage.error).map(({ run: stage }) => <ErrorLine key={stage.id}>
-          {task.chain.runs.length > 1 && "Run #" + stage.id + " · "}{responseText(stage.error)}
+          {!simple && task.chain.runs.length > 1 && "Run #" + stage.id + " · "}{responseText(stage.error)}
           {stageStatus(stage) === "retry" && stage.notBefore && state && <small> · {fmtDate(stage.notBefore, state.timezone, "full")} 后可重试</small>}
         </ErrorLine>)}
-        {run && <TextLink to={"#router/" + run.id + "?details=1"}>查看执行详情</TextLink>}
+        {run && (simple ? <details className="task-stages">
+          <summary>查看执行详情</summary>
+          {execution && <ModelDetails config={execution} />}
+          <ol>{(task?.chain.runs.map(({ run: stage }) => stage) ?? [run]).map((stage) =>
+            <li key={stage.id}><TextLink to={"#router/" + run.id + "?details=" + stage.id}>查看第 {stage.id} 轮详情</TextLink></li>)}</ol>
+        </details> : <TextLink to={"#router/" + run.id + "?details=1"}>查看执行详情</TextLink>)}
         {!run && dispatch && submission && <Button onClick={() => void submit(submission.draft, true)}>刷新路由结果</Button>}
       </> : page?.error ? <><ErrorLine>{page.error}</ErrorLine><Button onClick={() => setRetry((value) => value + 1)}>重新读取任务</Button></> :
       task === null && id ? <p className="muted">该轮没有可确认的 Router 记录。<TextLink to={"#runs/" + id}>查看轮次详情</TextLink></p> :
@@ -299,16 +309,16 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
         if (!canSend || inFlight.current || !project?.scope || epoch.aborted) return;
         const hash = location.hash.split("?")[0];
         if (id ? hash !== "#router/" + id : hash !== "" && hash !== "#router") return;
-        const body = { message: text, projectId, projectScope: project.scope, needsPlan: mode === "direct" ? needsPlan : undefined, executionProfile: choice,
-          requirements: mode === "direct" ? { ...requirements, complexity: canPlan ? "complex" as const : "simple" as const } : undefined };
+        const body = { message: text, projectId, projectScope: project.scope, needsPlan: effectiveMode === "direct" ? needsPlan : undefined, executionProfile: effectiveChoice,
+          requirements: effectiveMode === "direct" ? { ...requirements, complexity: canPlan ? "complex" as const : "simple" as const } : undefined };
         const previous = pending.current;
         const requestId = previous?.body.requestId;
-        const unchanged = previous?.mode === mode && JSON.stringify(previous.body) === JSON.stringify({ requestId, ...body });
+        const unchanged = previous?.mode === effectiveMode && JSON.stringify(previous.body) === JSON.stringify({ requestId, ...body });
         if (!unchanged && previous && suspectSubmit.current) {
           setError("上次提交结果未确认。请保留原内容、项目和执行方案重试，或核对轮次或事件后开始新任务。");
           return;
         }
-        const request = unchanged ? previous : { body: { requestId: crypto.randomUUID(), ...body }, mode, projectName: project.name };
+        const request = unchanged ? previous : { body: { requestId: crypto.randomUUID(), ...body }, mode: effectiveMode, projectName: project.name };
         pending.current = request;
         void submit(request);
       }}>
@@ -320,6 +330,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
             event.currentTarget.form?.requestSubmit();
           }} />
         <div className="composer-tools">
+          {simple ? <span className="composer-auto">自动执行</span> : <>
           <div className="composer-select"><select aria-label="执行模式" disabled={!!busy} value={mode} onChange={(event) => changeMode(event.target.value as RouterMode)}>
             <option value="auto">{modeLabel.auto}</option><option value="direct">{modeLabel.direct}</option>
           </select><ChevronDown size={13} /></div>
@@ -351,6 +362,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
               </div>
             </div>}
           </div>
+          </>}
           <div className="composer-send">
             {count >= ROUTER_MESSAGE_LIMIT * .85 && <span className={count > ROUTER_MESSAGE_LIMIT ? "router-limit" : "muted"}>{count}/{ROUTER_MESSAGE_LIMIT}</span>}
             <button type="submit" className="task-send" aria-label={busy ? "处理中" : "发送"} title="发送（Enter）" disabled={!canSend || !!busy}>
@@ -370,7 +382,10 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
       </div>}
       {uncertain && <div className="task-project-error"><ErrorLine>中台数据已变更，原提交结果未知。请先核对轮次或事件，再开始新任务。</ErrorLine>
         <Button onClick={() => { setUncertain(null); suspectSubmit.current = false; setText(""); }}>已核对，清空草稿</Button></div>}
-      {error && <ErrorLine>{error}</ErrorLine>}
+      {error && <ErrorLine>{error}{simple && !suspectSubmit.current && <> <TextLink to="#settings">检查设置</TextLink></>}</ErrorLine>}
+      {simple && !work.loading && !work.projectError && !work.classifierModel && <p className="muted">请先在 <TextLink to="#settings">设置</TextLink> 中连接 AI。</p>}
+      {error && originalRequest && !busy && !uncertain && <Button disabled={!canRetryOriginal}
+        onClick={() => void submit(originalRequest, originalRequest.body.message !== text)}>按原请求重试</Button>}
       {(work.projectError || project?.error) && <div className="task-project-error"><ErrorLine>{work.projectError || project?.error}</ErrorLine>
         <Button onClick={work.reloadProjects}>重新加载项目</Button></div>}
       {!work.loading && !projects.length && <Button icon={Plus} onClick={add}>添加项目</Button>}

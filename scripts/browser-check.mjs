@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { checkSimpleMode } from "./browser-simple-check.mjs";
 import { fixture } from "./fixture.mjs";
 
 const sandbox = await mkdtemp(join(tmpdir(), "autoloop-console-"));
@@ -117,6 +118,8 @@ try {
   browser = await chromium.launch(process.env.AUTOLOOP_BROWSER_CHANNEL ? { channel: process.env.AUTOLOOP_BROWSER_CHANNEL } : {});
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, timezoneId: "Asia/Shanghai" });
   const page = await context.newPage();
+  await page.goto(address);
+  await page.getByRole("button", { name: "切换高级模式" }).click();
   page.setDefaultTimeout(12_000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -191,6 +194,7 @@ try {
   assert.equal((await hub.state()).recentCards.find((card) => card.title === "知识库索引已更新").state, "closed");
 
   const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await mobile.addInitScript(() => localStorage.setItem("autoloop-mode", "advanced"));
   const phone = await mobile.newPage();
   await openConsole(phone, address);
   await noOverflow(phone);
@@ -737,6 +741,7 @@ try {
   assert.equal(new URL(recovery.url()).hash, "#router/" + direct.run);
   await recovery.close();
 
+  await checkSimpleMode({ browser, address, hub, screenshots: shot ? screenshots : null, sandbox });
   await hub.close();
   await page.getByRole("button", { name: "刷新状态" }).click();
   await page.locator(".topbar").getByText("中台离线", { exact: true }).waitFor();

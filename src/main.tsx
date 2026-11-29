@@ -15,6 +15,7 @@ import { EventFeed, RunDetail, Runs } from "./runs.tsx";
 import type { Act } from "./runs.tsx";
 import { Badge, Button, Confirm, Empty, ErrorLine, Heading, Notice } from "./ui.tsx";
 import type { Action } from "./ui.tsx";
+import { Help, SetupGuide, SimpleSettings } from "./simple-settings.tsx";
 import "./styles.css";
 
 const navigation = [
@@ -27,6 +28,7 @@ const navigation = [
   { id: "settings", name: "运行设置", icon: Settings2 },
 ] as const;
 
+const helpRoute = { id: "help", name: "帮助" } as const;
 const defaultRoute = { id: "router", name: "新建任务" } as const;
 type Session = { csrf: string };
 type Theme = "dark" | "light";
@@ -36,7 +38,7 @@ function readRoute() {
   const [path, part] = address[0].split("/");
   let detail: string | null = null;
   if (part) try { detail = decodeURIComponent(part); } catch { /* The invalid detail stays closed. */ }
-  return { page: navigation.find((item) => item.id === path) ?? defaultRoute, detail, query: new URLSearchParams(address[1]) };
+  return { page: navigation.find((item) => item.id === path) ?? (path === "help" ? helpRoute : defaultRoute), detail, query: new URLSearchParams(address[1]) };
 }
 
 function positiveId(value: string | null) {
@@ -44,11 +46,14 @@ function positiveId(value: string | null) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function Brand() {
-  return <div className="brand"><img src="/mark.svg" alt="" width="39" height="39" /><div><strong>Autoloop</strong><small>AGENT 工作台</small></div></div>;
+function Brand({ simple }: { simple: boolean }) {
+  return <div className="brand"><img src="/mark.svg" alt="" width="39" height="39" /><div><strong>Autoloop</strong>{!simple && <small>AGENT 工作台</small>}</div></div>;
 }
 
 function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): void; theme: Theme; setTheme(value: Theme): void }) {
+  const [simple, setSimple] = useState(() => localStorage.getItem("autoloop-mode") !== "advanced");
+  const [guide, setGuide] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState(() => localStorage.getItem("autoloop-guide-dismissed") === "true");
   const [route, setRoute] = useState(() => ({ ...readRoute(), visit: 0 }));
   const [taskTarget, setTaskTarget] = useState<{ visit: number; epoch: AbortSignal; id: string }>();
   const [mobileNav, setMobileNav] = useState(false);
@@ -89,6 +94,16 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     if (location.hash !== hash) location.hash = hash;
     else setMobileNav(false);
   };
+  const toggleMode = () => {
+    if (!simple && !["router", "approvals", "settings", "help"].includes(route.page.id)) navigate("#settings");
+    localStorage.setItem("autoloop-mode", simple ? "advanced" : "simple");
+    setSimple(!simple);
+  };
+  const closeGuide = () => {
+    setGuide(false);
+    setGuideDismissed(true);
+    localStorage.setItem("autoloop-guide-dismissed", "true");
+  };
   const freshTask = () => {
     if (routerPending) return;
     setReset((value) => value + 1);
@@ -120,6 +135,14 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const detailId = positiveId(route.detail);
   const upToDate = state && !live.error;
   const activeTask = pid === "router" ? detailId : null;
+  const visibleNavigation = simple ? navigation.filter(({ id }) => id === "settings" || id === "approvals") : navigation;
+  const pendingConfirmations = state?.cards.filter((card) => card.state === "open").length ?? 0;
+  const needsSetup = !work.classifierModel || !work.projects.some((project) => project.scope && project.execution && !project.error);
+  useEffect(() => {
+    if (!guideDismissed && simple && pid === "router" && !detailId && !adding && online === true &&
+        !work.loading && !work.projectError && needsSetup) setGuide(true);
+  }, [guideDismissed, simple, pid, detailId, adding, online, work.loading, work.projectError, needsSetup]);
+  const pageName = simple && pid === "approvals" ? "待确认" : simple && pid === "settings" ? "设置" : route.page.name;
   const drawerId = route.query.get("details") === "1" ? detailId : positiveId(route.query.get("details"));
   const targetProject = activeTask
     ? taskTarget?.visit === route.visit && taskTarget.epoch === live.epoch ? taskTarget.id : ""
@@ -127,28 +150,35 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   return <div className={`layout ${rail ? "" : "rail-closed"} ${pid === "router" ? "router-layout" : ""}`}>
     {mobileNav && <button className="nav-scrim" type="button" aria-label="关闭导航" onClick={() => setMobileNav(false)} />}
     <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`} aria-label="工作台侧栏">
-      <a className="brand-link" href="#router" aria-label="Autoloop 新建任务" onClick={(event) => { event.preventDefault(); freshTask(); }}><Brand /></a>
+      <a className="brand-link" href="#router" aria-label="Autoloop 新建任务" onClick={(event) => { event.preventDefault(); freshTask(); }}><Brand simple={simple} /></a>
       <div className="rail-primary"><button type="button" className="rail-command rail-new" disabled={routerPending} onClick={freshTask}>
         <SquarePen size={16} /><span>新建任务</span></button>
-      <ProjectSidebar work={work} active={activeTask} targetProject={targetProject} select={(project) => {
+      <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
         if (routerPending) return;
         work.setProjectId(project.id); freshTask();
       }} open={(id) => navigate("#router/" + id)} add={addProject} remove={(project) => { setMobileNav(false); setRemoving(project); }} />
       </div>
       <nav aria-label="主导航" className="rail-management">
-        <div className="rail-section-label">管理</div>
-        {navigation.map(({ id, name, icon: Icon }) =>
+        {!simple && <div className="rail-section-label">管理</div>}
+        {visibleNavigation.map(({ id, name, icon: Icon }) =>
           <a key={id} href={"#" + id} aria-current={pid === id ? "page" : undefined} onClick={() => setMobileNav(false)}>
-            <Icon size={16} /><span>{name}</span>{id === "approvals" && !!state?.cards.length && <small className="nav-count">{state.cards.length}</small>}</a>)}
+            <Icon size={16} /><span>{simple && id === "approvals" ? "待确认" : simple && id === "settings" ? "设置" : name}</span>{id === "approvals" && pendingConfirmations > 0 && <small className="nav-count">{pendingConfirmations}</small>}</a>)}
+        {!simple && <a href="#help" aria-current={pid === "help" ? "page" : undefined}><span>帮助</span></a>}
       </nav>
+      <div className="rail-mode"><button type="button" className="rail-command" onClick={toggleMode}>
+        <Settings2 size={16} /><span>{simple ? "切换高级模式" : "切换简洁模式"}</span>
+      </button></div>
     </aside>
     <div className="workspace">
       <header className="topbar">
         <div className="breadcrumb"><Button className="icon-button mobile-menu" icon={Menu} aria-label="打开导航" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)} />
           <Button className="icon-button desktop-menu" icon={PanelLeft} aria-label={rail ? "折叠侧栏" : "展开侧栏"} aria-expanded={rail} onClick={() => setRail(!rail)} />
-          <strong>{pid === "router" && detailId ? "任务详情" : route.page.name}</strong></div>
+          <strong>{pid === "router" && detailId ? "任务详情" : pageName}</strong></div>
         <div className="top-actions">
-          <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? "中台在线" : online === false ? "中台离线" : "检测中"}</Badge>
+          <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? (simple ? "运行正常" : "中台在线") : online === false ? (simple ? "本机服务离线" : "中台离线") : "检测中"}</Badge>
+          {simple && pendingConfirmations > 0 && <a className="mobile-confirmations" href="#approvals" aria-label={pendingConfirmations + " 项待确认"}>
+            <ClipboardCheck size={16} /><span>{pendingConfirmations}</span>
+          </a>}
           <span className="top-divider" />
           <Button className="icon-button" icon={RefreshCw} busy={live.refreshing} aria-label="刷新状态" title="刷新状态" onClick={() => void live.refresh()} />
           <Button className="icon-button" icon={theme === "dark" ? Sun : Moon} aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"} title={theme === "dark" ? "切换浅色主题" : "切换深色主题"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")} />
@@ -157,32 +187,36 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <main className={pid === "router" ? "content router-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
         <div className="router-host" hidden={pid !== "router"}>
-          <RouterPanel visible={pid === "router"} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
+          <RouterPanel simple={simple} visible={pid === "router"} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
             work={work} send={sendRouter} act={write} add={addProject} navigate={navigate} setPending={setRouterPending} online={online && !live.error} />
         </div>
         {pid === "router" && detailId && (route.query.get("details") === "1" || drawerId) && state &&
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
-        {pid === "router" ? null : pid === "settings" ? <Settings live={live} /> : state ? <>
+        {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
+          pid === "settings" ? (simple ? <SimpleSettings work={work} live={live} act={write} addProject={addProject} theme={theme}
+            changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <Settings live={live} />) : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}
             disabled={writeDisabled} resumed={resumed} setResumed={(name, pause) => setResumed((previous) => new Map(previous).set(name, pause))} />}
           {pid === "agents" && <Agents state={state} act={write} />}
-          {pid === "approvals" && <Approvals key={live.generation} state={state} act={write} disabled={writeDisabled} id={detailId} navigate={navigate} />}
+          {pid === "approvals" && <Approvals simple={simple} key={live.generation} state={state} act={write} disabled={writeDisabled} id={detailId} navigate={navigate} />}
           {pid === "events" && <EventFeed facts={live.facts} state={state} connection={live.stream} />}
           {pid === "runs" && detailId && <RunDetail key={live.generation + ":" + detailId} id={detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#runs" + (route.query.size ? "?" + route.query : ""))} choose={setAction}
             disabled={writeDisabled} />}
         </> : <>
-          <Heading title={route.page.name} description="连接本机 Agent Autoloop 中台。" />
+          <Heading title={pageName} description="连接本机 Agent Autoloop 中台。" />
           <div className="panel">{live.error ? <Empty title="暂时无法读取中台" icon={Server}><Button icon={RefreshCw} onClick={() => void live.refresh()} busy={live.refreshing}>重新连接</Button></Empty>
             : <Empty title="正在加载中台状态" icon={LoaderCircle}>正在读取当前快照…</Empty>}</div>
         </>}
-        {upToDate && pid !== "router" && <footer className="content-foot"><span>Agent Autoloop</span><span>快照 <code>#{state.seq}</code> <span className="foot-dot">·</span> {state.timezone}</span></footer>}
+        {!simple && upToDate && pid !== "router" && <footer className="content-foot"><span>Agent Autoloop</span><span>快照 <code>#{state.seq}</code> <span className="foot-dot">·</span> {state.timezone}</span></footer>}
       </main>
     </div>
-    <ProjectDialogs work={work} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
+    {guide && <SetupGuide work={work} live={live} act={write} addProject={addProject} close={closeGuide}
+      complete={() => { closeGuide(); if (!simple) toggleMode(); navigate("#router"); }} />}
+    <ProjectDialogs work={work} simple={simple} configure={() => { if (guide) closeGuide(); navigate("#settings"); }} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
       added={(id) => { work.setProjectId(id); freshTask(); }} />
     {toast && <div className="toast"><Notice>{toast}<button type="button" onClick={() => setToast("")} aria-label="关闭提示"><X size={15} /></button></Notice></div>}
     {action && <Confirm action={action} disabled={writeDisabled} close={() => setAction(null)} complete={(message) => { setAction(null); setToast(message); }} />}
