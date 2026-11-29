@@ -14,7 +14,8 @@ if (-not $node) {
   exit 1
 }
 if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }
-$major = & $node.Source -p 'process.versions.node.split(".")[0]'
+$version = & $node.Source --version
+$major = ($version -replace '^v', '').Split('.')[0]
 if ($LASTEXITCODE -ne 0 -or [int]$major -lt 24) {
   [Console]::Error.WriteLine('Install Node.js 24 or later (https://nodejs.org/), then reopen this launcher.')
   exit 1
