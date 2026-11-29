@@ -202,10 +202,12 @@ async function start(port: number) {
       await startService(managed.web, webCheck);
     } else console.log("复用已运行的控制台。");
     console.log("控制台地址 " + address);
-    try {
-      await exec(POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", "Start-Process " + psQuote(address)],
-        { timeout: 10_000, windowsHide: true });
-    } catch { console.log("无法打开默认浏览器。请在浏览器中打开上面的地址。"); }
+    if (process.env.AUTOLOOP_OPEN_BROWSER !== "0") {
+      // A browser started through the shell can outlive the launcher and inherit its output handles.
+      const opened = spawnSync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", "Start-Process " + psQuote(address)],
+        { timeout: 10_000, stdio: "ignore", windowsHide: true });
+      if (opened.status !== 0) console.log("无法打开默认浏览器。请在浏览器中打开上面的地址。");
+    }
     console.log("服务已在后台运行，可以关闭此窗口。日志：" + managed.logs);
   } catch (error) {
     await log((error as Error).message).catch(() => {});

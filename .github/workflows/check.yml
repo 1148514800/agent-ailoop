@@ -73,10 +73,24 @@ jobs:
             mkdir -p .ci-tmp
             export TMP=$(cygpath -w "$PWD/.ci-tmp")
             export TEMP="$TMP"
+            for file in tests/*.test.ts; do
+              [[ "$file" == tests/windows-launch.test.ts ]] || tests+=("$file")
+            done
+            node --test "${tests[@]}"
+          else
+            npm test
           fi
-          npm test
           npm run build
         shell: bash
+      - name: Verify Windows launcher
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $PWD '.ci-tmp'
+          $env:TEMP = $env:TMP
+          node --test --test-isolation=none tests/windows-launch.test.ts
+          exit $LASTEXITCODE
       - name: Verify the workbench with Chromium on Windows
         if: runner.os == 'Windows'
         shell: pwsh

@@ -83,7 +83,7 @@ async function fixture(t: TestContext) {
   const path = [bin, dirname(process.execPath), join(process.env.SystemRoot!, "System32")].join(delimiter);
   const env = { ...process.env, LOCALAPPDATA: local, APPDATA: appdata, PATH: path, npm_config_prefix: "",
     AUTOLOOP_ROUTER_ENABLED: "false", AGENT_AUTOLOOP_HOME: home, AGENT_AUTOLOOP_RULES: join(home, "rules.json"),
-    AUTOLOOP_CONSOLE_PORT: String(webPort), AUTOLOOP_HUB_URL: "" };
+    AUTOLOOP_CONSOLE_PORT: String(webPort), AUTOLOOP_HUB_URL: "", AUTOLOOP_OPEN_BROWSER: "0" };
   const run = (action: "start" | "stop", input = "", extra = {}): Promise<{out: string; code: number}> =>
     new Promise((resolve, reject) => {
       const child = execFile(POWERSHELL, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(workspace, "scripts", "windows-launch.ps1"), action],
