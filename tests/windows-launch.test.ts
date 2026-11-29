@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, cp, link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { copyFile, cp, link, mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -88,16 +89,28 @@ async function fixture(t: TestContext) {
   const env = { ...process.env, LOCALAPPDATA: local, APPDATA: appdata, PATH: path, npm_config_prefix: "",
     AUTOLOOP_ROUTER_ENABLED: "false", AGENT_AUTOLOOP_HOME: home, AGENT_AUTOLOOP_RULES: join(home, "rules.json"),
     AUTOLOOP_CONSOLE_PORT: String(webPort), AUTOLOOP_HUB_URL: "", AUTOLOOP_OPEN_BROWSER: "0" };
-  const run = (action: "start" | "stop", input = "", extra = {}): Promise<{out: string; code: number}> =>
-    new Promise((resolve, reject) => {
-      const child = execFile(POWERSHELL, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(workspace, "scripts", "windows-launch.ps1"), action],
-        { cwd: fsRoot, env: { ...env, ...extra }, windowsHide: true, timeout: 90_000 }, (error, stdout, stderr) => {
-          if (error && typeof error.code !== "number") reject(error);
-          else resolve({ out: stdout + stderr, code: Number(error?.code ?? 0) });
-        });
-      child.stdin?.on("error", reject);
+  async function run(action: "start" | "stop", input = "", extra = {}) {
+    const logPath = join(fsRoot, "launcher-" + randomUUID() + ".log");
+    const log = await open(logPath, "wx");
+    try {
+      // Detached services must not keep the test waiting for an inherited stdout pipe to close.
+      const child = spawn(POWERSHELL, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(workspace, "scripts", "windows-launch.ps1"), action], {
+        cwd: fsRoot, env: { ...env, ...extra }, windowsHide: true, stdio: ["pipe", log.fd, log.fd],
+      });
+      const exited = once(child, "exit", { signal: AbortSignal.timeout(55_000) });
+      child.stdin?.on("error", () => {}); // A failed launcher can exit before consuming the input.
       child.stdin?.end(input);
-    });
+      try {
+        const [code, signal] = await exited;
+        const out = await readFile(logPath, "utf8");
+        assert.equal(signal, null, out);
+        return { out, code: Number(code) };
+      } catch (error) {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        throw new Error("Windows launcher " + action + " did not complete: " + await readFile(logPath, "utf8"), { cause: error });
+      }
+    } finally { await log.close(); }
+  }
   const start = (input = "", extra = {}) => run("start", input, extra);
   const batchStart = () => new Promise<string>((resolve, reject) => {
     const cmd = join(process.env.SystemRoot!, "System32", "cmd.exe");
@@ -114,8 +127,8 @@ async function fixture(t: TestContext) {
     return { file, value: JSON.parse(await readFile(file, "utf8")) };
   }
   t.after(async () => {
-    const stopped = await stop().catch(() => null);
-    if (stopped && stopped.code !== 0) throw new Error(stopped.out);
+    const stopped = await stop();
+    assert.equal(stopped.code, 0, stopped.out);
     await rm(fsRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   return { start, stop, batchStart, record, home, workspace, webPort, hubPort, url, env, bin, commandLog,
@@ -143,7 +156,7 @@ test("Windows first and concurrent double start, worker Unicode, clean stop and 
   const source = hubClient(f.url(f.hubPort), initial.source.key);
   const revision = (await state()).rulesRevision;
   await writeFile(f.rules, JSON.stringify(rules));
-  const event = { id: "windows-launch", type: "test.unicode", subject: "测试", summary: "中文" };
+  const event = { id: "windows-launch", type: "test.unicode", subject: "windows-launch", summary: "中文" };
   for (let n = 0; n < 60; n++) {
     if ((await state()).rulesRevision !== revision) break;
     await wait(200);
