@@ -13,6 +13,7 @@ import { redact, safeFact } from "./hub.ts";
 import type { Hub } from "./hub.ts";
 import { pickProjectFolder } from "./project-folder-picker.ts";
 import { RouterError } from "./router.ts";
+import type { RouterSettingsService } from "./router-settings.ts";
 import type { RouterHandler } from "./router-dispatch.ts";
 
 const COOKIE = "autoloop_console";
@@ -134,6 +135,7 @@ async function pipeFacts(upstream: Response, res: ServerResponse, signal: AbortS
 
 export function createConsole(options: {
   loadHub(): Promise<Hub>; router?: RouterHandler;
+  routerSettings?: RouterSettingsService;
   pickFolder?: typeof pickProjectFolder;
   feishuStatus?: () => FeishuChatStatus;
   instance?: string;
@@ -203,6 +205,27 @@ export function createConsole(options: {
           AbortSignal.timeout(Math.max(1, session.until - Date.now()))]);
         const directory = await (options.pickFolder ?? pickProjectFolder)(signal);
         if (!res.destroyed) json(res, 200, { directory });
+        return;
+      }
+      const settingsPath = "/api/router/config";
+      const readSettings = req.method === "GET" && url.pathname === settingsPath;
+      const settingsAction = req.method !== "POST" ? undefined :
+        url.pathname === settingsPath ? "save" : url.pathname === settingsPath + "/test" ? "test" :
+          url.pathname === settingsPath + "/test-and-save" ? "test-and-save" : undefined;
+      if ((readSettings || settingsAction) && !url.search) {
+        if (req.socket.remoteAddress !== "127.0.0.1" && req.socket.remoteAddress !== "::ffff:127.0.0.1") {
+          throw new RequestError(403, "只能从本机控制台管理 AI 配置。");
+        }
+        if (!options.routerSettings) throw new RouterError(503, "控制台未加载 AI 配置服务。");
+        const gone = new AbortController();
+        res.once("close", () => gone.abort());
+        const signal = AbortSignal.any([gone.signal, session.stop.signal]);
+        const result = settingsAction ? await options.routerSettings.apply(await readObject(req), req.headers["if-match"], settingsAction, signal)
+          : await options.routerSettings.read();
+        if (!res.destroyed) {
+          res.setHeader("etag", result.revision);
+          json(res, 200, "tested" in result ? { settings: result.settings, tested: result.tested } : result.settings);
+        }
         return;
       }
       const routerProjects = req.method === "GET" && url.pathname === "/api/router/projects";

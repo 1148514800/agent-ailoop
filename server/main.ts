@@ -9,6 +9,7 @@ import { dataHome } from "./router-rule-config.ts";
 import { loadHub } from "./hub.ts";
 import { createConsole } from "./proxy.ts";
 import { createRouter } from "./router-dispatch.ts";
+import { createRouterSettings } from "./router-settings.ts";
 import { localRouterConfig, localRouterKey } from "./router.ts";
 
 const root = join(import.meta.dirname, "..");
@@ -55,7 +56,7 @@ if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port > 65535) {
 const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub });
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
 const server = createConsole({
-  loadHub, router, frontend: serve, feishuStatus: feishu.status,
+  loadHub, router, routerSettings: createRouterSettings(root), frontend: serve, feishuStatus: feishu.status,
   instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,
 });
 server.on("error", (error: NodeJS.ErrnoException) => {

@@ -754,3 +754,7 @@ try {
   assert.deepEqual(errors, []);
   console.log("通过。Chromium + 临时真实中台验证项目绑定、审批分支、重试与取消、代次恢复和原有控制台流程。");
 } finally { await dispose(); }
+
+const configChecks = spawn(process.execPath, [join(import.meta.dirname, "browser-ai-config.mjs"), ...process.argv.slice(2)], { stdio: "inherit" });
+const [code] = await once(configChecks, "exit");
+assert.equal(code, 0, "AI configuration browser checks failed");

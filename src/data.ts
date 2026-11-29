@@ -5,17 +5,18 @@ export class ApiError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-export async function api<T>(path: string, opts: { body?: object; csrf?: string; signal?: AbortSignal } = {}): Promise<T> {
+export async function api<T>(path: string, opts: { body?: object; csrf?: string; signal?: AbortSignal; revision?: string; onResponse?(response: Response): void } = {}): Promise<T> {
   const response = await fetch("/api" + path, {
     signal: opts.signal, credentials: "same-origin", cache: "no-store",
     ...(opts.body && {
       method: "POST",
-      headers: { "content-type": "application/json", ...(opts.csrf && { "x-console-csrf": opts.csrf }) },
+      headers: { "content-type": "application/json", ...(opts.csrf && { "x-console-csrf": opts.csrf }), ...(opts.revision && { "if-match": opts.revision }) },
       body: JSON.stringify(opts.body),
     }),
   });
   const data = await response.json();
   if (!response.ok) throw new ApiError(response.status, data.error ?? "请求失败，请稍后再试。");
+  opts.onResponse?.(response);
   return data as T;
 }
 
