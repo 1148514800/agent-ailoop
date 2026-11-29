@@ -543,3 +543,24 @@ dialog::backdrop { background: var(--overlay); }
 .task-state-amber { color: var(--amber); }
 .task-composer-project { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; }
 .task-composer-project .task-project-select { max-width: min(240px, 62vw); }
+
+.rail-mode { margin-top: auto; padding: 12px 4px 4px; }
+.rail-mode .rail-command { width: 100%; color: var(--muted); }
+.composer-auto { margin-inline-end: auto; padding: 7px 9px; color: var(--muted); font-size: .86rem; }
+.simple-settings .setup-copy, .setup-guide .setup-copy { display: grid; justify-items: start; gap: 10px; min-width: 0; }
+.simple-settings .panel > .setup-copy, .help-grid .panel > ol, .help-grid .panel > dl { padding: 14px 16px 16px; }
+.help-grid .panel > ol { margin: 0; padding-inline-start: 36px; }
+.help-grid .panel > dl { margin: 0; }
+.simple-settings p, .setup-guide p { margin: 0; }
+.simple-settings details p, .setup-guide details p { margin: 8px 0; }
+.simple-settings summary, .setup-guide summary { cursor: pointer; color: var(--accent); }
+.setup-guide { max-height: min(88dvh, 740px); overflow: auto; }
+.setup-guide .setup-steps { padding: 0; display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; list-style: none; }
+.setup-guide .setup-steps [aria-current] { background: var(--accent-bg); color: var(--accent); }
+.setup-guide .setup-copy .panel { width: 100%; }
+.setup-glossary dd { margin: 3px 0 12px; color: var(--muted); }
+.help-grid li { margin-bottom: 6px; }
+.mobile-confirmations { display: none; }
+@media (max-width: 760px) {
+  .mobile-confirmations { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); padding: 5px; }
+}

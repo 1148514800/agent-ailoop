@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { consoleIdentity } from "./console-identity.ts";
 import { createFeishuChat } from "./feishu-chat.ts";
 import { dataHome } from "./router-rule-config.ts";
 import { loadHub } from "./hub.ts";
@@ -53,7 +54,10 @@ if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port > 65535) {
 }
 const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub });
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
-const server = createConsole({ loadHub, router, frontend: serve, feishuStatus: feishu.status });
+const server = createConsole({
+  loadHub, router, frontend: serve, feishuStatus: feishu.status,
+  instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,
+});
 server.on("error", (error: NodeJS.ErrnoException) => {
   console.error(error.code === "EADDRINUSE" ? "端口已占用，请指定其他 AUTOLOOP_CONSOLE_PORT。" : "无法启动本地控制台。");
   process.exit(1);

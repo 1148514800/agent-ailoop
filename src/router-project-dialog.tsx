@@ -5,7 +5,9 @@ import { api, messageOf } from "./data.ts";
 import type { Act } from "./runs.tsx";
 import { Button, ErrorLine } from "./ui.tsx";
 
-export function RouterProjectDialog({ act, close, added }: { act: Act; close(): void; added(id: string): void }) {
+export function RouterProjectDialog({ act, close, added, simple, preferredAgent, configure }: {
+  act: Act; close(): void; added(id: string): void; simple: boolean; preferredAgent?: string; configure(): void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const directoryId = useId();
   const [agents, setAgents] = useState<RouterProjectOptions["agents"] | null>(null);
@@ -62,14 +64,18 @@ export function RouterProjectDialog({ act, close, added }: { act: Act; close(): 
         </div>
         {browseError && <ErrorLine>{browseError}</ErrorLine>}
       </div>
-      <label className="field">执行 Agent
-        <select name="agentId" key={agents === null ? "loading" : "loaded"} defaultValue={agents?.find(({ id }) => id === "codex")?.id ?? agents?.[0]?.id}
+      <label className="field">{simple ? "执行助手" : "执行 Agent"}
+        <select name="agentId" key={agents === null ? "loading" : "loaded"} defaultValue={simple ? agents?.find(({ id }) => id === preferredAgent)?.id ??
+            (agents?.length === 1 ? agents[0].id : "") : agents?.find(({ id }) => id === "codex")?.id ?? agents?.[0]?.id}
           required disabled={saving || !agents?.length}>
+          {simple && !!agents?.length && <option value="" disabled>选择执行助手</option>}
           {!agents?.length && <option value="">{agents ? "没有已注册 Agent" : "正在读取 Agent…"}</option>}
           {agents?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>
       </label>
       {error && <ErrorLine>{error}</ErrorLine>}
+      {simple && agents?.length === 0 && <div className="setup-copy"><p>请先添加执行助手，再保存项目。</p>
+        <Button onClick={configure}>打开设置</Button></div>}
       <div className="dialog-actions">
         <Button onClick={close} disabled={busy}>取消</Button>
         <Button type="submit" variant="primary" busy={saving} disabled={browsing || !agents?.length}>保存项目</Button>

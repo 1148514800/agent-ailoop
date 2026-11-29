@@ -14,8 +14,8 @@ export function Badge({ children, tone = "neutral", dot = false }: { children: R
   return <span className={`badge tone-${tone}`}>{dot && <i aria-hidden="true" />}{children}</span>;
 }
 
-export function Heading({ title, description, children }: { title: string; description: string; children?: ReactNode }) {
-  return <div className="page-heading"><div><h1>{title}</h1><p>{description}</p></div>{children && <div className="heading-actions">{children}</div>}</div>;
+export function Heading({ title, description, children }: { title: string; description?: string; children?: ReactNode }) {
+  return <div className="page-heading"><div><h1>{title}</h1>{description && <p>{description}</p>}</div>{children && <div className="heading-actions">{children}</div>}</div>;
 }
 
 export function Panel({ title, icon: Icon, extra, children, className = "", subtitle }: {

@@ -110,7 +110,8 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal) {
 
 export type RouterWorkspace = ReturnType<typeof useRouterWorkspace>;
 
-export function ProjectSidebar({ work, active, targetProject, select, open, add, remove }: {
+export function ProjectSidebar({ work, active, targetProject, select, open, add, remove, simple }: {
+  simple: boolean;
   work: RouterWorkspace; active: number | null; targetProject: string; select(project: RouterProject): void; open(id: number): void;
   add(): void; remove(project: RouterProject): void;
 }) {
@@ -129,9 +130,9 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
   const taskLink = ({ run, title }: typeof matching[number]) => {
     const [label, tone] = runLabels[runStatus(run)] ?? runLabels.unknown;
     const stageLabel = "初始轮次 · " + label;
-    return <a key={run.id} className="project-task" href={"#router/" + run.id} title={title + " · Run #" + run.id + " · " + stageLabel}
+    return <a key={run.id} className="project-task" href={"#router/" + run.id} title={simple ? title : title + " · Run #" + run.id + " · " + stageLabel}
       aria-current={active === run.id ? "page" : undefined} onClick={(event) => { event.preventDefault(); open(run.id); }}>
-      <span className={"task-dot task-dot-" + (tone === "green" ? "neutral" : tone)} aria-label={stageLabel} /><span>{title}</span>
+      <span className={"task-dot task-dot-" + (tone === "green" ? "neutral" : tone)} aria-hidden={simple || undefined} aria-label={simple ? undefined : stageLabel} /><span>{title}</span>
     </a>;
   };
   return <>
@@ -139,7 +140,7 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
       <Search size={16} /><span>搜索任务</span>
     </button>
     {search !== null && <div className="rail-search"><input aria-label="搜索已加载任务" autoFocus value={search}
-      placeholder="标题或 Run ID" onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => {
+      placeholder={simple ? "搜索任务标题" : "标题或 Run ID"} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => {
         if (event.key === "Escape") setSearch(null);
       }} /></div>}
     <div className="rail-projects">
@@ -178,22 +179,23 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
   </>;
 }
 
-export function ProjectDialogs({ work, act, adding, removing, close, added }: {
-  work: RouterWorkspace; act: Act; adding: boolean; removing: RouterProject | null; close(): void; added(id: string): void;
+export function ProjectDialogs({ work, act, adding, removing, close, added, simple, configure }: {
+  work: RouterWorkspace; act: Act; simple: boolean; configure(): void; adding: boolean; removing: RouterProject | null; close(): void; added(id: string): void;
 }) {
   return <>
-    {adding && <RouterProjectDialog act={act} close={close} added={(id) => {
+    {adding && <RouterProjectDialog act={act} simple={simple} preferredAgent={work.project?.execution?.agent} close={close}
+      configure={() => { close(); configure(); }} added={(id) => {
       close(); work.reloadProjects(); added(id); work.setNotice("项目已添加。");
     }} />}
     {removing && <Confirm disabled={false} close={close} complete={(message) => {
       close(); work.reloadProjects(); work.setNotice(message);
     }} action={{
       title: "移除项目",
-      description: `将「${removing.name}」（${removing.directory}）从 AI Router 的目标项目中移除。工程文件、规则和历史记录会保留。`,
+      description: `将「${removing.name}」（${removing.directory}）从任务工作台移除。工程文件、规则和历史记录会保留。`,
       confirm: "确认移除", danger: true,
       async run() {
         await act("/router/projects/remove", { projectId: removing.id });
-        return "项目已从 AI Router 移除。";
+        return simple ? "项目已从工作台移除。" : "项目已从 AI Router 移除。";
       },
     }} />}
   </>;

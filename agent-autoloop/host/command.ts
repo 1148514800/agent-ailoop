@@ -1,7 +1,8 @@
 // Node cannot exec a Windows npm .cmd shim. Run what it points at (a JavaScript entry or a native program) directly so
 // multiline arguments never become cmd source.
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -32,10 +33,22 @@ export function findOnPath(name: string, extensions = [".exe", ".com", ".cmd", "
     ...(extensions.includes(path.extname(name).toLowerCase()) ? [name] : []),
     ...order.map((ext) => name + ext),
   ];
-  for (const entry of (process.env.PATH ?? "").split(";")) {
-    const folder = entry.trim().replace(/^"(.*)"$/, "$1");
-    if (!folder) continue;
-    for (const file of names.map((each) => path.join(folder, each))) if (existsSync(file)) return file;
+  const folders = [
+    ...(process.env.PATH ?? "").split(";"),
+    process.env.npm_config_prefix,
+    process.env.APPDATA && path.join(process.env.APPDATA, "npm"),
+    path.join(homedir(), ".local", "bin"),
+  ];
+  for (const entry of folders) {
+    const folder = entry?.trim().replace(/^"(.*)"$/, "$1");
+    if (!folder || !path.isAbsolute(folder)) continue;
+    for (const file of names.map((each) => path.join(folder, each))) {
+      try {
+        if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+      } catch {
+        /* An inaccessible PATH entry should not hide later installations. */
+      }
+    }
   }
   return null;
 }
@@ -85,11 +98,12 @@ const encoded = (script: string) => [
   ).toString("base64"),
 ];
 
-export function powershell(script: string) {
+export function powershell(script: string, timeout?: number) {
   return execFileSync(POWERSHELL, encoded(script), {
     encoding: "utf8",
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
+    timeout,
   }).trim();
 }
 

@@ -959,7 +959,7 @@ test("a stale owner and Hub confirmation timeout leave a recoverable, runnable p
 });
 
 
-test("Feishu private messages route once, resume delivery after restart and follow approvals in the Hub", { timeout: 35000, skip: process.platform === "win32" }, async () => {
+test("Feishu private messages route once, resume delivery after restart and follow approvals in the Hub", { timeout: 45000 }, async () => {
   const { setTimeout: delay } = await import("node:timers/promises");
   const { appendFile } = await import("node:fs/promises");
   const { createFeishuChat } = await import("../server/feishu-chat.ts");
@@ -969,8 +969,11 @@ test("Feishu private messages route once, resume delivery after restart and foll
   const restartMarker = join(folder, "restart");
   const starts = join(folder, "starts");
   await Promise.all([input, output, starts].map((file) => writeFile(file, "")));
-  const program = join(folder, "lark-cli");
-  await writeFile(program, "#!/bin/sh\nexec " + JSON.stringify(process.execPath) + " " + JSON.stringify(join(folder, "cli.mjs")) + ' "$@"\n', { mode: 0o700 });
+  const windows = process.platform === "win32";
+  const program = join(folder, windows ? "lark-cli.cmd" : "lark-cli");
+  const shim = windows ? '@ECHO off\r\nnode "%~dp0\\cli.mjs" %*\r\n'
+    : "#!/bin/sh\nexec " + JSON.stringify(process.execPath) + " " + JSON.stringify(join(folder, "cli.mjs")) + ' "$@"\n';
+  await writeFile(program, shim, { mode: 0o700 });
   await writeFile(join(folder, "cli.mjs"), `
     import * as fs from "node:fs";
     const a = process.argv.slice(2);

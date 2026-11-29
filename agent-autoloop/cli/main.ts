@@ -32,7 +32,7 @@ const PROGRAM = path.join(ROOT, "bin", "agent-autoloop.ts");
 
 const HELP = `Agent 自动化中台
 
-  agent-autoloop init [--agent claude|codex] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
+  agent-autoloop init [--agent claude|codex|dsh] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
                                     在这台电脑上装好：一个人一台电脑就够
   agent-autoloop try                     用你的 Agent 跑一遍完整流程
   agent-autoloop why <第几轮> [--json]  查看时间线；--json 输出原始事实
@@ -82,9 +82,9 @@ const HELP = `Agent 自动化中台
 
 配置和数据在 ${HOME}。规则在 ${RULES_FILE}，改了自动生效。`;
 
-const INIT_USAGE = `用法：agent-autoloop init [--agent claude|codex] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
+const INIT_USAGE = `用法：agent-autoloop init [--agent claude|codex|dsh] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
 
-  --agent      只接这个 Agent：claude 或 codex。不写就接本机装好的全部
+  --agent      只接这个 Agent：claude、codex 或 dsh。不写就检测 Claude Code 和 Codex
   --command    改用别的命令行 Agent；{prompt} 会作为一个独立参数传进去，带空格的路径用引号括起来；
                这台电脑上找不到这个程序就不装
   --port       中台监听的端口，默认 3350
@@ -254,8 +254,8 @@ function linkSkill() {
 function howToRun() {
   if (process.platform === "win32") {
     const found = findOnPath("agent-autoloop");
-    if (found && realpathSync(found) === realpathSync(path.join(ROOT, "bin", "agent-autoloop.cmd")))
-      return "agent-autoloop";
+    const installed = path.join(ROOT, "bin", "agent-autoloop.cmd");
+    if (found && existsSync(installed) && realpathSync(found) === realpathSync(installed)) return "agent-autoloop";
     return `& ${psQuote(process.execPath)} ${psQuote(PROGRAM)}`;
   }
   const found = spawnSync("/bin/sh", ["-c", "command -v agent-autoloop"], { encoding: "utf8" }).stdout.trim();
@@ -322,13 +322,15 @@ async function agentsToUse(named: Flags, worker: string) {
     contextFile: "",
     folder: "",
   } as const;
-  for (const name of ["claude", "codex"]) {
+  const names = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness" };
+  const supported = wanted === "dsh" ? (["dsh"] as const) : (["claude", "codex"] as const);
+  for (const name of supported) {
     if (wanted && wanted !== name) continue;
     const adapter = await adapterFor(name);
     try {
       // An adapter finds its program to build the command line, and throws if it's not there.
       adapter.command(emptyTurn);
-      agents[name] = { name: name === "claude" ? "Claude Code" : "Codex", worker, use: name };
+      agents[name] = { name: names[name], worker, use: name };
     } catch {}
   }
   return agents;
@@ -348,7 +350,7 @@ async function init(args: string[]) {
   const agents = await agentsToUse(named, worker);
   if (!Object.keys(agents).length) {
     return fail(
-      "这台电脑上没找到 Claude Code 或 Codex。先装好并登录，" +
+      "这台电脑上没找到可用的 Agent。先装好并登录，" +
         "或者用 --command 指定别的命令行 Agent，比如 --command 'hermes chat -Q -q {prompt}'",
     );
   }

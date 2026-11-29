@@ -28,6 +28,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install older Node for Windows launcher tests
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Record older Node location
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $oldNode = Split-Path -Parent (Get-Command node.exe).Source
+          "AUTOLOOP_TEST_OLD_NODE_DIR=$oldNode" >> $env:GITHUB_ENV
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -61,10 +73,35 @@ jobs:
             mkdir -p .ci-tmp
             export TMP=$(cygpath -w "$PWD/.ci-tmp")
             export TEMP="$TMP"
+            for file in tests/*.test.ts; do
+              [[ "$file" == tests/windows-launch.test.ts ]] || tests+=("$file")
+            done
+            node --test "${tests[@]}"
+          else
+            npm test
           fi
-          npm test
           npm run build
         shell: bash
+      - name: Verify Windows launcher
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $PWD '.ci-tmp'
+          $env:TEMP = $env:TMP
+          node --test --test-isolation=none tests/windows-launch.test.ts
+          exit $LASTEXITCODE
+      - name: Verify the workbench with Chromium on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $PWD '.ci-tmp'
+          $env:TEMP = $env:TMP
+          $env:AUTOLOOP_TEST_SCREENSHOTS = Join-Path $env:RUNNER_TEMP 'autoloop-screenshots'
+          npx playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:browser -- --screenshots
+          exit $LASTEXITCODE
       - name: Install Hub dependencies
         working-directory: agent-autoloop
         run: npm ci
@@ -83,10 +120,24 @@ jobs:
         working-directory: agent-autoloop
         run: npm run test:quick
       - name: Test Hub on Windows
-        if: steps.scope.outputs.hub_changed == 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         working-directory: agent-autoloop
         run: npm run test:windows
       - name: Simulate Hub scheduling and delivery
         if: steps.scope.outputs.hub_changed == 'true' && runner.os == 'Linux'
         working-directory: agent-autoloop
         run: npm run test:sim
+      - name: Smoke-test native Hub installation on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          # The native installer clones a standalone Hub repository.
+          hub_checkout=$(mktemp -d)
+          trap 'rm -rf "$hub_checkout"' EXIT
+          git archive HEAD:agent-autoloop | tar -xf - -C "$hub_checkout"
+          git -C "$hub_checkout" init -q
+          git -C "$hub_checkout" -c core.autocrlf=false add --all
+          git -C "$hub_checkout" -c user.name=CI -c user.email=ci@example.invalid commit -qm "Hub snapshot for Windows installation"
+          cd "$hub_checkout"
+          node scripts/install-smoke-windows.ts

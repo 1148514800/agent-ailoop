@@ -1,5 +1,6 @@
 # Agent Autoloop Console
 
+日常任务可从 [简洁模式快速开始](docs/QUICK_START.md) 入手。完整控制项在侧栏的高级模式中。
 同一个仓库包含 Agent Autoloop 中台和它的本地 Web 控制台。在浏览器里查看任务、控制规则、回复卡片并跟踪中台事件。
 
 - [`agent-autoloop/`](agent-autoloop/) 包含完整的 Agent Autoloop 源码、CLI、插件和测试，保留 [上游 MIT 许可](agent-autoloop/LICENSE)。源码对应已验证的 [上游提交 `ca5c0ff`](https://github.com/KKKKhazix/agent-autoloop/commit/ca5c0ffe2c92be17502c4f1a75cdb71823eeafef)。
@@ -24,6 +25,24 @@
 在 Finder 双击 [关闭控制台.command](关闭控制台.command)，即可关闭由本启动器启动的 Web 控制台和中台。配置、密钥与运行记录保留。启动时复用的外部服务仍由原方式管理。若使用自定义数据目录或控制台端口，关闭时沿用启动时的设置。
 
 中台按上游停机方式退出。已经派出的 Agent 进程可能继续执行，重启中台后会接续处理。
+
+### Windows 双击启动与关闭
+
+在 Windows 10 或 11 的普通用户桌面安装 [Node.js 24 或更新版本](https://nodejs.org/)（含 npm），再安装并登录 Codex、DeepSeek Harness 或 Claude Code。可在 PowerShell 运行 `node -v` 和 `npm.cmd -v` 检查。启动器使用系统 Windows PowerShell，无需管理员权限、WSL、Docker 或修改系统执行策略。
+
+1. 解压或检出项目，双击根目录的 `启动控制台.bat`。支持含中文、空格的路径以及其他盘符。
+2. 首次启动时选择已安装的 Agent，或输入自定义命令，再确认 Hub 端口。Hub 默认用 `3350`，控制台默认打开 [http://127.0.0.1:4175](http://127.0.0.1:4175)。
+3. 在网页的「项目 → 添加项目 → 浏览文件夹」中选择工程，再指定 Agent。无可用桌面时可手动输入绝对路径，例如 `D:\开发 工程\示例`。
+4. 关闭启动窗口后，服务在本次 Windows 登录会话中继续运行。双击同一目录的 `关闭控制台.bat` 停机。其他方式启动的 Hub 由原启动方式关闭。
+
+配置、规则和任务记录默认位于 `%USERPROFILE%\.agent-autoloop`。启动日志 `launcher.log` 和对应服务日志位于 `%LOCALAPPDATA%\Agent Autoloop\Logs`。再次启动复用已有配置，依赖与产物有效时跳过安装和构建。双击入口不会注册开机自启动。
+
+- 找不到 Node 或 npm 时，确认安装后的 PATH 并重新打开命令窗口。PowerShell 下手工运行 `npm.cmd` 可以避开自动选中的 `npm.ps1`。
+- 控制台端口冲突时，在同一个 PowerShell 设置 `$env:AUTOLOOP_CONSOLE_PORT = '4180'`，然后从该窗口调用两个 BAT 文件启停。Hub 端口冲突时，先用原启动方式停机，再检查 `config.json` 的 `url`、`hub.listen` 和本机 `hub.publicUrl`。可用 `netsh int ipv4 show excludedportrange protocol=tcp` 查看 Windows 保留的端口。
+- 启动失败时查看日志。遇到进程记录损坏，先确认对应服务已经退出，再按屏幕提示检查记录。已有 Hub 无法复用时，检查它是否使用同一数据目录的 `up.pid`、监听地址和本人配置。
+- 已有飞书授权沿用原配置。可让启动器从 PATH、npm 前缀或 `%APPDATA%\npm` 找到 `lark-cli.exe`、标准 npm `.cmd`，也可在已有飞书配置中写绝对路径。
+
+Windows 手动启动时，在项目根目录运行 `npm.cmd run hub -- init --no-service`（仅首次且没有配置时），再运行 `npm.cmd run hub -- up`。在第二个 PowerShell 窗口运行 `npm.cmd ci`、`npm.cmd run build`、`npm.cmd start`。手动启动的进程分别用各自窗口的 Ctrl+C 停止。
 
 ### 命令行启动
 
@@ -92,7 +111,7 @@ AUTOLOOP_ROUTER_MODEL=你的模型名称
 
 ### 在网页管理项目
 
-在左侧「项目」区点击「添加项目」，填写名称，再选择已有工程目录和已注册的 Agent。macOS 桌面上可点「浏览文件夹」打开系统选择窗口。也可以直接输入绝对路径，其他环境同样可以手动输入。保存后中台会热加载规则。控制台确认生效版本后刷新列表并选中新项目。本地路径须能在接单机器上使用。项目管理可以在没有模型密钥的情况下使用。
+在左侧「项目」区点击「添加项目」，填写名称，再选择已有工程目录和已注册的 Agent。macOS 和 Windows 桌面上可点「浏览文件夹」打开系统选择窗口。也可以直接输入绝对路径，其他环境同样可以手动输入。保存后中台会热加载规则。控制台确认生效版本后刷新列表并选中新项目。本地路径须能在接单机器上使用。项目管理可以在没有模型密钥的情况下使用。
 
 打开网页登记项目右侧的菜单，再点击「移除项目」。有未完成任务、待回答审批或待复查事项时，界面会说明原因。移除只取消在 AI Router 中的登记，工程、规则和历史仍可用。规则继续供已有任务、审批续办和外部来源使用。默认项目和手写规则由原配置管理。
 
@@ -221,4 +240,4 @@ npm run test:browser -- --screenshots
 - 审批历史受中台快照限制，最多显示最近 20 张已处理卡片。暂停详情最多显示最近 20 条待补跑事件，实际补跑范围由中台按起始时间计算。
 - 时间线展示中台日志。CLI 或模型服务未回传实际采用的模型和思考强度，控制台显示已确认的配置。
 - 外部定时任务只展示计划。中台规则的暂停、运行和补跑操作只针对中台可控制的规则。
-- 上游版本较旧时，可能缺少用量、规则控制或其他扩展字段。浏览器验收在 macOS 上执行，Windows 与 Linux 的本地启动流程尚未实机验证。
+- 上游版本较旧时，可能缺少用量、规则控制或其他扩展字段。Windows 桌面与真实 Agent 的验收状态见 [v0.4.6 验收报告](docs/V0.4.6_REPORT.md)。

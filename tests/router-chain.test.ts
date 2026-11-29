@@ -42,3 +42,17 @@ test("an answered card cannot turn the original summary into a final result with
   assert.match(taskProgress(waiting).label, /等待后续任务/);
   assert.equal(taskProgress(waiting).finished, false);
 });
+
+test("simple mode distinguishes retry, failure, stop, and unknown without treating unfinished work as completed", () => {
+  const cases = [
+    [{ state: "queued", attempts: 1 }, "遇到问题，等待重试", false],
+    [{ state: "cancelled", summary: "连续 3 次没跑成" }, "任务执行失败", true],
+    [{ state: "cancelled" }, "任务已停止", true],
+    [{ state: "unknown" }, "暂时无法确认执行状态", false],
+  ] as const;
+  for (const [change, label, finished] of cases) {
+    const result = taskProgress({ incomplete: false, runs: [{ run: { ...root.run, ...change }, approvals: [] }] }, true);
+    assert.equal(result.label, label);
+    assert.equal(result.finished, finished);
+  }
+});

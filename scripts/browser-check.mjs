@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { checkSimpleMode } from "./browser-simple-check.mjs";
 import { fixture } from "./fixture.mjs";
 
 const sandbox = await mkdtemp(join(tmpdir(), "autoloop-console-"));
@@ -96,7 +97,7 @@ async function openConsole(page, address) {
 }
 const capture = async (page, name) => {
   const representative = /^(router-(?:light-.+|dark-.+|mobile(?:-nav|-chain)?|history|approval|continued|chain-done|archived))$/;
-  if (shot && representative.test(name)) await page.screenshot({ path: join(screenshots, "v0.4.5-" + name + ".png"), fullPage: true, animations: "disabled" });
+  if (shot && (representative.test(name) || name === "router-full-result")) await page.screenshot({ path: join(screenshots, "v0.4.6-" + name + ".png"), fullPage: true, animations: "disabled" });
 };
 const noOverflow = async (page) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
@@ -117,6 +118,8 @@ try {
   browser = await chromium.launch(process.env.AUTOLOOP_BROWSER_CHANNEL ? { channel: process.env.AUTOLOOP_BROWSER_CHANNEL } : {});
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, timezoneId: "Asia/Shanghai" });
   const page = await context.newPage();
+  await page.goto(address);
+  await page.getByRole("button", { name: "切换高级模式" }).click();
   page.setDefaultTimeout(12_000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -191,6 +194,7 @@ try {
   assert.equal((await hub.state()).recentCards.find((card) => card.title === "知识库索引已更新").state, "closed");
 
   const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await mobile.addInitScript(() => localStorage.setItem("autoloop-mode", "advanced"));
   const phone = await mobile.newPage();
   await openConsole(phone, address);
   await noOverflow(phone);
@@ -509,7 +513,8 @@ try {
   await removeProject.getByRole("alert").getByText(/1 个未完成任务/).waitFor();
   const job = (await hub.claimRouter()).job;
   assert.equal(job.rule.cwd, absoluteDirectory);
-  await hub.finish(job, { outcome: "done", summary: "网页项目执行完成。" });
+  await hub.finish(job, { outcome: "done", summary: "网页项目执行完成。",
+    detail: "## 检查报告\n\n| 检查项 | 结果 |\n| --- | --- |\n| 测试入口 | npm test |\n\n完整结果末行。" });
   await removeProject.getByRole("button", { name: "确认移除" }).click();
   await removeProject.waitFor({ state: "detached" });
   await newTask();
@@ -518,6 +523,10 @@ try {
   await rail.getByText("历史项目", { exact: true }).click();
   await rail.getByRole("link", { name: /检查网页添加的项目/ }).click();
   await routerPanel.getByText(/历史项目（已移除或目录已变更）/).waitFor();
+  await routerPanel.getByRole("heading", { name: "检查报告" }).waitFor();
+  await routerPanel.getByRole("cell", { name: "npm test" }).waitFor();
+  await routerPanel.getByText("完整结果末行。", { exact: true }).waitFor();
+  await capture(page, "router-full-result");
   assert.equal(await historyTarget.inputValue(), "");
   await taskInput.fill("确认选择前不能提交");
   assert.equal(await taskButton.isDisabled(), true);
@@ -732,6 +741,7 @@ try {
   assert.equal(new URL(recovery.url()).hash, "#router/" + direct.run);
   await recovery.close();
 
+  await checkSimpleMode({ browser, address, hub, screenshots: shot ? screenshots : null, sandbox });
   await hub.close();
   await page.getByRole("button", { name: "刷新状态" }).click();
   await page.locator(".topbar").getByText("中台离线", { exact: true }).waitFor();
