@@ -1,6 +1,6 @@
 # Agent Autoloop Console
 
-日常任务可从 [简洁模式快速开始](docs/QUICK_START.md) 入手。完整控制项在侧栏的高级模式中。
+日常任务可从 [简洁模式快速开始](docs/QUICK_START.md) 入手。完整控制项在侧栏的高级模式中。网页配置的测试记录和界面见 [v0.4.8 验收报告](docs/V0.4.8_REPORT.md)。
 同一个仓库包含 Agent Autoloop 中台和它的本地 Web 控制台。在浏览器里查看任务、控制规则、回复卡片并跟踪中台事件。
 
 - [`agent-autoloop/`](agent-autoloop/) 包含完整的 Agent Autoloop 源码、CLI、插件和测试，保留 [上游 MIT 许可](agent-autoloop/LICENSE)。源码对应已验证的 [上游提交 `ca5c0ff`](https://github.com/KKKKhazix/agent-autoloop/commit/ca5c0ffe2c92be17502c4f1a75cdb71823eeafef)。
@@ -97,17 +97,15 @@ npm start
 
 ### 配置
 
-1. 把 [.env.example](.env.example) 复制为 `.env.local`，填入实际模型服务。默认关闭 Router。服务端从项目根目录读取此文件，Finder 双击启动同样生效。显式传入的同名环境变量优先。
+简洁模式打开「设置 → AI 连接」，高级模式打开「运行设置 → AI 连接」。首次使用也可按引导完成连接、助手注册和项目添加。
 
-```dotenv
-AUTOLOOP_ROUTER_ENABLED=true
-AUTOLOOP_ROUTER_BASE_URL=https://你的模型服务/v1
-AUTOLOOP_ROUTER_API_KEY=你的服务端密钥
-AUTOLOOP_ROUTER_MODEL=你的模型名称
-```
+- 启用 AI Router，填写 OpenAI 兼容的 API Base URL、API Key 和模型 ID。支持 HTTPS 服务和本机回环 HTTP，地址中不能含账号、查询参数或片段。
+- 点击「测试并保存」后，控制台会用当前表单向模型发送一条固定的问题。验证通过并保存成功后，新任务即时使用该配置。「测试连接」只检查配置，「仅保存」会将状态标为待验证。
+- 点击「更换模型」可以修改配置。密钥输入留空会沿用当前密钥，更换 API 地址必须明确提供新地址所用的密钥。网页只显示密钥是否已配置。
+- 网页由服务端更新本项目下的 `.env.local`。同名进程环境变量优先，被覆盖的字段会在网页中标明。无需为网页配置复制 [.env.example](.env.example)。
+- 「可以使用」要求模型连接已验证、当前项目具有可执行配置且助手在线。助手在线表示 Worker 已报告状态。首次真实执行仍取决于对应 CLI 的登录、权限和工程访问。
 
-2. 合并 [ai-router 规则示例](docs/ai-router.rule.json) 到本机 `rules.json` 的 `rules` 数组。用 `config.json` 的 `source.name` 替换示例的来源，并确认它在 `rules.json` 的 `sources` 中登记。把 `to` 指向现有 Agent，把 `cwd` 改成现有且已授权的工作目录。保留 `parallel: 1` 让每个请求使用独立事项。其他规则须避开 `router.task.direct` 和 `router.task.plan`。默认配置目录为 `~/.agent-autoloop`，可以用 `AGENT_AUTOLOOP_HOME` 指定目录，用 `AGENT_AUTOLOOP_RULES` 单独指定规则文件。中台和控制台使用同一份规则。
-3. 执行 `npm run hub -- check` 校验本机规则。运行中的中台会自动加载有效的规则修改。Router 派发需要本项目附带的中台版本，首次升级时请在轮次执行完毕后重启中台和控制台。macOS 可关闭旧实例后双击启动。如果旧实例由其他方式启动，先用对应方式退出，再从本项目启动。
+如需管理手写 Router 规则，可从 [规则示例](docs/ai-router.rule.json) 开始。用 `config.json` 的 `source.name` 替换示例的来源，并确认来源已在 `rules.json` 中登记。把 `to` 指向现有 Agent，把 `cwd` 改成现有且已授权的工作目录。运行 `npm run hub -- check` 校验。默认配置目录为 `~/.agent-autoloop`，可用 `AGENT_AUTOLOOP_HOME` 或 `AGENT_AUTOLOOP_RULES` 指定，控制台和 Hub 应使用同一份规则。
 
 ### 在网页管理项目
 
@@ -115,7 +113,7 @@ AUTOLOOP_ROUTER_MODEL=你的模型名称
 
 打开网页登记项目右侧的菜单，再点击「移除项目」。有未完成任务、待回答审批或待复查事项时，界面会说明原因。移除只取消在 AI Router 中的登记，工程、规则和历史仍可用。规则继续供已有任务、审批续办和外部来源使用。默认项目和手写规则由原配置管理。
 
-项目下显示从中台已加载的可归属任务，可按标题和 Run ID 搜索，或加载更早轮次。旧目录的任务归入「历史项目」。无法确认归属的轮次仍可从「任务轮次」查看。普通聊天仅保留在当前页面，每次发送都独立处理。执行结果来自中台摘要，详情中可查看原有执行时间线。
+项目下显示从中台已加载的可归属任务，可按标题和 Run ID 搜索，或加载更早轮次。旧目录的任务归入「历史项目」。无法确认归属的轮次仍可从「任务轮次」查看。普通聊天仅保留在当前页面，每次发送都独立处理。执行结果根据回执显示「任务摘要」或「详细结果」，详情中还可查看执行时间线。
 
 网页名称和移除状态保存在规则文件旁的 `rules.json.router-projects.json`。规则依旧决定执行目录、Agent 和权限。网页写入经同目录临时文件同步和原子替换，并在替换前核对磁盘版本。网页操作之间共用文件锁。保存后如果中台加载确认超时，控制台会给出提示，磁盘上的完整配置可供核对。
 

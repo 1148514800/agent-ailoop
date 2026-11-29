@@ -287,7 +287,9 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
         </details>}
         {!page?.error && progress?.finished && progress.leaf.filter(({ run: stage }) => stage.summary || stage.detail).map(({ run: stage }) =>
           <ResultText key={stage.id + stage.summary} value={[stage.summary, stage.detail].filter(Boolean).join("\n\n")}
-            label={(simple || stage.detail ? "任务结果" : "任务摘要") + (!simple && progress.leaf.length > 1 ? " · Run #" + stage.id : "")} />)}
+            label={(stage.detail ? "详细结果" : "任务摘要") + (!simple && progress.leaf.length > 1 ? " · Run #" + stage.id : "")} />)}
+        {!page?.error && progress?.finished && progress.leaf.every(({ run: stage }) => !stage.summary && !stage.detail) &&
+          <p className="muted">暂无可用结果。</p>}
         {task?.chain.runs.filter(({ run: stage }) => stage.error).map(({ run: stage }) => <ErrorLine key={stage.id}>
           {!simple && task.chain.runs.length > 1 && "Run #" + stage.id + " · "}{responseText(stage.error)}
           {stageStatus(stage) === "retry" && stage.notBefore && state && <small> · {fmtDate(stage.notBefore, state.timezone, "full")} 后可重试</small>}

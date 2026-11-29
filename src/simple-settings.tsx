@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
+import { AiConnection } from "./ai-connection.tsx";
+import type { AiConnectionState } from "./ai-connection.tsx";
 import { api } from "./data.ts";
 import type { Live } from "./live.ts";
 import { LocalAgents } from "./local-agents.tsx";
@@ -9,6 +11,7 @@ import { Button, Heading, Panel, TextLink } from "./ui.tsx";
 
 type Setup = {
   work: RouterWorkspace;
+  connection: AiConnectionState;
   live: Live;
   act: Act;
   addProject(): void;
@@ -16,19 +19,7 @@ type Setup = {
 
 const feishuLabels = { disabled: "未启用", setup: "待配置", connecting: "正在连接", listening: "正在监听", reconnecting: "正在重连" };
 
-function Connection({ work }: { work: RouterWorkspace }) {
-  return <div className="setup-copy">
-    <p>AI 负责理解你的任务，并决定如何完成它。</p>
-    <p>{work.loading ? "正在检查配置…" : work.projectError ? "暂时无法检查配置，请先恢复本机连接。" :
-      work.classifierModel ? "已读取 AI 配置。实际连通性在发送消息时确认。" : "尚未连接 AI。"}</p>
-    <details><summary>配置或更换 AI</summary>
-      <p>在工作台项目的根目录复制 <code>.env.example</code> 为 <code>.env.local</code>，按照示例启用 AI，并填写服务地址、密钥和模型。保存后点击「重新检查配置」。</p>
-      <Button onClick={work.reloadProjects}>重新检查配置</Button>
-    </details>
-  </div>;
-}
-
-export function SimpleSettings({ work, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
+export function SimpleSettings({ work, connection, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
   const [feishu, setFeishu] = useState<FeishuChatStatus | null>(null);
@@ -40,6 +31,7 @@ export function SimpleSettings({ work, live, act, addProject, theme, changeTheme
     const timer = window.setInterval(refresh, 5000);
     return () => { controller.abort(); window.clearInterval(timer); };
   }, []);
+  const assistant = live.state?.agents.find((agent) => agent.id === work.project?.execution?.agent);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
   return <>
     <Heading title="设置" />
@@ -53,11 +45,13 @@ export function SimpleSettings({ work, live, act, addProject, theme, changeTheme
           <Button onClick={advanced}>切换高级模式</Button>
         </div>
       </Panel>
-      <Panel title="AI 连接"><Connection work={work} /></Panel>
+      <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
       <Panel title="执行助手">
         <div className="setup-copy">
           <p>{live.state?.agents.map((agent) => agent.name).join("、") || "暂无已配置的助手。"}</p>
-          <p>{work.project?.execution && !work.project.error ? "当前项目的默认助手为 " + work.project.execution.name : "请为项目选择一个助手。"} </p>
+          <p>{work.project?.execution && !work.project.error
+            ? "当前项目的助手 " + work.project.execution.name + " · " + (live.online && !live.error && assistant?.online ? "在线" : "待验证")
+            : work.project?.error || work.projectError || "请添加项目并选择执行助手。"}</p>
           <Button onClick={addProject}>添加项目</Button>
         </div>
       </Panel>
@@ -79,12 +73,12 @@ export function SimpleSettings({ work, live, act, addProject, theme, changeTheme
   </>;
 }
 
-export function SetupGuide({ work, live, act, addProject, close, complete }: Setup & { close(): void; complete(): void }) {
+export function SetupGuide({ work, connection, live, act, addProject, close, complete }: Setup & { close(): void; complete(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [selectedStep, setSelectedStep] = useState<number>();
   const projectReady = work.projects.some((project) => project.scope && project.execution && !project.error);
   const assistantReady = projectReady || !!live.state?.agents.length;
-  const ready = [!work.loading && !work.projectError && !!work.classifierModel, assistantReady, projectReady];
+  const ready = [!!connection.snapshot?.settings.valid && connection.snapshot.settings.connection !== "failed", assistantReady, projectReady];
   const first = ready.indexOf(false);
   const step = selectedStep ?? (first === -1 ? 2 : first);
   const titles = ["连接 AI", "添加执行助手", "添加项目"];
@@ -101,7 +95,7 @@ export function SetupGuide({ work, live, act, addProject, close, complete }: Set
       </Button>
     </li>)}</ol>
     <div className="setup-copy">
-      {step === 0 && <Connection work={work} />}
+      {step === 0 && <AiConnection connection={connection} guided saved={() => { work.reloadProjects(); setSelectedStep(undefined); }} />}
       {step === 1 && <>
         <p>执行助手负责读取文件、修改代码、运行程序和完成实际任务。</p>
         <p>扫描能检查本机安装情况。登录和授权需要在对应助手中确认。</p>

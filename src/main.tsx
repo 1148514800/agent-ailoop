@@ -15,6 +15,8 @@ import { EventFeed, RunDetail, Runs } from "./runs.tsx";
 import type { Act } from "./runs.tsx";
 import { Badge, Button, Confirm, Empty, ErrorLine, Heading, Notice } from "./ui.tsx";
 import type { Action } from "./ui.tsx";
+import { AiConnection, useAiConnection } from "./ai-connection.tsx";
+import { Panel } from "./ui.tsx";
 import { Help, SetupGuide, SimpleSettings } from "./simple-settings.tsx";
 import "./styles.css";
 
@@ -68,6 +70,18 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const live = useLive(expired);
   const { state, online } = live;
   const work = useRouterWorkspace(state, live.epoch);
+  const aiConnection = useAiConnection(csrf, expired);
+  const ai = aiConnection.snapshot?.settings;
+  const validProject = !work.loading && !work.projectError && !!work.project?.scope && !!work.project.execution && !work.project.error;
+  const assistant = validProject ? state?.agents.find((agent) => agent.id === work.project?.execution?.agent) : undefined;
+  const availability = online === false ? { label: "服务离线", tone: "red", tip: "请启动本机 Hub。" } :
+    live.error ? { label: "服务离线", tone: "red", tip: "控制台暂时无法读取 Hub 状态。" } :
+    !state || (!ai && !aiConnection.error) || work.loading ? { label: "正在检测", tone: "neutral", tip: "正在检查服务、AI 和项目。" } :
+    ai?.connection === "failed" ? { label: "AI 连接失败", tone: "red", tip: "请到设置中重新测试 AI 连接。" } :
+    !ai?.valid || !validProject ? { label: "需要配置", tone: "amber", tip: aiConnection.error || (!ai?.valid ? "请配置并启用 AI。" : "请添加可执行的项目。") } :
+    ai.connection !== "verified" || !assistant?.online
+      ? { label: "已配置，待验证", tone: "amber", tip: ai.connection !== "verified" ? "请测试 AI 连接。" : "当前项目的助手尚未在线。" }
+      : { label: "可以使用", tone: "green", tip: "AI 连接已验证，当前项目的助手在线。" };
   useEffect(() => { localStorage.setItem("autoloop-sidebar", rail ? "open" : "closed"); }, [rail]);
   useEffect(() => {
     if (!mobileNav) return;
@@ -137,11 +151,11 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const activeTask = pid === "router" ? detailId : null;
   const visibleNavigation = simple ? navigation.filter(({ id }) => id === "settings" || id === "approvals") : navigation;
   const pendingConfirmations = state?.cards.filter((card) => card.state === "open").length ?? 0;
-  const needsSetup = !work.classifierModel || !work.projects.some((project) => project.scope && project.execution && !project.error);
+  const needsSetup = !ai?.valid || ai.connection === "failed" || !work.projects.some((project) => project.scope && project.execution && !project.error);
   useEffect(() => {
     if (!guideDismissed && simple && pid === "router" && !detailId && !adding && online === true &&
-        !work.loading && !work.projectError && needsSetup) setGuide(true);
-  }, [guideDismissed, simple, pid, detailId, adding, online, work.loading, work.projectError, needsSetup]);
+        (ai || aiConnection.error) && !work.loading && needsSetup) setGuide(true);
+  }, [guideDismissed, simple, pid, detailId, adding, online, ai, aiConnection.error, work.loading, needsSetup]);
   const pageName = simple && pid === "approvals" ? "待确认" : simple && pid === "settings" ? "设置" : route.page.name;
   const drawerId = route.query.get("details") === "1" ? detailId : positiveId(route.query.get("details"));
   const targetProject = activeTask
@@ -175,12 +189,13 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <Button className="icon-button desktop-menu" icon={PanelLeft} aria-label={rail ? "折叠侧栏" : "展开侧栏"} aria-expanded={rail} onClick={() => setRail(!rail)} />
           <strong>{pid === "router" && detailId ? "任务详情" : pageName}</strong></div>
         <div className="top-actions">
-          <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? (simple ? "运行正常" : "中台在线") : online === false ? (simple ? "本机服务离线" : "中台离线") : "检测中"}</Badge>
+          {simple ? <a href="#settings" className="connection-status-link" title={availability.tip}><Badge tone={availability.tone} dot>{availability.label}</Badge></a>
+            : <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? "中台在线" : online === false ? "中台离线" : "检测中"}</Badge>}
           {simple && pendingConfirmations > 0 && <a className="mobile-confirmations" href="#approvals" aria-label={pendingConfirmations + " 项待确认"}>
             <ClipboardCheck size={16} /><span>{pendingConfirmations}</span>
           </a>}
           <span className="top-divider" />
-          <Button className="icon-button" icon={RefreshCw} busy={live.refreshing} aria-label="刷新状态" title="刷新状态" onClick={() => void live.refresh()} />
+          <Button className="icon-button" icon={RefreshCw} busy={live.refreshing} aria-label="刷新状态" title="刷新状态" onClick={() => { void live.refresh(); void aiConnection.refresh(); }} />
           <Button className="icon-button" icon={theme === "dark" ? Sun : Moon} aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"} title={theme === "dark" ? "切换浅色主题" : "切换深色主题"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")} />
         </div>
       </header>
@@ -194,8 +209,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
         {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
-          pid === "settings" ? (simple ? <SimpleSettings work={work} live={live} act={write} addProject={addProject} theme={theme}
-            changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <Settings live={live} />) : state ? <>
+          pid === "settings" ? (simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addProject} theme={theme}
+            changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
+              <AiConnection connection={aiConnection} saved={work.reloadProjects} />
+            </Panel></div></>) : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}
@@ -214,7 +231,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {!simple && upToDate && pid !== "router" && <footer className="content-foot"><span>Agent Autoloop</span><span>快照 <code>#{state.seq}</code> <span className="foot-dot">·</span> {state.timezone}</span></footer>}
       </main>
     </div>
-    {guide && <SetupGuide work={work} live={live} act={write} addProject={addProject} close={closeGuide}
+    {guide && <SetupGuide work={work} connection={aiConnection} live={live} act={write} addProject={addProject} close={closeGuide}
       complete={() => { closeGuide(); if (!simple) toggleMode(); navigate("#router"); }} />}
     <ProjectDialogs work={work} simple={simple} configure={() => { if (guide) closeGuide(); navigate("#settings"); }} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
       added={(id) => { work.setProjectId(id); freshTask(); }} />

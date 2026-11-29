@@ -564,3 +564,12 @@ dialog::backdrop { background: var(--overlay); }
 @media (max-width: 760px) {
   .mobile-confirmations { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); padding: 5px; }
 }
+
+.ai-connection { overflow-wrap: anywhere; }
+.ai-connection-state { font-weight: 600; }
+.ai-config-form { width: 100%; display: grid; gap: 12px; }
+.ai-config-form fieldset { display: grid; gap: 12px; padding: 0; margin: 0; border: 0; min-width: 0; }
+.ai-config-form input:not([type="checkbox"]) { width: 100%; }
+.ai-config-form .field small { color: var(--muted); }
+.ai-config-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.connection-status-link { text-decoration: none; }
