@@ -98,7 +98,7 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
       {step === 0 && <AiConnection connection={connection} guided saved={() => { work.reloadProjects(); setSelectedStep(undefined); }} />}
       {step === 1 && <>
         <p>执行助手负责读取文件、修改代码、运行程序和完成实际任务。</p>
-        <p>扫描能检查本机安装情况。登录和授权需要在对应助手中确认。</p>
+        <p>扫描能检查本机安装情况。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
         <LocalAgents simple act={act} />
         <p>添加项目时选择助手即可使用默认执行设置。需要按任务选择模型时，可在高级模式编辑执行方案。</p>
       </>}

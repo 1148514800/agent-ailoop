@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { commandLine, findOnPath, POWERSHELL, psQuote } from "../agent-autoloop/host/command.ts";
 import { CONFIG_FILE, parseListen, readConfig } from "../agent-autoloop/host/config.ts";
 import { HOME } from "../agent-autoloop/host/home.ts";
+import { agyLocations } from "../agent-autoloop/plugins/antigravity/catalog.ts";
 import { findProgram } from "../agent-autoloop/worker/agents.ts";
 import { consoleIdentity, consoleIdentityHeader } from "../server/console-identity.ts";
 import { loadHub } from "../server/hub.ts";
@@ -16,7 +17,7 @@ import type { Availability } from "./windows-managed.ts";
 
 const exec = promisify(execFile);
 const hubScript = join(root, "scripts", "hub.ts");
-const agentNames = { codex: "Codex", dsh: "DeepSeek Harness", claude: "Claude Code" };
+const agentNames = { codex: "Codex", dsh: "DeepSeek Harness", claude: "Claude Code", antigravity: "Google Antigravity" };
 type Agent = keyof typeof agentNames;
 
 async function probe(url: string, matches: (response: Response) => boolean | Promise<boolean>, options: RequestInit = {}): Promise<Availability> {
@@ -44,11 +45,11 @@ async function configureHub(webPort: number) {
   if (process.env.AUTOLOOP_HUB_URL?.trim()) throw new Error("尚无中台配置。请先取消 AUTOLOOP_HUB_URL，再运行首次初始化。");
 
   const discovered = (Object.keys(agentNames) as Agent[]).filter((name) => {
-    try { commandLine([findProgram(name)]); return true; }
+    try { commandLine([name === "antigravity" ? findProgram("agy", agyLocations) : findProgram(name)]); return true; }
     catch { return false; }
   });
   console.log("首次配置中台。已发现：" + (discovered.map((name) => agentNames[name]).join("、") || "无") + "。请先安装并完成 Agent 自己的登录。");
-  console.log("1 Codex   2 DeepSeek Harness   3 Claude Code   4 其他命令   0 退出");
+  console.log("1 Codex   2 DeepSeek Harness   3 Claude Code   4 其他命令   5 Google Antigravity   0 退出");
   const input = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
   input.on("SIGINT", () => input.close());
   const lines = input[Symbol.asyncIterator]();
@@ -68,8 +69,13 @@ async function configureHub(webPort: number) {
         const command = await ask("请输入自定义命令（可使用 {prompt} 参数）：");
         if (command) { flags = ["--command", command]; break; }
       }
-      const kind = ({ "1": "codex", "2": "dsh", "3": "claude" } as Record<string, Agent>)[choice] ?? (!choice ? discovered[0] : undefined);
-      if (kind && discovered.includes(kind)) { flags = ["--agent", kind]; break; }
+      const kind = ({ "1": "codex", "2": "dsh", "3": "claude", "5": "antigravity" } as Record<string, Agent>)[choice] ??
+        (!choice ? discovered.find((item) => item !== "antigravity") : undefined);
+      if (kind && discovered.includes(kind)) {
+        if (kind === "antigravity" && await ask("agy 依照原生权限执行，可能访问工作区外。输入 FULL 确认完全访问：") !== "FULL") continue;
+        flags = ["--agent", kind, ...(kind === "antigravity" ? ["--antigravity-full"] : [])];
+        break;
+      }
       console.log("未找到所选 Agent 或选项无效。请先安装 CLI，也可输入 4 指定命令。");
     }
     for (;;) {

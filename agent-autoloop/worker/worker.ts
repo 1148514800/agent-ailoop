@@ -331,14 +331,21 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
+    let adapter: Adapter | undefined;
     try {
       writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
-      const adapter = await adapterFor(job.agent.use);
+      adapter = await adapterFor(job.agent.use);
       entry.prompt = promptFor(job, path.join(dir, "context.json"));
       save(entry);
       launch(entry, adapter, entry.prompt);
     } catch (error) {
-      endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+      const reason = String((error as Error).message ?? error);
+      endWith(
+        entry,
+        adapter?.retryManually
+          ? { outcome: "cancelled", summary: ("需人工核对：" + reason).slice(0, 500) }
+          : { outcome: "failed", error: reason.slice(0, 500) },
+      );
     }
   }
 
@@ -350,6 +357,11 @@ export function createWorker({
         code,
         code === null ? "" : snapshot(err),
         entry.job.agent.providerRef,
+        {
+          cwd: entry.job.rule.cwd.replace(/^~(?=[/\\])/, homedir()),
+          resume: entry.resume,
+          model: entry.job.agent.model,
+        },
       );
       if (!reading) throw new Error("它什么也没给");
       return reading;
@@ -394,19 +406,23 @@ export function createWorker({
     if (seen.session) entry.session = seen.session;
     const usage = entry.usage && { usage: entry.usage };
     const known = session && { session };
+    const failure = (reason: string): Result =>
+      adapter.retryManually
+        ? { outcome: "cancelled", summary: ("需人工核对：" + reason).slice(0, 500), ...known, ...usage }
+        : { outcome: "failed", error: reason.slice(0, 500), ...known, ...usage };
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
       const error = `超过 ${minutes} 分钟还没结束，已停止`;
       if (entry.repairs) return discardReceipt(entry, adapter, error);
-      return endWith(entry, { outcome: "failed", error, ...known, ...usage });
+      return endWith(entry, failure(error));
     }
     if (seen.error !== undefined || !seen.text?.trim()) {
       const error = seen.error || "没留下结果";
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
-      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
+      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started && !adapter.retryManually) {
         log(`run ${entry.run}: couldn't go on in ${entry.resume} (${error}); starting a new session`);
         entry.triedFresh = true;
         entry.resume = null;
@@ -418,7 +434,7 @@ export function createWorker({
           return endWith(entry, { outcome: "failed", error: String(failure).slice(0, 500) });
         }
       }
-      return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
+      return endWith(entry, failure(error));
     }
     const original = entry.repairs ? read({ ...entry, turn: entry.turn - entry.repairs }, adapter, 0).text : seen.text;
     const { result, problem } = resultFrom(readMessage(seen.text), {
@@ -427,7 +443,11 @@ export function createWorker({
       usage: entry.usage,
     });
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
-    if (!problem) return endWith(entry, result);
+    if (!problem)
+      return endWith(
+        entry,
+        adapter.retryManually && result.outcome === "failed" ? failure(result.error || "助手未完成任务。") : result,
+      );
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
@@ -478,7 +498,10 @@ export function createWorker({
         if (!overdue) return;
         signal(entry, "SIGKILL");
         // A turn that was over, or a timeout, ends on what it said: `failed` there is tried again, redoing work done.
-        if (entry.why !== "cancel") return conclude(entry, adapter, exitCode());
+        if (entry.why !== "cancel") {
+          if (adapter.retryManually && entry.why === "timeout") return;
+          return conclude(entry, adapter, exitCode());
+        }
         // Reporting `cancelled` would release the item while a process may still be in it, which the protocol forbids
         // (docs/protocol.md: 确认组内没有活进程后才交 cancelled). A cancelled run's `failed` isn't tried again.
         return endWith(entry, {

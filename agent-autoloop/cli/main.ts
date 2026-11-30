@@ -32,7 +32,7 @@ const PROGRAM = path.join(ROOT, "bin", "agent-autoloop.ts");
 
 const HELP = `Agent 自动化中台
 
-  agent-autoloop init [--agent claude|codex|dsh] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
+  agent-autoloop init [--agent claude|codex|dsh|antigravity] [--antigravity-full] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
                                     在这台电脑上装好：一个人一台电脑就够
   agent-autoloop try                     用你的 Agent 跑一遍完整流程
   agent-autoloop why <第几轮> [--json]  查看时间线；--json 输出原始事实
@@ -82,9 +82,10 @@ const HELP = `Agent 自动化中台
 
 配置和数据在 ${HOME}。规则在 ${RULES_FILE}，改了自动生效。`;
 
-const INIT_USAGE = `用法：agent-autoloop init [--agent claude|codex|dsh] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
+const INIT_USAGE = `用法：agent-autoloop init [--agent claude|codex|dsh|antigravity] [--antigravity-full] [--command '某个命令 {prompt}'] [--port 3350] [--no-service]
 
-  --agent      只接这个 Agent：claude、codex 或 dsh。不写就检测 Claude Code 和 Codex
+  --agent      只接指定助手。不写时检测 Claude Code 和 Codex
+  --antigravity-full  使用 agy 时明确接受其本机访问范围，仍遵守 agy 原生权限
   --command    改用别的命令行 Agent；{prompt} 会作为一个独立参数传进去，带空格的路径用引号括起来；
                这台电脑上找不到这个程序就不装
   --port       中台监听的端口，默认 3350
@@ -290,7 +291,7 @@ function commandWords(line: string) {
 
 /** What was asked for on the command line, or whichever of the usual Agents is installed. */
 async function agentsToUse(named: Flags, worker: string) {
-  const agents: Record<string, { name: string; worker: string; use: string; command?: string[] }> = {};
+  const agents: Record<string, { name: string; worker: string; use: string; command?: string[]; access?: "full" }> = {};
   const { adapterFor, findProgram } = await import("../worker/agents.ts");
   const command = text(named.command);
   if (command) {
@@ -313,6 +314,9 @@ async function agentsToUse(named: Flags, worker: string) {
     return agents;
   }
   const wanted = text(named.agent);
+  if (wanted === "antigravity" && named["antigravity-full"] !== true) {
+    return fail("Antigravity 需显式指定 --antigravity-full。agy 依照其原生权限执行，范围可能超过工作区。");
+  }
   const emptyTurn = {
     prompt: "",
     session: "",
@@ -322,15 +326,22 @@ async function agentsToUse(named: Flags, worker: string) {
     contextFile: "",
     folder: "",
   } as const;
-  const names = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness" };
-  const supported = wanted === "dsh" ? (["dsh"] as const) : (["claude", "codex"] as const);
+  const names = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness", antigravity: "Google Antigravity" };
+  const supported =
+    wanted === "dsh"
+      ? (["dsh"] as const)
+      : wanted === "antigravity"
+        ? (["antigravity"] as const)
+        : (["claude", "codex"] as const);
   for (const name of supported) {
     if (wanted && wanted !== name) continue;
     const adapter = await adapterFor(name);
     try {
       // An adapter finds its program to build the command line, and throws if it's not there.
-      adapter.command(emptyTurn);
-      agents[name] = { name: names[name], worker, use: name };
+      if (name === "antigravity") {
+        if (adapter.check?.()) continue;
+      } else adapter.command(emptyTurn);
+      agents[name] = { name: names[name], worker, use: name, ...(name === "antigravity" && { access: "full" }) };
     } catch {}
   }
   return agents;

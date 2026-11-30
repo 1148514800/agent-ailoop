@@ -46,7 +46,15 @@ export type Adapter = {
   command(turn: Turn): string[];
   environment?(turn: Turn): NodeJS.ProcessEnv;
   /** What its output says so far. `code` is null while it's still running or when it died without saying. */
-  read(stdout: string, code: number | null, stderr: string, providerRef?: string): Reading;
+  read(
+    stdout: string,
+    code: number | null,
+    stderr: string,
+    providerRef?: string,
+    context?: Pick<Turn, "cwd" | "resume" | "model">,
+  ): Reading;
+  /** This CLI cannot safely distinguish failures that can be replayed from those that need an owner to check the outcome. */
+  retryManually?: boolean;
   /** Where a person can open this session. */
   link?(session: string): string;
   /** Whether it's installed and signed in, as `program` if its rules name one: what's wrong, in words a person can act on, or nothing. */
