@@ -139,7 +139,7 @@ rules.json 里这个定时任务要写 cwd；你答了，中台叫醒它的 Agen
     usage:
       "用法：agent-autoloop emit <类型> [--dry-run] [--subject x] [--summary x] [--detail x] [--link x] [--id x] [--key 来源密钥]",
   },
-  init: { flags: ["agent", "command", "port", "no-service"], usage: INIT_USAGE },
+  init: { flags: ["agent", "antigravity-full", "command", "port", "no-service"], usage: INIT_USAGE },
   join: {
     flags: ["worker", "key", "no-service"],
     usage: "用法：agent-autoloop join <中台地址> --worker <名字> --key <密钥> [--no-service]",

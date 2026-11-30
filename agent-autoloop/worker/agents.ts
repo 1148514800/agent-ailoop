@@ -44,6 +44,10 @@ export type Reading = {
 export type Adapter = {
   /** Its command line for this turn. */
   command(turn: Turn): string[];
+  /** Optional bounded preflight. The worker waits for it before starting the actual agent. */
+  prepare?(turn: Turn, program: string): Promise<void>;
+  /** Completion requires the original output rather than a head/tail sample. */
+  completeOutput?: boolean;
   environment?(turn: Turn): NodeJS.ProcessEnv;
   /** What its output says so far. `code` is null while it's still running or when it died without saying. */
   read(

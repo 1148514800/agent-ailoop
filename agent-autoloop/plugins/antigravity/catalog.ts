@@ -21,10 +21,10 @@ export function agyLocations(platform = process.platform, localAppData = process
   return isAbsolute(home) ? [join(home, ".local", "bin", "agy")] : [];
 }
 
-export function agyEnv(env = process.env) {
+export function agyEnv(env = process.env, probe = false) {
   return Object.fromEntries(
     Object.keys(env)
-      .filter((name) => /^AUTOLOOP_ROUTER_/i.test(name))
+      .filter((name) => /^AUTOLOOP_ROUTER_/i.test(name) || (probe && /^AGENT_AUTOLOOP_/i.test(name)))
       .map((name) => [name, undefined]),
   );
 }

@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { realpathSync } from "node:fs";
 import { commandLine } from "../../host/command.ts";
 import { findProgram, type Adapter, type Reading, type Turn, type Usage } from "../../worker/agents.ts";
@@ -41,25 +42,34 @@ function diagnostic(value: string) {
   if (blocked.test(value)) return "Antigravity 工具操作被权限策略拒绝或跳过，请核对原会话。";
 }
 
-function agyCall(program: string, argv: string[], cwd?: string) {
-  const [file, args] = commandLine([program, ...argv]);
-  return execFileSync(file, args, {
+const exec = promisify(execFile);
+
+function options(cwd?: string) {
+  return {
     cwd,
-    encoding: "utf8",
+    encoding: "utf8" as const,
     timeout: 5_000,
     maxBuffer: 512 * 1024,
     windowsHide: true,
-    env: { ...process.env, ...agyEnv() },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+    env: { ...process.env, ...agyEnv(process.env, true) },
+  };
 }
+
+async function agyCall(program: string, argv: string[], cwd?: string) {
+  const [file, args] = commandLine([program, ...argv]);
+  const { stdout } = await exec(file, args, options(cwd));
+  return stdout;
+}
+
+const supportsHeadless = (help: string) =>
+  AGY_FLAGS.every((flag) => help.includes(flag)) && help.includes("stream-json");
+const unsupported = "agy 缺少原生适配所需选项。";
 
 function check(program?: string) {
   try {
-    const help = agyCall(program ?? findProgram("agy", agyLocations), ["--help"]);
-    if (!AGY_FLAGS.every((flag) => help.includes(flag)) || !help.includes("stream-json"))
-      return "agy 缺少原生适配所需选项。";
-    return null;
+    const [file, args] = commandLine([program ?? findProgram("agy", agyLocations), "--help"]);
+    const help = execFileSync(file, args, { ...options(), stdio: ["ignore", "pipe", "ignore"] });
+    return supportsHeadless(help) ? null : unsupported;
   } catch {
     return "找不到兼容的 agy。请安装 Antigravity CLI。";
   }
@@ -76,42 +86,6 @@ function command(turn: Turn) {
     throw new Error("Antigravity 模型或思考强度配置无效。");
   }
   const program = turn.program ?? findProgram("agy", agyLocations);
-  const problem = check(program);
-  if (problem) throw new Error(problem);
-  let models;
-  try {
-    models = parseModels(agyCall(program, ["models"], turn.cwd));
-  } catch (error) {
-    const failure = error as { stdout?: string; stderr?: string };
-    throw new Error(
-      diagnostic((failure.stdout ?? "") + "\n" + (failure.stderr ?? "")) ||
-        "无法检查 Antigravity 登录和模型，请在终端确认 agy models。",
-    );
-  }
-  const available = turn.effort
-    ? (() => {
-        try {
-          return parseEfforts(
-            agyCall(
-              program,
-              [...(turn.model ? ["--model", turn.model] : []), "--print=/effort", "--output-format", "json"],
-              turn.cwd,
-            ),
-          );
-        } catch {
-          return [];
-        }
-      })()
-    : [];
-  validateModel(models, turn.model ?? "", turn.effort ?? "", available);
-  if (turn.resume) {
-    let listed = "";
-    try {
-      listed = agyCall(program, ["conversations", "list", "--limit", "0"], turn.cwd);
-    } catch {}
-    if (!listed.split(/\s+/).includes(turn.resume))
-      throw new Error("Antigravity 无法确认原会话，请在原工作区人工核对。");
-  }
   return [
     program,
     "--sandbox",
@@ -123,6 +97,39 @@ function command(turn: Turn) {
     ...(turn.resume ? ["--conversation", turn.resume] : []),
     "--print=" + turn.prompt,
   ];
+}
+
+async function prepare(turn: Turn, program: string) {
+  const help = await agyCall(program, ["--help"]).catch(() => "");
+  if (!supportsHeadless(help)) throw new Error(unsupported);
+  let models;
+  try {
+    models = parseModels(await agyCall(program, ["models"], turn.cwd));
+  } catch (error) {
+    const failure = error as { stdout?: string; stderr?: string };
+    throw new Error(
+      diagnostic((failure.stdout ?? "") + "\n" + (failure.stderr ?? "")) ||
+        "无法检查 Antigravity 登录和模型，请在终端确认 agy models。",
+    );
+  }
+  const available = turn.effort
+    ? parseEfforts(
+        await agyCall(
+          program,
+          [...(turn.model ? ["--model", turn.model] : []), "--print=/effort", "--output-format", "json"],
+          turn.cwd,
+        ).catch(() => ""),
+      )
+    : [];
+  validateModel(models, turn.model ?? "", turn.effort ?? "", available);
+  if (turn.resume) {
+    let listed = "";
+    try {
+      listed = await agyCall(program, ["conversations", "list", "--limit", "0"], turn.cwd);
+    } catch {}
+    if (!listed.split(/\s+/).includes(turn.resume))
+      throw new Error("Antigravity 无法确认原会话，请在原工作区人工核对。");
+  }
 }
 
 function sameDirectory(observed: unknown, expected: string) {
@@ -232,7 +239,9 @@ export function readAgy(
 
 export default {
   command,
+  prepare,
   check,
+  completeOutput: true,
   read: (stdout, code, stderr, _provider, context) => readAgy(stdout, code, stderr, context),
   environment: () => agyEnv(),
   retryManually: true,

@@ -1,5 +1,7 @@
 // The scanner and real worker must use the discovered agy path, keep arguments distinct, and avoid replaying an uncertain run.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtemp, mkdir, copyFile, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -20,6 +22,7 @@ await mkdir(workspace);
 const log = join(home, "invocations.log");
 process.env.AGY_FIXTURE_LOG = log;
 process.env.AUTOLOOP_ROUTER_API_KEY = "fixture-secret-must-not-reach-agy";
+process.env.AGENT_AUTOLOOP_SECRET_TEST = "fixture-hub-secret-must-not-reach-agy";
 process.env.PATH = bin + delimiter + process.env.PATH;
 await copyFile(join(import.meta.dirname, "fixtures", "agy.cjs"), join(bin, "agy.cjs"));
 if (process.platform !== "win32") {
@@ -118,9 +121,45 @@ test("scanner and worker: detect, register, validate model, dispatch, resume and
   process.env.AGY_FIXTURE_MODE = "missing-before-launch";
   jobs.push(job(9, first.session));
   assert.match((await until(9)).summary!, /确认原会话/);
+  process.env.AGY_FIXTURE_MODE = "bad-receipt";
+  jobs.push(job(10));
+  const repaired = await until(10);
+  assert.equal(repaired.outcome, "cancelled");
+  assert.match(repaired.summary!, /需人工核对.*回执验收/);
+  assert.ok(repaired.session);
+
+  process.env.AGY_FIXTURE_MODE = "missing-before-launch";
+  const recovering = job(11, first.session);
+  const runDirectory = join(home, "hub", "worker", "runs", "11-1");
+  await mkdir(runDirectory);
+  await writeFile(join(runDirectory, "entry.json"), JSON.stringify({
+    run: 11, attempt: 1, token: recovering.token, job: recovering, dir: runDirectory,
+    prompt: "", turn: 0, session: first.session, resume: first.session, repairs: 0, triedFresh: false,
+  }));
+  const recovered = await until(11);
+  assert.equal(recovered.outcome, "cancelled");
+  assert.match(recovered.summary!, /确认原会话/);
+
+  process.env.AGY_FIXTURE_MODE = "large-output";
+  jobs.push(job(12));
+  const large = await until(12);
+  assert.equal(large.outcome, "done");
+  assert.match(large.detail!, /中文正文/);
+
+  const initHome = join(home, "init-agy");
+  const args = [join(import.meta.dirname, "../agent-autoloop/bin/agent-autoloop.ts"), "init", "--no-service", "--agent", "antigravity"];
+  const runCli = promisify(execFile);
+  const options = { cwd: workspace, env: { ...process.env, HOME: home, USERPROFILE: home, AGENT_AUTOLOOP_HOME: initHome },
+    timeout: 20_000, windowsHide: true };
+  await assert.rejects(runCli(process.execPath, args, options), /需显式指定 --antigravity-full/);
+  await runCli(process.execPath, [...args, "--antigravity-full"], options);
+  const initialized = parseRouterRules(await readFile(join(initHome, "rules.json"), "utf8"));
+  assert.equal(initialized.agents.antigravity.access, "full");
+
   delete process.env.AGY_FIXTURE_MODE;
   const invocations = (await readFile(log, "utf8")).trim().split("\n").map((row) => JSON.parse(row));
   assert.equal(invocations.filter(({ argv }) => argv.includes(first.session)).length, 4);
+  assert.equal(invocations.filter(({ conversation }) => conversation === repaired.session).length, 2);
   const [invocation] = invocations;
   assert.equal(await realpath(invocation.cwd), await realpath(workspace));
   assert.ok(invocation.argv.some((arg: string) => arg.startsWith("--print=") && /中文第一行\n任务第二行/.test(arg)));

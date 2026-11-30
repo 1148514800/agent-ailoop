@@ -47,6 +47,7 @@ const TELL_TRIES = 5;
 /** Enough of a long output to find what's at either end of it, while it runs. */
 const HEAD = 64 * 1024;
 const TAIL = 1024 * 1024;
+const COMPLETE_OUTPUT_LIMIT = 16 * 1024 * 1024;
 
 type Entry = {
   run: number;
@@ -60,6 +61,7 @@ type Entry = {
   resume: string | null;
   repairs: number;
   triedFresh: boolean;
+  retryManually?: boolean;
   usage?: Usage;
   usageBaseline?: Usage;
   pid?: number;
@@ -165,9 +167,21 @@ async function groupAlive(entry: Entry): Promise<boolean | null> {
   }
 }
 
-function snapshot(file: string) {
+function snapshot(file: string, complete = false) {
   if (!existsSync(file)) return "";
   const size = statSync(file).size;
+  if (complete && size > COMPLETE_OUTPUT_LIMIT) throw new Error("执行输出超过 16 MiB，无法核对完整结果。");
+  if (complete) {
+    const fd = openSync(file, "r");
+    try {
+      const buffer = Buffer.alloc(size + 1);
+      const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+      if (bytes !== size) throw new Error("执行输出仍在变更，无法核对完整结果。");
+      return buffer.toString("utf8", 0, bytes);
+    } finally {
+      closeSync(fd);
+    }
+  }
   if (size <= HEAD + TAIL) return readFileSync(file, "utf8");
   const fd = openSync(file, "r");
   try {
@@ -214,7 +228,7 @@ export function createWorker({
     });
 
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
-  function launch(entry: Entry, adapter: Adapter, prompt: string) {
+  async function launch(entry: Entry, adapter: Adapter, prompt: string) {
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -242,6 +256,7 @@ export function createWorker({
     };
     if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
     const argv = adapter.command(turn);
+    if (adapter.prepare) await adapter.prepare(turn, argv[0]);
     const env = { ...agentEnvironment(entry), ...adapter.environment?.(turn) };
     const { out, err, exit, command } = files(entry);
     if (process.platform === "win32") {
@@ -309,6 +324,15 @@ export function createWorker({
   }
 
   function endWith(entry: Entry, result: Result) {
+    if (entry.retryManually && result.outcome === "failed" && entry.why !== "cancel") {
+      const { session, usage } = result;
+      result = {
+        outcome: "cancelled",
+        summary: ("需人工核对：" + (result.error || "助手未完成任务。")).slice(0, 500),
+        ...(session && { session }),
+        ...(usage && { usage }),
+      };
+    }
     entry.result = result;
     save(entry);
   }
@@ -331,31 +355,26 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
-    let adapter: Adapter | undefined;
     try {
       writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
-      adapter = await adapterFor(job.agent.use);
+      const adapter = await adapterFor(job.agent.use);
+      if (adapter.retryManually) entry.retryManually = true;
       entry.prompt = promptFor(job, path.join(dir, "context.json"));
       save(entry);
-      launch(entry, adapter, entry.prompt);
+      await launch(entry, adapter, entry.prompt);
     } catch (error) {
-      const reason = String((error as Error).message ?? error);
-      endWith(
-        entry,
-        adapter?.retryManually
-          ? { outcome: "cancelled", summary: ("需人工核对：" + reason).slice(0, 500) }
-          : { outcome: "failed", error: reason.slice(0, 500) },
-      );
+      endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
     }
   }
 
   function read(entry: Entry, adapter: Adapter, code: number | null): Reading {
     const { out, err } = files(entry);
     try {
+      const complete = code !== null && adapter.completeOutput;
       const reading = adapter.read(
-        snapshot(out),
+        snapshot(out, complete),
         code,
-        code === null ? "" : snapshot(err),
+        code === null ? "" : snapshot(err, complete),
         entry.job.agent.providerRef,
         {
           cwd: entry.job.rule.cwd.replace(/^~(?=[/\\])/, homedir()),
@@ -398,7 +417,7 @@ export function createWorker({
   }
 
   /** A turn has ended. What it said is a result, or a reason to ask it again without redoing anything. */
-  function conclude(entry: Entry, adapter: Adapter, code: number | null) {
+  async function conclude(entry: Entry, adapter: Adapter, code: number | null) {
     // One ended because its turn was over but it wouldn't exit said what it had to say first.
     const seen = read(entry, adapter, entry.finishedAt ? 0 : code);
     entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
@@ -406,35 +425,31 @@ export function createWorker({
     if (seen.session) entry.session = seen.session;
     const usage = entry.usage && { usage: entry.usage };
     const known = session && { session };
-    const failure = (reason: string): Result =>
-      adapter.retryManually
-        ? { outcome: "cancelled", summary: ("需人工核对：" + reason).slice(0, 500), ...known, ...usage }
-        : { outcome: "failed", error: reason.slice(0, 500), ...known, ...usage };
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
       const error = `超过 ${minutes} 分钟还没结束，已停止`;
       if (entry.repairs) return discardReceipt(entry, adapter, error);
-      return endWith(entry, failure(error));
+      return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
     }
     if (seen.error !== undefined || !seen.text?.trim()) {
       const error = seen.error || "没留下结果";
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
-      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started && !adapter.retryManually) {
+      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started && !entry.retryManually) {
         log(`run ${entry.run}: couldn't go on in ${entry.resume} (${error}); starting a new session`);
         entry.triedFresh = true;
         entry.resume = null;
         entry.session = randomUUID();
         try {
-          launch(entry, adapter, entry.prompt);
+          await launch(entry, adapter, entry.prompt);
           return;
         } catch (failure) {
           return endWith(entry, { outcome: "failed", error: String(failure).slice(0, 500) });
         }
       }
-      return endWith(entry, failure(error));
+      return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
     }
     const original = entry.repairs ? read({ ...entry, turn: entry.turn - entry.repairs }, adapter, 0).text : seen.text;
     const { result, problem } = resultFrom(readMessage(seen.text), {
@@ -443,18 +458,14 @@ export function createWorker({
       usage: entry.usage,
     });
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
-    if (!problem)
-      return endWith(
-        entry,
-        adapter.retryManually && result.outcome === "failed" ? failure(result.error || "助手未完成任务。") : result,
-      );
+    if (!problem) return endWith(entry, result);
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
       entry.repairs += 1;
       entry.resume = seen.session;
       try {
-        launch(entry, adapter, repairPrompt(problem));
+        await launch(entry, adapter, repairPrompt(problem));
         return;
       } catch (error) {
         return discardReceipt(entry, adapter, String(error));
@@ -470,7 +481,12 @@ export function createWorker({
     try {
       adapter = await adapterFor(entry.job.agent.use);
     } catch (error) {
+      if (entry.retryManually && entry.turn > 0 && (await groupAlive(entry)) !== false) return;
       return endWith(entry, { outcome: "failed", error: String((error as Error).message).slice(0, 500) });
+    }
+    if (adapter.retryManually && !entry.retryManually) {
+      entry.retryManually = true;
+      save(entry);
     }
     if (entry.turn === 0) {
       // The worker stopped while starting it, before anything was launched.
@@ -479,7 +495,7 @@ export function createWorker({
         writeFileSync(path.join(entry.dir, "context.json"), JSON.stringify(entry.job.context, null, 2), {
           mode: 0o600,
         });
-        return launch(entry, adapter, entry.prompt);
+        return await launch(entry, adapter, entry.prompt);
       } catch (error) {
         return endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
       }
@@ -499,7 +515,7 @@ export function createWorker({
         signal(entry, "SIGKILL");
         // A turn that was over, or a timeout, ends on what it said: `failed` there is tried again, redoing work done.
         if (entry.why !== "cancel") {
-          if (adapter.retryManually && entry.why === "timeout") return;
+          if (entry.retryManually && entry.why === "timeout") return;
           return conclude(entry, adapter, exitCode());
         }
         // Reporting `cancelled` would release the item while a process may still be in it, which the protocol forbids

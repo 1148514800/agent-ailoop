@@ -18,7 +18,7 @@ const agyLogin = "Antigravity 尚未登录。请在终端运行 agy 完成登录
 async function agyCall(program: string, args: string[], signal: AbortSignal) {
   const [command, argv] = (await import("../agent-autoloop/host/command.ts")).commandLine([program, ...args]);
   const { stdout } = await run(command, argv, { cwd: homedir(), signal, timeout: 5000, maxBuffer: 1024 * 1024,
-    windowsHide: true, env: { ...process.env, ...agyEnv() } });
+    windowsHide: true, env: { ...process.env, ...agyEnv(process.env, true) } });
   return stdout;
 }
 
