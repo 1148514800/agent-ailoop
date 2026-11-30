@@ -59,8 +59,20 @@ test("scanner and worker: detect, register, validate model, dispatch, resume and
 
   const jobs: Job[] = [], reports = new Map<number, Result>();
   let clock = Date.now(), cancel: number[] = [];
+  let cancelAfterPreflight: number | undefined;
+  let disconnectAfterPreflight: number | undefined;
   const worker = createWorker({ name: "worker", wait: 0, now: () => clock, hub: {
-    async work() { const stop = cancel; cancel = []; return { job: jobs.shift() ?? null, cancel: stop }; },
+    async work(query) {
+      if (!query.capacity && disconnectAfterPreflight !== undefined && query.running.includes(disconnectAfterPreflight)) {
+        throw new Error("connection unavailable");
+      }
+      const stop = cancel;
+      cancel = [];
+      if (!query.capacity && cancelAfterPreflight !== undefined && query.running.includes(cancelAfterPreflight)) {
+        stop.push(cancelAfterPreflight);
+      }
+      return { job: query.capacity ? jobs.shift() ?? null : null, cancel: stop };
+    },
     async started() { return { ok: true }; },
     async result(run, _token, report) { reports.set(run, parseResult(report)); return { rejected: [] }; },
   } });
@@ -155,6 +167,21 @@ test("scanner and worker: detect, register, validate model, dispatch, resume and
   await runCli(process.execPath, [...args, "--antigravity-full"], options);
   const initialized = parseRouterRules(await readFile(join(initHome, "rules.json"), "utf8"));
   assert.equal(initialized.agents.antigravity.access, "full");
+
+  delete process.env.AGY_FIXTURE_MODE;
+  const beforeCancel = await readFile(log, "utf8");
+  cancelAfterPreflight = 13;
+  jobs.push(job(13));
+  const stopped = await until(13);
+  assert.equal(stopped.outcome, "cancelled");
+  assert.match(stopped.summary!, /启动前已取消/);
+  assert.equal(await readFile(log, "utf8"), beforeCancel);
+  disconnectAfterPreflight = 14;
+  jobs.push(job(14));
+  const offline = await until(14);
+  assert.equal(offline.outcome, "cancelled");
+  assert.match(offline.summary!, /无法联系中台/);
+  assert.equal(await readFile(log, "utf8"), beforeCancel);
 
   delete process.env.AGY_FIXTURE_MODE;
   const invocations = (await readFile(log, "utf8")).trim().split("\n").map((row) => JSON.parse(row));

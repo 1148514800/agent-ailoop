@@ -256,7 +256,26 @@ export function createWorker({
     };
     if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
     const argv = adapter.command(turn);
-    if (adapter.prepare) await adapter.prepare(turn, argv[0]);
+    if (adapter.prepare) {
+      const failure = await adapter.prepare(turn, argv[0]).then(
+        () => undefined,
+        (error: unknown) => ({ error }),
+      );
+      // A cancellation may arrive during preflight. A no-claim heartbeat checks it before starting the process.
+      const answer = await hub
+        .work({ claim, wait: 0, running: entries().map(({ run }) => run), capacity: false })
+        .catch(() => {
+          throw new Error("启动前无法联系中台核对取消状态。");
+        });
+      if (answer?.cancel.includes(entry.run)) {
+        return endWith(entry, {
+          outcome: "cancelled",
+          summary: "启动前已取消",
+          ...(entry.resume && { session: entry.resume }),
+        });
+      }
+      if (failure) throw failure.error;
+    }
     const env = { ...agentEnvironment(entry), ...adapter.environment?.(turn) };
     const { out, err, exit, command } = files(entry);
     if (process.platform === "win32") {
