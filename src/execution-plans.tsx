@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { CODEX_EFFORTS, DSH_APIS, DSH_EFFORTS, TASK_TYPES, TOOL_CAPABILITIES } from "../shared/router.ts";
-import type { DshCatalogEntry, ExecutionPlan, RouterProject, RouterResult, TaskRequirements, ToolCapability } from "../shared/router.ts";
+import type { AntigravityCatalog, DshCatalogEntry, ExecutionPlan, RouterProject, RouterResult, TaskRequirements, ToolCapability } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
 import type { Act } from "./runs.tsx";
 import { ModelPicker } from "./router-models.tsx";
@@ -10,7 +10,7 @@ import { Button, ErrorLine, Notice } from "./ui.tsx";
 export const taskLabels = { coding: "编程", research: "研究", operation: "操作", general: "通用" };
 const toolLabels = { browser_use: "浏览器操作", desktop_use: "桌面操作" };
 const complexityLabels = { simple: "简单", complex: "复杂", any: "不限" };
-type PlanData = { agents: { id: string; use: string; access: string; name: string }[]; plans: ExecutionPlan[]; dshCatalog: DshCatalogEntry[] };
+type PlanData = { antigravityCatalogs?: Record<string, AntigravityCatalog>; agents: { id: string; use: string; access: string; name: string }[]; plans: ExecutionPlan[]; dshCatalog: DshCatalogEntry[] };
 
 const apiLabels = {
   "openai-completions": "OpenAI Chat Completions",
@@ -105,6 +105,29 @@ function DshFields({ plan, plans, catalog, busy }: {
   </>;
 }
 
+function AntigravityFields({ plan, catalog, busy }: {
+  plan?: ExecutionPlan; catalog?: AntigravityCatalog; busy: boolean;
+}) {
+  const [model, setModel] = useState(plan?.model ?? "");
+  const [effort, setEffort] = useState(plan?.effort ?? "");
+  const models = catalog?.models ?? [];
+  const fixed = models.find(({ id }) => id === model)?.fixedEffort;
+  return <>
+    <label className="field">Antigravity 模型<select name="model" value={model} disabled={busy}
+      onChange={(event) => { setModel(event.target.value); setEffort(""); }}>
+      <option value="">继承 Antigravity CLI 默认</option>
+      {model && !models.some(({ id }) => id === model) && <option value={model}>{model}（当前不可用）</option>}
+      {models.map(({ id }) => <option key={id}>{id}</option>)}
+    </select></label>
+    {catalog?.issue && <p className="muted">{catalog.issue}</p>}
+    <label className="field">思考强度<select name="effort" value={fixed ? "" : effort} disabled={busy || fixed}
+      onChange={(event) => setEffort(event.target.value)}>
+      <option value="">{fixed ? "由模型型号确定" : "继承 CLI 默认"}</option>
+      {["low", "medium", "high", "xhigh", "max"].map((level) => <option key={level}>{level}</option>)}
+    </select><small>保存时核对 CLI 支持的强度。型号已含强度时，沿用其设定。</small></label>
+  </>;
+}
+
 export function TaskFields({ requirements, change }: { requirements: TaskRequirements; change(value: TaskRequirements): void }) {
   return <div className="router-form">
     <label className="field">任务类型<select value={requirements.type}
@@ -196,7 +219,9 @@ export function PlanDialog({ projects, act, close, changed }: {
           {data.agents.map(({ id, name, access }) => <option key={id} value={id}>{name} · {access === "full" ? "完全访问" : access === "edit" ? "工作区可写" : "只读"}</option>)}
         </select></label>
         {agent?.use === "dsh" && <DshFields key={agent.id} plan={plan?.agentId === agentId ? plan : undefined} plans={data.plans} catalog={data.dshCatalog} busy={busy} />}
-        {agent && agent.use !== "dsh" && <div key={agent.id}>
+        {agent?.use === "antigravity" && <AntigravityFields key={agent.id + ":" + editing}
+          plan={plan?.agentId === agentId ? plan : undefined} catalog={data.antigravityCatalogs?.[agent.id]} busy={busy} />}
+        {agent && agent.use !== "dsh" && agent.use !== "antigravity" && <div key={agent.id}>
           <ModelPicker initial={plan?.agentId === agentId ? plan.model : ""} models={agent.use === "codex" ? catalog : []}
             defaultLabel={agent.use === "codex" ? undefined : "继承 Claude Code 默认"} disabled={busy} />
           <label className="field">思考强度<select name="effort" defaultValue={plan?.agentId === agentId ? plan.effort : ""} disabled={busy}>

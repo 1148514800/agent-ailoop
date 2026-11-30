@@ -28,7 +28,7 @@
 
 ### Windows 双击启动与关闭
 
-在 Windows 10 或 11 的普通用户桌面安装 [Node.js 24 或更新版本](https://nodejs.org/)（含 npm），再安装并登录 Codex、DeepSeek Harness 或 Claude Code。可在 PowerShell 运行 `node -v` 和 `npm.cmd -v` 检查。启动器使用系统 Windows PowerShell，无需管理员权限、WSL、Docker 或修改系统执行策略。
+在 Windows 10 或 11 的普通用户桌面安装 [Node.js 24 或更新版本](https://nodejs.org/)（含 npm），再安装并登录 Codex、DeepSeek Harness、Claude Code 或 Google Antigravity CLI。可在 PowerShell 运行 `node -v` 和 `npm.cmd -v` 检查。启动器使用系统 Windows PowerShell，无需管理员权限、WSL、Docker 或修改系统执行策略。
 
 1. 解压或检出项目，双击根目录的 `启动控制台.bat`。支持含中文、空格的路径以及其他盘符。
 2. 首次启动时选择已安装的 Agent，或输入自定义命令，再确认 Hub 端口。Hub 默认用 `3350`，控制台默认打开 [http://127.0.0.1:4175](http://127.0.0.1:4175)。
@@ -156,9 +156,19 @@ Fast 和 Strong 是项目的执行档位。Agent 自身配置的模型、思考�
 
 ### 本机 Agent 与执行方案
 
-在「Agent → 扫描本机 Agent」可查看 Codex、DeepSeek Harness 和 Claude Code 的已安装位置、版本、适配器检查结果与成功轮次记录。扫描读取本机进程和登录 shell 的 PATH，也检查 macOS 应用内置入口及 Windows 的常见启动文件。仅对支持的 CLI 检查版本和帮助，结果限本机 Worker。注册时选择本机 Worker、名称与权限。网页通过现有规则热加载登记 Agent。已有 Agent 和版本化规则继续供既有轮次使用。
+在「Agent → 扫描本机 Agent」可查看 Codex、DeepSeek Harness、Claude Code 和 Google Antigravity CLI 的已安装位置、版本、适配器检查结果与成功轮次记录。扫描读取本机进程和登录 shell 的 PATH，也检查 macOS 应用内置入口及 Windows 的常见启动文件。仅对支持的 CLI 检查版本和帮助，结果限本机 Worker。注册时选择本机 Worker、名称与权限。网页通过现有规则热加载登记 Agent。已有 Agent 和版本化规则继续供既有轮次使用。
 
 从输入框的「高级选项」打开「执行方案」可创建、编辑和禁用方案。每个方案绑定一个 Agent，并指定授权项目、适用任务类型、复杂度偏好和优先级。Codex 和 Claude Code 可配置模型与思考强度。DSH 方案可使用 DSH 内部默认配置、复用已配置的本机供应商，或使用独立自定义供应商。Fast / Strong 仍可直接选择。
+
+#### Google Antigravity CLI
+
+在终端运行 `agy`，用官方方式完成登录和工作区信任确认。回到网页扫描并注册，选择本机 Worker。扫描会寻找 PATH、macOS / Linux 的 `~/.local/bin/agy` 和 Windows 的 `%LOCALAPPDATA%\agy\bin\agy.exe`。版本和参数检查、登录提示及任务成功记录各自显示。AI Router 的模型密钥与 agy 的认证独立。 [官方安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
+
+注册时须主动选择「完全访问本机」。agy 按原生权限规则执行，访问范围可能超过项目目录。适配器保留原生权限并请求终端沙盒。只读或工作区限写尚无法验证，网页和 Worker 会拒绝这两档。原生权限拒绝、会话不可用或结果不明时，请核对原会话中的实际进度再决定是否重新提交。 [官方权限文档](https://antigravity.google/docs/permissions?tab=cli)
+
+执行方案可继承 CLI 默认模型或选择 `agy models` 列出的模型。内含思考强度的型号沿用该强度。单独设置的强度会在保存时核对 CLI 提供的可用值。浏览器及桌面能力仍需原有验证。 [适配与验收报告](docs/V0.4.9_REPORT.md)
+
+#### DeepSeek Harness 供应商
 
 选择「复用 DSH 已配置的供应商」，即可浏览当前 `DSH_HOME/profiles/` 下的 `headless`、`desktop`、`web` 和已有的自定义 Profile。列表显示显式声明的模型与推理档位。留空思考强度时使用 DSH 默认设置。控制台保留供应商默认容量、模型容量、输出上限、输入模态和受支持的请求兼容参数。模型设置优先于供应商默认值。修改导入配置后重新保存，控制台会为新轮次保存独立版本。 [DSH 供应商文档](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/providers.zh.md)
 

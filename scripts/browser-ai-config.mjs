@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { delimiter, extname, join } from "node:path";
 import { chromium } from "playwright";
 
@@ -31,12 +32,14 @@ try {
 
   // Route CLI detection to a disposable stand-in even if the host has signed-in tools.
   const fake = join(bin, "fake.cjs");
+  await copyFile(join(import.meta.dirname, "../tests/fixtures/agy.cjs"), join(bin, "agy.cjs"));
   await writeFile(fake, 'console.log(process.argv.includes("--version") ? "codex 1.2.3" : "--json --model --sandbox");');
-  for (const name of ["codex", "dsh", "claude"]) {
-    if (process.platform === "win32") await writeFile(join(bin, name + ".cmd"), '@ECHO off\r\nnode "%~dp0\\fake.cjs" %*\r\n');
+  for (const name of ["codex", "dsh", "claude", "agy"]) {
+    const entry = name === "agy" ? "agy.cjs" : "fake.cjs";
+    if (process.platform === "win32") await writeFile(join(bin, name + ".cmd"), '@ECHO off\r\nnode "%~dp0\\' + entry + '" %*\r\n');
     else {
       const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
-      await writeFile(join(bin, name), "#!/bin/sh\nexec " + quote(process.execPath) + " " + quote(fake) + ' "$@"\n', { mode: 0o700 });
+      await writeFile(join(bin, name), "#!/bin/sh\nexec " + quote(process.execPath) + " " + quote(join(bin, entry)) + ' "$@"\n', { mode: 0o700 });
     }
   }
   if (process.platform !== "win32") {
@@ -99,12 +102,12 @@ try {
   browser = await chromium.launch(process.env.AUTOLOOP_BROWSER_CHANNEL ? { channel: process.env.AUTOLOOP_BROWSER_CHANNEL } : {});
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15_000);
-  const shot = async (target, label) => {
+  const shot = async (target, label, version = "v0.4.8") => {
     assert.equal(await target.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     if (process.argv.includes("--screenshots")) {
       await mkdir(output, { recursive: true });
       await target.screenshot({
-        path: join(output, "v0.4.8-" + label + ".png"), animations: "disabled", fullPage: true,
+        path: join(output, version + "-" + label + ".png"), animations: "disabled", fullPage: true,
         mask: [target.locator('input[type="password"]:not(:placeholder-shown)')], maskColor: "#62636e",
       });
     }
@@ -219,6 +222,60 @@ try {
   await phone.getByLabel("模型 ID").waitFor();
   await shot(phone, "mobile");
   console.log("通过。Chromium 验证首次引导、配置热更新、连接状态、任务结果和移动布局。");
+  await page.getByRole("navigation").getByRole("link", { name: "Agent", exact: true }).click();
+  await button(page, "扫描本机 Agent").click();
+  const agyRow = page.locator("li").filter({ hasText: "Google Antigravity" });
+  await agyRow.getByText("适配器检查通过", {exact:true}).waitFor();
+  await button(agyRow, "添加 Agent").click();
+  await page.getByLabel("Agent 名称").fill("Antigravity 验收助手");
+  const permission = page.getByLabel("执行权限");
+  assert.equal(await permission.inputValue(), "");
+  assert.equal(await permission.locator("option[value=read]").count(), 0);
+  await permission.selectOption("full");
+  await button(page, "注册 Agent").click();
+  await agyRow.getByText(/已注册 antigravity-local/).waitFor();
+  await shot(page, "agy-registered", "v0.4.9");
+
+  await button(page, "新建任务").click();
+  await button(page, "高级选项").click();
+  await button(page, "执行方案").click();
+  const plan = page.getByRole("dialog", { name: "执行方案" });
+  await plan.getByLabel("方案名称").fill("本机 Antigravity 编程");
+  await plan.getByLabel("绑定 Agent").selectOption("antigravity-local");
+  const modelPicker = plan.getByLabel("Antigravity 模型");
+  await modelPicker.selectOption("gemini-3.6-flash-low");
+  assert.equal(await plan.getByLabel("思考强度").isDisabled(), true);
+  await modelPicker.selectOption("fixture-plain-model");
+  await plan.getByLabel("思考强度").selectOption("medium");
+  await plan.getByRole("checkbox", { name: "编程", exact: true }).check();
+  await plan.getByRole("checkbox", { name: "配置验收项目", exact: true }).check();
+  await button(plan, "保存方案").click();
+  await plan.getByText("执行方案已保存。").waitFor();
+  await shot(page, "agy-plan", "v0.4.9");
+  await button(plan, "关闭").click();
+
+  const { createWorker } = await import("../agent-autoloop/worker/worker.ts");
+  const executor = createWorker({ hub: worker, name: "browser-worker", wait: 0 });
+  await composer.fill("调整项目：验证 agy 自动执行方案");
+  await button(page, "发送").click();
+  await page.getByText("排队中", { exact: true }).waitFor();
+  for (let i = 0; i < 100; i++) {
+    await executor.tick();
+    if (!executor.entries().length) break;
+    await sleep(35);
+  }
+  await page.getByRole("heading", { name: "详细结果", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "检查报告", exact: true }).waitFor();
+  await page.getByText("中文正文", { exact: true }).waitFor();
+  const ownerClient = hubClient(hubUrl, owner);
+  const latest = (await ownerClient.state()).runs.find((run) => run.agent === "antigravity-local");
+  assert.equal(latest?.state, "done");
+  const facts = await ownerClient.why(latest.id);
+  assert.ok(facts.flatMap((fact) => fact.changes).some((change) => change.table === "runs" && change.row?.detail?.includes("中文正文")));
+  assert.equal(latest.usage.input, 12);
+  await shot(page, "agy-result", "v0.4.9");
+  console.log("通过。Chromium 验证 Antigravity 注册、方案选型和 Worker 回执。");
+
 } finally {
   await browser?.close();
   for (const server of [consoleApp, model, hub]) {

@@ -28,11 +28,13 @@ export type RouterResult = RouterReply | (ExecuteDecision & {
   planName?: string;
 });
 
-export type LocalAgentKind = "codex" | "dsh" | "claude";
+export const LOCAL_AGENT_KINDS = ["codex", "dsh", "claude", "antigravity"] as const;
+export type LocalAgentKind = typeof LOCAL_AGENT_KINDS[number];
+export type AntigravityCatalog = { models: { id: string; fixedEffort: boolean }[]; issue?: string };
 export type AgentScan = { workers: string[]; agents: {
   kind: LocalAgentKind; name: string; program: string | null; version: string | null;
   adapter: boolean; registered: string[]; executionVerified: boolean;
-  capabilities: string[]; reason: string | null;
+  capabilities: string[]; reason: string | null; authentication?: "required" | "unverified";
 }[] };
 export const TASK_TYPES = ["coding", "research", "operation", "general"] as const;
 export const TOOL_CAPABILITIES = ["browser_use", "desktop_use"] as const;

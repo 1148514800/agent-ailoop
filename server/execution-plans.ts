@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eventRule, typeMatches, type Rule, type Rules } from "../agent-autoloop/kernel/rules.ts";
 import type { Hub } from "./hub.ts";
-import { CODEX_EFFORTS, TASK_TYPES } from "../shared/router.ts";
+import { CODEX_EFFORTS, LOCAL_AGENT_KINDS, TASK_TYPES } from "../shared/router.ts";
 import type { ExecutionPlan, PlanChoice, TaskRequirements, ToolCapability } from "../shared/router.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import { verifiedBrowserInteraction } from "./browser-proof.ts";
@@ -12,6 +12,7 @@ import { configSnapshot, digest, metadataFile, parseRouterRules, readProjectMeta
 import { configuredDshRoute } from "./dsh-catalog.ts";
 import { prepareDshProvider, removeUnpublishedDshProvider, writeDshProvider } from "./dsh-provider.ts";
 import { RouterError } from "./router.ts";
+import { validateAntigravityPlan } from "./local-agents.ts";
 
 type Entry = { plan: ExecutionPlan; variants: Record<string, string>; agentVersion: string; proofVersion?: 2; verified?: Record<string, ToolCapability[]> };
 const encode = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
@@ -137,12 +138,18 @@ export function planManagement(deps: {
         throw new RouterError(400, "方案包含本机凭据。");
       }
       const agent = Object.hasOwn(rules.agents, agentId) && rules.agents[agentId];
-      if (!agent || !["codex", "claude", "dsh"].includes(agent.use) ||
+      if (!agent || !LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) ||
           (agent.use !== "dsh" && provider !== undefined) ||
           (agent.use === "dsh" && provider === undefined && (model || effort)) ||
           (agent.use !== "dsh" && effort && !(agent.use === "codex" ? CODEX_EFFORTS.includes(effort as typeof CODEX_EFFORTS[number])
             : ["low", "medium", "high", "xhigh", "max"].includes(effort)))) {
         throw new RouterError(400, "Agent 不支持所选模型或推理配置。");
+      }
+      if (agent.use === "antigravity") {
+        if (agent.worker !== hub.localWorker || agent.access !== "full") {
+          throw new RouterError(409, "Antigravity 方案需绑定已明确授权完全访问的本机 Worker。");
+        }
+        await validateAntigravityPlan(agent.program, model, effort, signal);
       }
       let route: Awaited<ReturnType<typeof prepareDshProvider>> | undefined;
       if (provider !== undefined) {

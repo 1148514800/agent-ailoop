@@ -5,13 +5,14 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
-import { MODEL_PROFILES, ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
+import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
 import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult, TaskRequirements } from "../shared/router.ts";
 import type { RunState, State } from "../shared/types.ts";
 import type { Hub } from "./hub.ts";
 import { routerRecords } from "./router-records.ts";
 import { localAgent, scanAgents } from "./local-agents.ts";
 import { dshCatalog } from "./dsh-catalog.ts";
+import { antigravityCatalog } from "./local-agents.ts";
 import { choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
@@ -413,9 +414,15 @@ export function createRouter(options: {
     await guardRevision(hub, rules, signal);
     const secrets = await safeSecrets(hub);
     const safe = (fields: string[]) => !fields.some((field) => secrets.some((key) => field.includes(key)));
-    const agents = Object.entries(rules.agents).flatMap(([id, { use, name, access }]) =>
-      ["codex", "dsh", "claude"].includes(use) && safe([id, name]) ? [{ id, use, name, access }] : []);
-    return { agents, dshCatalog: await dshCatalog(), plans: saved.entries.map(({ plan }) => plan)
+    const agents = Object.entries(rules.agents).flatMap(([id, { use, name, access, worker }]) =>
+      LOCAL_AGENT_KINDS.some((kind) => kind === use) && (use !== "antigravity" || (access === "full" && worker === hub.localWorker)) && safe([id, name]) ? [{ id, use, name, access }] : []);
+    const [dshModels, agyModels] = await Promise.all([dshCatalog(), Promise.all(agents
+      .filter(({ use }) => use === "antigravity")
+      .map(async ({ id }) => {
+        const catalog = await antigravityCatalog(rules.agents[id].program, signal);
+        return [id, { ...catalog, models: catalog.models.filter(({ id }) => safe([id])) }] as const;
+      }))]);
+    return { agents, dshCatalog: dshModels, antigravityCatalogs: Object.fromEntries(agyModels), plans: saved.entries.map(({ plan }) => plan)
       .filter((plan) => safe([plan.name, plan.agentId, plan.model, ...plan.projects])) };
   }
 

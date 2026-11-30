@@ -23,7 +23,7 @@ async function consoleAt(url: string): Promise<Availability> {
 
 async function initialize(webPort: number) {
   console.log("首次配置 Agent Autoloop。请先安装并登录要使用的命令行 Agent。");
-  console.log("回车自动检测，1 选择 Codex，2 选择 Claude Code，3 输入其他 Agent 命令，0 退出。");
+  console.log("回车自动检测，1 选择 Codex，2 选择 Claude Code，3 输入其他 Agent 命令，4 选择 Google Antigravity，0 退出。");
   const input = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
   input.on("SIGINT", () => input.close());
   const lines = input[Symbol.asyncIterator]();
@@ -44,6 +44,13 @@ async function initialize(webPort: number) {
         flags = ["--agent", choice === "1" ? "codex" : "claude"];
         break;
       }
+      if (choice === "4") {
+        if (await ask("agy 依照原生权限执行，可能访问工作区外。输入 FULL 确认完全访问：") === "FULL") {
+          flags = ["--agent", "antigravity", "--antigravity-full"];
+          break;
+        }
+        continue;
+      }
       if (choice === "3") {
         const command = await ask("请输入命令（可用 {prompt} 作为提示词参数）：");
         if (command) {
@@ -51,7 +58,7 @@ async function initialize(webPort: number) {
           break;
         }
       }
-      console.log("请输入回车、1、2、3 或 0。");
+      console.log("请输入回车、1、2、3、4 或 0。");
     }
 
     for (;;) {
