@@ -65,8 +65,14 @@ test("never completes on partial, mismatched, unapproved or non-zero output", ()
 });
 
 test("uses exact catalog ids and rejects unknown effort combinations", () => {
-  const models = parseModels("gemini-3.6-flash-low\n model-pro  Pro\n");
-  assert.ok(models.some(({ id }) => id === "gemini-3.6-flash-low"));
+  const models = parseModels(
+    "Fetching available models...\r\ngemini-3.6-flash-low\tGemini Flash (Low)\r\n model-pro  Pro\nmodel-default\n",
+  );
+  assert.deepEqual(models, [
+    { id: "gemini-3.6-flash-low", fixedEffort: true },
+    { id: "model-pro", fixedEffort: false },
+    { id: "model-default", fixedEffort: false },
+  ]);
   assert.equal(validateModel(models, "", ""), undefined);
   assert.equal(validateModel(models, "gemini-3.6-flash-low", ""), undefined);
   assert.throws(() => validateModel(models, "gemini-3.6-flash-low", "high"), /强度/);

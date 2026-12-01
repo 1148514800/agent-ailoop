@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { realpathSync } from "node:fs";
 import { commandLine } from "../../host/command.ts";
@@ -57,8 +57,8 @@ function options(cwd?: string) {
 
 async function agyCall(program: string, argv: string[], cwd?: string) {
   const [file, args] = commandLine([program, ...argv]);
-  const { stdout } = await exec(file, args, options(cwd));
-  return stdout;
+  const { stdout, stderr } = await exec(file, args, options(cwd));
+  return argv.includes("--help") ? stdout + "\n" + stderr : stdout;
 }
 
 const supportsHeadless = (help: string) =>
@@ -68,8 +68,9 @@ const unsupported = "agy 缺少原生适配所需选项。";
 function check(program?: string) {
   try {
     const [file, args] = commandLine([program ?? findProgram("agy", agyLocations), "--help"]);
-    const help = execFileSync(file, args, { ...options(), stdio: ["ignore", "pipe", "ignore"] });
-    return supportsHeadless(help) ? null : unsupported;
+    const help = spawnSync(file, args, { ...options(), stdio: ["ignore", "pipe", "pipe"] });
+    if (help.status !== 0) return "找不到兼容的 agy。请安装 Antigravity CLI。";
+    return supportsHeadless(help.stdout + "\n" + help.stderr) ? null : unsupported;
   } catch {
     return "找不到兼容的 agy。请安装 Antigravity CLI。";
   }

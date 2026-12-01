@@ -32,7 +32,7 @@ export function agyEnv(env = process.env, probe = false) {
 export function parseModels(stdout: string) {
   const ids = new Set<string>();
   for (const line of stdout.split(/\r?\n/)) {
-    const row = /^\s*([\w][\w.:/-]*)(?:[ \t]{2,}\S.*)?\s*$/.exec(line);
+    const row = /^\s*([\w][\w.:/-]*)(?:(?:\t[ \t]*|[ \t]{2,})\S.*)?\s*$/.exec(line);
     if (row && modelSlug.test(row[1]) && /[-.:/]/.test(row[1])) ids.add(row[1]);
   }
   return [...ids].slice(0, 150).map((id) => ({ id, fixedEffort: fixedEffort(id) }));

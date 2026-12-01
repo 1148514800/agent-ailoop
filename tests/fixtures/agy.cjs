@@ -5,12 +5,12 @@ const mode = process.env.AGY_FIXTURE_MODE;
 if (Object.keys(process.env).some((key) => /^(?:AUTOLOOP_ROUTER_|AGENT_AUTOLOOP_SECRET_)/i.test(key))) process.exit(3);
 if (argv.includes("--version")) { console.log("1.5.20"); process.exit(0); }
 if (argv.includes("--help")) {
-  console.log("--print --output-format stream-json --conversation --model --effort --sandbox --disable-slash-commands");
+  console.error("--print --output-format stream-json --conversation --model --effort --sandbox --disable-slash-commands");
   process.exit(0);
 }
 if (argv[0] === "models") {
   if (mode === "auth") { console.error("Please sign in to view available models."); process.exit(1); }
-  console.log("fixture-plain-model  Fixture\ngemini-3.6-flash-low  Gemini Flash (Low)");
+  console.log("fixture-plain-model  Fixture\ngemini-3.6-flash-low\tGemini Flash (Low)");
   process.exit(0);
 }
 if (argv.includes("--print=/effort")) {
