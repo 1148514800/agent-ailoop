@@ -573,3 +573,60 @@ dialog::backdrop { background: var(--overlay); }
 .ai-config-form .field small { color: var(--muted); }
 .ai-config-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .connection-status-link { text-decoration: none; }
+
+.conversation-panel {
+  width: min(100%, 760px);
+  margin: 0 auto;
+  padding: clamp(18px, 4vw, 36px);
+  display: grid;
+  gap: 18px;
+}
+.conversation-panel > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.conversation-panel h1 { margin: 0; flex-basis: 100%; overflow-wrap: anywhere; }
+.conversation-panel button, .conversation-panel select,
+.conversation-panel input:not([type="checkbox"]), .conversation-panel textarea, .conversation-rail input[type="search"] {
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line, currentColor);
+  border-radius: 8px;
+  padding: 7px 10px;
+  max-width: 100%;
+}
+.conversation-panel button { cursor: pointer; }
+.conversation-panel button:disabled { opacity: .55; cursor: default; }
+.conversation-rail { display: grid; gap: 8px; padding: 12px 4px; }
+.conversation-rail label, .conversation-group small { font-size: 12px; opacity: .78; }
+.conversation-group { display: grid; gap: 3px; min-width: 0; }
+.conversation-group .rail-command {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: left;
+}
+.conversation-group [aria-current="page"] { font-weight: 700; }
+.conversation-messages { display: grid; gap: 22px; }
+.conversation-turn { display: grid; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.conversation-user { justify-self: end; max-width: min(85%, 540px); }
+.conversation-user, .conversation-answer, .conversation-task { border: 1px solid var(--line, #8886); border-radius: 12px; padding: 10px 14px; }
+.conversation-user p { margin: 4px 0 0; white-space: pre-wrap; }
+.conversation-answer { justify-self: start; max-width: 100%; }
+.conversation-task { display: grid; gap: 8px; justify-items: start; }
+.conversation-task [role="status"] { font-size: 13px; }
+.conversation-compose {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg);
+  padding: 9px 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+}
+.conversation-compose textarea { grid-column: 1 / -1; width: 100%; min-height: 76px; resize: vertical; }
+.conversation-compose label { font-size: 13px; }

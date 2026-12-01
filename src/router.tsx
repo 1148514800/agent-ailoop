@@ -206,7 +206,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
         const runId = response.run.id;
         setSubmissions((previous) => ({ ...previous, [runId]: entry }));
         if (location.hash === startLocation) navigate("#router/" + runId);
-      } else if (location.hash === startLocation) navigate("#router");
+      } else if (location.hash === startLocation) navigate("#router?independent=1");
       pending.current = null;
       suspectSubmit.current = false;
     } catch (reason) {
@@ -309,8 +309,8 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
       <form className="task-composer" onSubmit={(event) => {
         event.preventDefault();
         if (!canSend || inFlight.current || !project?.scope || epoch.aborted) return;
-        const hash = location.hash.split("?")[0];
-        if (id ? hash !== "#router/" + id : hash !== "" && hash !== "#router") return;
+        const hash = location.hash;
+        if (id ? hash.split("?")[0] !== "#router/" + id : hash !== "#router?independent=1") return;
         const body = { message: text, projectId, projectScope: project.scope, needsPlan: effectiveMode === "direct" ? needsPlan : undefined, executionProfile: effectiveChoice,
           requirements: effectiveMode === "direct" ? { ...requirements, complexity: canPlan ? "complex" as const : "simple" as const } : undefined };
         const previous = pending.current;

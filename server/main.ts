@@ -9,8 +9,9 @@ import { dataHome } from "./router-rule-config.ts";
 import { loadHub } from "./hub.ts";
 import { createConsole } from "./proxy.ts";
 import { createRouter } from "./router-dispatch.ts";
+import { createRouterMemory } from "./router-memory.ts";
 import { createRouterSettings } from "./router-settings.ts";
-import { classify, localRouterConfig, localRouterKey, RouterModelError } from "./router.ts";
+import { classify, localRouterConfig, localRouterKey, localRouterKeys, RouterModelError } from "./router.ts";
 
 const root = join(import.meta.dirname, "..");
 const dev = process.argv.includes("--dev");
@@ -54,7 +55,7 @@ if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port > 65535) {
   process.exit(1);
 }
 const routerSettings = createRouterSettings(root);
-const classifyAndObserve: typeof classify = async (...args) => {
+const classifyAndObserve = (async (...args: Parameters<typeof classify>) => {
   try {
     const decision = await classify(...args);
     await routerSettings.observe(args[0], "verified").catch(() => {});
@@ -63,11 +64,13 @@ const classifyAndObserve: typeof classify = async (...args) => {
     if (error instanceof RouterModelError) await routerSettings.observe(args[0], "failed").catch(() => {});
     throw error;
   }
-};
+}) as typeof classify;
 const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub, classify: classifyAndObserve });
+const routerMemory = createRouterMemory({ home: dataHome(), router, loadHub, model: classifyAndObserve,
+  config: () => localRouterConfig(root), modelKeys: () => localRouterKeys(root) });
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
 const server = createConsole({
-  loadHub, router, routerSettings, frontend: serve, feishuStatus: feishu.status,
+  loadHub, router, routerSettings, routerMemory, frontend: serve, feishuStatus: feishu.status,
   instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,
 });
 server.on("error", (error: NodeJS.ErrnoException) => {
@@ -83,6 +86,7 @@ function close() {
   server.close();
   server.closeAllConnections();
   void feishu.close();
+  void routerMemory.close();
 }
 process.once("SIGINT", close);
 process.once("SIGTERM", close);

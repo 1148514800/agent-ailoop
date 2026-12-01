@@ -7,8 +7,10 @@ import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
 import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult, TaskRequirements } from "../shared/router.ts";
-import type { RunState, State } from "../shared/types.ts";
+import type { Fact, RunState, State } from "../shared/types.ts";
 import type { Hub } from "./hub.ts";
+import { routerHistory, routerChain } from "./router-history.ts";
+import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
 import { localAgent, scanAgents } from "./local-agents.ts";
 import { dshCatalog } from "./dsh-catalog.ts";
@@ -198,7 +200,7 @@ export function createRouter(options: {
     })) };
   }
 
-  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void> }) {
+  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string }) {
     const { requestId, message, needsPlan, projectScope } = body;
     const choice = body.executionProfile === undefined ? "default" : body.executionProfile;
     const projectId = body.projectId === undefined && mode === "auto" ? "default" : body.projectId;
@@ -271,10 +273,14 @@ export function createRouter(options: {
       if (mode === "direct") planning = needsPlan as boolean;
       else if (typeof planning !== "boolean") {
         if (record.reply) return { ...record.reply, answer: redactText(record.reply.answer, secrets) };
-        const config = await options.config();
-        if (message.includes(config.key)) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
-        if (!secrets.includes(config.key)) secrets.push(config.key);
-        const decision = await (options.classify ?? classify)(config, message, signal, fetch, undefined, [...offered.keys()], structured);
+        let decision: RouterReply | ExecuteDecision;
+        if (remote?.decision) decision = remote.decision;
+        else {
+          const config = await options.config();
+          if (message.includes(config.key)) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
+          if (!secrets.includes(config.key)) secrets.push(config.key);
+          decision = await (options.classify ?? classify)(config, message, signal, fetch, undefined, [...offered.keys()], structured);
+        }
         if (decision.action === "reply") {
           saved ??= await store.bind({ digest: fingerprint, needsPlan: null, target: null });
           if (saved.digest !== fingerprint) throw changed();
@@ -301,6 +307,9 @@ export function createRouter(options: {
       if (signal.aborted) throw new RouterError(408, "Router 请求已取消，未继续派发。");
       await remote?.authorize();
       if (!hub?.source) throw new RouterError(503, "执行任务需要在本机 config.json 配置有效的 Source 凭据。任务未提交。");
+      if (remote?.hubIdentity && memoryHubIdentity({ ...hub, source: hub.source }) !== remote.hubIdentity) {
+        throw new RouterError(409, "中台身份已改变，任务未提交。");
+      }
       const target = hub.url + "/" + hub.source.name;
       if (saved && saved.target !== target) throw new RouterError(409, "该请求的中台地址或来源已改变，请在原中台核对事件。");
 
@@ -493,10 +502,72 @@ export function createRouter(options: {
       }
     }, (rules, file, raw) => confirmLoaded(hub, rules, file, raw));
   }
+  function memoryHubIdentity(hub: HubSource) {
+    return digest(JSON.stringify(["router-memory", hub.url, hub.source.name, hub.owner, hub.source.key]));
+  }
+
+  async function memoryProject(projectId: string, scope: string) {
+    const rules = await loadRules();
+    const rule = projectRule(rules, projectId);
+    const metadata = readProjectMetadata(await configSnapshot(metadataFile(rulesFile())));
+    if (metadata.get(projectId)?.removed || projectScopeOf(projectId, rule.cwd) !== scope) {
+      throw new RouterError(409, "项目已移除或目录身份已变更。请新建会话选择项目。");
+    }
+    const cwd = await realpath(rule.cwd.replace(/^~(?=[/\\])/, homedir())).catch(() => null);
+    const info = cwd && await stat(cwd, { bigint: true }).catch(() => null);
+    if (!info || !info.isDirectory()) throw new RouterError(409, "会话绑定的项目目录已不可用。");
+    const identity = digest(JSON.stringify([cwd, String(info.dev), String(info.ino), String(info.birthtimeNs)]));
+    return identity;
+  }
+
+  async function memoryTask(link: { requestId: string; hubIdentity: string; projectScope: string; eventId: number | null; runId: number | null },
+    signal: AbortSignal, detailed: boolean): Promise<RouterTaskMemory | null> {
+    const hub = await loadSource();
+    if (memoryHubIdentity(hub) !== link.hubIdentity) return null;
+    const saved = await routerRecords(join(dataHome(), "router-requests"), link.requestId).request();
+    if (!saved?.rule || saved.target !== hub.url + "/" + hub.source.name) return null;
+    const found = await hubRequest<{ event: number; source: string } | undefined>(
+      hub, "/v1/events?key=router-" + link.requestId, hub.source.key, signal,
+    );
+    if (!found || found.source !== hub.source.name || !Number.isSafeInteger(found.event) || found.event < 1 ||
+        (link.eventId !== null && found.event !== link.eventId)) return null;
+    const outcome = await hubRequest<EventOutcome>(hub, "/v1/events/" + found.event, hub.source.key, signal);
+    if (outcome.event !== found.event) return null;
+    const run = outcome.runs.find(({ rule }) => rule === saved.rule);
+    if (!run) {
+      if (link.runId !== null || outcome.routed.length || outcome.paused.some((rule) => rule !== saved.rule)) return null;
+      return { eventId: found.event, runId: null, status: outcome.paused.includes(saved.rule) ? "paused" : "unmatched", summary: "", approvals: [] };
+    }
+    if (link.runId !== null && link.runId !== run.run) return null;
+    const load = (id: number) => hubRequest<Fact[]>(hub, "/v1/runs/" + id + "/why", hub.owner, signal);
+    const facts = await load(run.run);
+    const history = routerHistory(run.run, facts);
+    if (!history || history.projectScope !== link.projectScope || !facts.some((fact) =>
+      fact.changes.some(({ table, row }) => table === "events" && row?.id === found.event &&
+        row.key === "router-" + link.requestId && row.source === hub.source.name))) return null;
+    const chain = detailed ? await routerChain(history, facts, (id) => load(id).catch(() => null)) : null;
+    const clean = (value: string, max: number) => [...redactText(value, secrets)].slice(0, max).join("");
+    const secrets = await safeSecrets(hub);
+    const approvals = (chain?.runs.flatMap(({ approvals }) => approvals.filter(({ state }) => state === "open")) ?? history.approvals)
+      .slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) }));
+    const report = chain?.runs.map(({ run }) =>
+      [run.id === history.run.id ? null : run.summary, run.error, run.detail].filter(Boolean).join("\n\n")
+    ).filter(Boolean).join("\n\n");
+    const status = chain?.incomplete ? "unknown" : chain?.runs.at(-1)?.run.state ?? history.run.state;
+    return { eventId: found.event, runId: run.run, status, approvals,
+      summary: clean(history.run.summary || history.run.error || "", 500),
+      ...(detailed && report && { detail: clean(report, 12_000) }) };
+  }
+
+  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>) =>
+    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize });
+
+  const memoryTarget = async () => memoryHubIdentity(await loadSource());
+
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memorySubmit, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;

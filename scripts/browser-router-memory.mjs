@@ -1,0 +1,196 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium } from "playwright";
+import { fixture } from "./fixture.mjs";
+
+const sandbox = await mkdtemp(join(tmpdir(), "router-memory-browser-"));
+const home = join(sandbox, "hub");
+await mkdir(home, { mode: 0o700 });
+const output = process.env.AUTOLOOP_TEST_SCREENSHOTS || join(import.meta.dirname, "../docs/screenshots");
+const calls = [];
+let hold;
+const model = createServer(async (req, res) => {
+  let raw = "";
+  for await (const part of req) raw += part;
+  const messages = JSON.parse(raw).messages;
+  const input = messages.at(-1).content;
+  const data = JSON.parse(messages[1].content.split("\n").slice(1).join("\n"));
+  calls.push({ input, data });
+  if (input === "等待模型") await hold;
+  const result = input === "查询任务报告" ? { action: "query_task", task_ref: data.tasks[0].taskRef }
+    : input.includes("发起") ? { action: "execute", needs_plan: false, answer: "", requirements: { type: "general", tools: [], complexity: "simple" },
+      ...(input === "发起依赖上文的任务" && { task: "只读复核测试项目 README.md，并报告项目代号。" }) }
+    : { action: "reply", needs_plan: false, answer: input === "记得代号吗？" && data.messages.some(({ content }) => content.includes("琥珀星"))
+      ? "记得，代号是琥珀星。" : "已收到这条消息。" };
+  res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }));
+});
+
+let hub, browser, server;
+async function stop() {
+  if (!server || server.exitCode !== null || server.signalCode !== null) return;
+  const stopped = once(server, "exit");
+  server.kill();
+  await stopped;
+}
+async function start(port = 0) {
+  server = spawn(process.execPath, ["server/main.ts"], {
+    cwd: join(import.meta.dirname, ".."),
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: home, AUTOLOOP_CONSOLE_PORT: String(port), AUTOLOOP_HUB_URL: "",
+      AUTOLOOP_ROUTER_ENABLED: "true", AUTOLOOP_ROUTER_BASE_URL: "http://127.0.0.1:" + model.address().port,
+      AUTOLOOP_ROUTER_API_KEY: "browser-memory-fixture-key", AUTOLOOP_ROUTER_MODEL: "memory-test-model" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("控制台启动超时")), 12_000);
+    server.once("exit", () => { clearTimeout(timeout); reject(new Error("控制台提前结束")); });
+    server.stdout.on("data", (data) => {
+      const address = String(data).match(/本地控制台 (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+      if (address) { clearTimeout(timeout); resolve(address); }
+    });
+  });
+}
+
+try {
+  hub = await fixture(home);
+  await new Promise((resolve) => model.listen(0, "127.0.0.1", resolve));
+  const base = await start();
+  browser = await chromium.launch(process.env.AUTOLOOP_BROWSER_CHANNEL ? { channel: process.env.AUTOLOOP_BROWSER_CHANNEL } : {});
+  const page = await browser.newPage({ viewport: { width: 1360, height: 960 } });
+  await page.addInitScript(() => localStorage.setItem("autoloop-guide-dismissed", "true"));
+  await page.goto(base);
+  const panel = page.getByRole("region", { name: "持续会话工作台" });
+  const send = async (message, permit = false) => {
+    await panel.getByRole("textbox", { name: "会话消息" }).fill(message);
+    if (permit) await panel.getByLabel("允许本条消息发起新的项目任务").check();
+    const accepted = page.waitForResponse((response) => response.url().endsWith("/messages"));
+    await panel.getByRole("button", { name: "发送消息" }).click();
+    const response = await accepted;
+    assert.ok(response.ok(), String(response.status()) + " " + await response.text());
+    await panel.getByRole("article").getByText(message, { exact: true }).waitFor();
+    return { url: response.url(), draft: response.request().postDataJSON(), turn: await response.json() };
+  };
+  const project = panel.getByLabel("会话项目");
+  await project.locator("option[value=game-box]").waitFor({ state: "attached" });
+  await project.selectOption("game-box");
+  await send("请记住项目代号是琥珀星。");
+  await send("记得代号吗？");
+  await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
+  assert.equal((await (await page.request.get(base + "/api/router/config")).json()).connection, "verified");
+  const original = page.url();
+  await page.reload();
+  await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
+  const forbidden = await send("发起任务但未授权");
+  assert.match(forbidden.turn.answer, /明确勾选/);
+  const execution = await send("发起隔离工程只读检查", true);
+  assert.ok(execution.turn.runId);
+  const job = (await hub.claimRouter()).job;
+  assert.equal(job.run, execution.turn.runId);
+  await panel.getByRole("region", { name: "Agent 任务" }).getByText("执行中").waitFor();
+  await send("执行期间仍能继续聊天。");
+  await hub.finish(job, { outcome: "done", summary: "隔离工程检查已完成。", detail: "检查报告：v050-browser-sentinel" });
+  const card = panel.getByRole("region", { name: "Agent 任务" }).first();
+  await card.getByText("已完成", { exact: true }).waitFor();
+  await card.getByRole("button", { name: "展开详细结果" }).click();
+  await card.getByText("检查报告：v050-browser-sentinel", { exact: true }).waitFor();
+  await send("查询任务报告");
+  await panel.getByText("检查报告：v050-browser-sentinel", { exact: true }).last().waitFor();
+  if (output && process.argv.includes("--screenshots")) {
+    await mkdir(output, { recursive: true });
+    await page.setViewportSize({ width: 1360, height: 1640 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: join(output, "v0.5.0-conversation-task.png"), fullPage: true });
+    await page.setViewportSize({ width: 1360, height: 960 });
+  }
+
+  const csrf = (await (await page.request.get(base + "/api/session")).json()).csrf;
+  const headers = { origin: base, "x-console-csrf": csrf };
+  const request = (url, data) => page.request.post(url, { data, headers });
+  const count = calls.length;
+  assert.equal((await (await request(execution.url, execution.draft)).json()).runId, job.run);
+  assert.equal(calls.length, count);
+  assert.equal((await page.request.post(execution.url, { data: execution.draft, headers: { origin: base } })).status(), 403);
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const hit = once(model, "request");
+  const waiting = request(execution.url, { requestId: randomUUID(), content: "等待模型", allowExecution: false });
+  try {
+    await hit;
+    assert.equal((await request(execution.url, { requestId: randomUUID(), content: "并发消息", allowExecution: false })).status(), 409);
+  } finally { release(); }
+  assert.ok((await waiting).ok());
+  await send("发起第二个隔离任务", true);
+  const second = (await hub.claimRouter()).job;
+  assert.ok(second && second.run !== job.run);
+  await hub.finish(second, { outcome: "done", summary: "第二项完成" });
+
+  let lostPayload;
+  let lostResult;
+  await page.route("**/conversations/*/messages", async (route) => {
+    lostPayload = route.request().postDataJSON();
+    const accepted = await route.fetch();
+    lostResult = await accepted.json();
+    await route.abort();
+  }, { times: 1 });
+  await panel.getByRole("textbox", { name: "会话消息" }).fill("发起响应丢失验收任务");
+  await panel.getByLabel("允许本条消息发起新的项目任务").check();
+  await panel.getByRole("button", { name: "发送消息" }).click();
+  await panel.getByRole("button", { name: "重试发送" }).waitFor();
+  assert.ok(lostResult.runId);
+  const afterLoss = calls.length;
+  await panel.getByRole("button", { name: "重试发送" }).click();
+  const lostCard = panel.getByRole("region", { name: "Agent 任务" }).last();
+  await lostCard.getByText("Run #" + lostResult.runId).waitFor();
+  assert.equal(calls.length, afterLoss);
+  assert.equal((await (await request(execution.url, lostPayload)).json()).runId, lostResult.runId);
+  const third = (await hub.claimRouter()).job;
+  assert.equal(third.run, lostResult.runId);
+  await hub.finish(third, { outcome: "done", summary: "响应丢失验收完成" });
+
+  const proposal = await send("发起依赖上文的任务", true);
+  assert.equal(proposal.turn.status, "ready");
+  assert.equal((await hub.claimRouter()).job, null);
+  await panel.getByRole("button", { name: "确认并派发" }).click();
+  await panel.getByText("确认并派发", { exact: true }).waitFor({ state: "hidden" });
+  const confirmed = (await hub.claimRouter()).job;
+  assert.ok(confirmed);
+  assert.equal(confirmed.context.events[0].detail, "只读复核测试项目 README.md，并报告项目代号。");
+  await hub.finish(confirmed, { outcome: "done", summary: "确认后的任务完成" });
+
+  await page.getByRole("button", { name: "新建会话", exact: true }).click();
+  await panel.getByLabel("会话项目").waitFor();
+  await send("记得代号吗？");
+  assert.equal(calls.at(-1).data.tasks.length, 0);
+  assert.equal(calls.at(-1).data.messages.length, 0);
+  const another = page.url();
+  const otherRoute = new URL(another).hash.split("conversation=")[1];
+  assert.equal((await page.request.get(base + "/api/router/conversations/" + otherRoute + "/tasks/" + execution.draft.requestId)).status(), 404);
+  await page.goto(original);
+  await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
+  await stop();
+  await start(Number(new URL(base).port));
+  await page.reload();
+  await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
+  const old = join(home, "game-box");
+  await rename(old, old + "-old");
+  await mkdir(old);
+  const replaced = await send("发起目录被替换后的任务", true);
+  assert.match(replaced.turn.answer, /目录身份已变更/);
+  assert.equal(replaced.turn.runId, null);
+  await hub.close();
+  await send("查询任务报告");
+  await panel.getByText(/目前无法核对该任务的真实状态或结果/).waitFor();
+  console.log("通过。Chromium 验证持续会话、重启恢复、会话隔离、真实 Hub 任务卡片、幂等并发及离线核对（模拟模型和回执）。");
+} finally {
+  await browser?.close();
+  await stop();
+  await hub?.close();
+  model.close();
+  model.closeAllConnections();
+  await rm(sandbox, { recursive: true, force: true });
+}
