@@ -10,7 +10,7 @@ import { loadHub } from "./hub.ts";
 import { createConsole } from "./proxy.ts";
 import { createRouter } from "./router-dispatch.ts";
 import { createRouterSettings } from "./router-settings.ts";
-import { localRouterConfig, localRouterKey } from "./router.ts";
+import { classify, localRouterConfig, localRouterKey, RouterModelError } from "./router.ts";
 
 const root = join(import.meta.dirname, "..");
 const dev = process.argv.includes("--dev");
@@ -53,10 +53,21 @@ if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port > 65535) {
   console.error("AUTOLOOP_CONSOLE_PORT 必须在 0 到 65535 之间。");
   process.exit(1);
 }
-const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub });
+const routerSettings = createRouterSettings(root);
+const classifyAndObserve: typeof classify = async (...args) => {
+  try {
+    const decision = await classify(...args);
+    await routerSettings.observe(args[0], "verified").catch(() => {});
+    return decision;
+  } catch (error) {
+    if (error instanceof RouterModelError) await routerSettings.observe(args[0], "failed").catch(() => {});
+    throw error;
+  }
+};
+const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub, classify: classifyAndObserve });
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
 const server = createConsole({
-  loadHub, router, routerSettings: createRouterSettings(root), frontend: serve, feishuStatus: feishu.status,
+  loadHub, router, routerSettings, frontend: serve, feishuStatus: feishu.status,
   instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,
 });
 server.on("error", (error: NodeJS.ErrnoException) => {

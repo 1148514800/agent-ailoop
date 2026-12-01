@@ -125,6 +125,7 @@ export function createRouter(options: {
   config(): Promise<ReturnType<typeof routerConfig>>;
   loadHub(): Promise<Hub>;
   modelKey?(): Promise<string | undefined>;
+  classify?: typeof classify;
 }) {
   const recent = new Map<string, RecordOfRequest>();
   async function loadSource(): Promise<HubSource> {
@@ -273,7 +274,7 @@ export function createRouter(options: {
         const config = await options.config();
         if (message.includes(config.key)) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
         if (!secrets.includes(config.key)) secrets.push(config.key);
-        const decision = await classify(config, message, signal, fetch, undefined, [...offered.keys()], structured);
+        const decision = await (options.classify ?? classify)(config, message, signal, fetch, undefined, [...offered.keys()], structured);
         if (decision.action === "reply") {
           saved ??= await store.bind({ digest: fingerprint, needsPlan: null, target: null });
           if (saved.digest !== fingerprint) throw changed();

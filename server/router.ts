@@ -53,6 +53,15 @@ export function routerEndpoint(base: string) {
   }
 }
 
+export function pairedRouterConfig(env: NodeJS.ProcessEnv, effective: NodeJS.ProcessEnv) {
+  const base = env.AUTOLOOP_ROUTER_BASE_URL !== undefined;
+  const key = env.AUTOLOOP_ROUTER_API_KEY !== undefined;
+  if (base !== key) {
+    throw new RouterError(503, "API 地址与密钥必须同时来自启动环境或配置文件。");
+  }
+  return routerConfig(effective);
+}
+
 async function localRouterEnv(root: string, overrides = process.env) {
   let env: NodeJS.ProcessEnv = {};
   try { env = parseEnv(await readFile(join(root, ".env.local"), "utf8")); }
@@ -63,7 +72,7 @@ async function localRouterEnv(root: string, overrides = process.env) {
 }
 
 export async function localRouterConfig(root: string, overrides = process.env) {
-  return routerConfig(await localRouterEnv(root, overrides));
+  return pairedRouterConfig(overrides, await localRouterEnv(root, overrides));
 }
 
 export async function localRouterKey(root: string) {
@@ -119,11 +128,13 @@ export async function classify(
   config: RouterModelConfig, message: string, signal: AbortSignal, request = fetch, timeoutMs = 60_000, available: readonly ModelProfile[] = [], structured = false,
 ): Promise<Decision> {
   const deadline = AbortSignal.timeout(timeoutMs);
+  const active = AbortSignal.any([signal, deadline]);
   const profiles: readonly ExecutionProfile[] = available.length ? available : ["default"];
   const prompt = ROUTER_PROMPT + "\n允许的执行档位：" + profiles.join("、") + "。";
   try {
+    active.throwIfAborted();
     const response = await request(config.endpoint, {
-      method: "POST", redirect: "error", signal: AbortSignal.any([signal, deadline]),
+      method: "POST", redirect: "error", signal: active,
       headers: { authorization: "Bearer " + config.key, "content-type": "application/json" },
       body: JSON.stringify({
         model: config.model, max_tokens: 480,
@@ -135,6 +146,7 @@ export async function classify(
       throw new RouterModelError(502, "Router 模型服务拒绝了请求（HTTP " + response.status + "）。任务未提交。", "upstream", response.status);
     }
     const raw = await modelText(response);
+    active.throwIfAborted();
     try {
       const choice = JSON.parse(raw)?.choices?.[0];
       if (typeof choice?.message?.content !== "string" || choice.message.tool_calls?.length ||

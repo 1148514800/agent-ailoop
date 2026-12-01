@@ -49,6 +49,7 @@ export type Adapter = {
   /** Completion requires the original output rather than a head/tail sample. */
   completeOutput?: boolean;
   environment?(turn: Turn): NodeJS.ProcessEnv;
+  inheritLoginShell?: boolean;
   /** What its output says so far. `code` is null while it's still running or when it died without saying. */
   read(
     stdout: string,

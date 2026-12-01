@@ -245,5 +245,6 @@ export default {
   completeOutput: true,
   read: (stdout, code, stderr, _provider, context) => readAgy(stdout, code, stderr, context),
   environment: () => agyEnv(),
+  inheritLoginShell: false,
   retryManually: true,
 } satisfies Adapter;
