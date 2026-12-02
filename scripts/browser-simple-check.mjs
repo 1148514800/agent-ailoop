@@ -24,8 +24,8 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
   const home = () => button("新建任务").click();
 
   try {
-    await page.goto(address);
-    await page.locator(".topbar").getByText("已配置，待验证", { exact: true }).waitFor();
+    await page.goto(address + "#router?independent=1");
+    await page.locator(".topbar").getByText(/^(已配置，待验证|可以使用)$/).waitFor();
     await project.locator('option[value="default"]').waitFor({ state: "attached" });
     assert.equal(await page.getByRole("dialog", { name: "首次使用引导" }).count(), 0);
     assert.equal(await nav("运行总览").count(), 0);
@@ -159,7 +159,7 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
       enabled: false, valid: false, baseUrl: "", model: "", hasApiKey: false, connection: "unverified",
       source: { kind: "none", overrides: [] },
     }, headers: { etag: '"fixture"' } }));
-    await phone.goto(address);
+    await phone.goto(address + "#router?independent=1");
     const guide = phone.getByRole("dialog", { name: "首次使用引导" });
     await guide.getByText("AI 未启用", { exact: true }).waitFor();
     assert.equal(await guide.getByRole("button", { name: "下一步" }).isDisabled(), true);

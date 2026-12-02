@@ -14,6 +14,7 @@ import type { Hub } from "./hub.ts";
 import { pickProjectFolder } from "./project-folder-picker.ts";
 import { RouterError } from "./router.ts";
 import type { RouterSettingsService } from "./router-settings.ts";
+import type { createRouterMemory } from "./router-memory.ts";
 import type { RouterHandler } from "./router-dispatch.ts";
 
 const COOKIE = "autoloop_console";
@@ -136,6 +137,7 @@ async function pipeFacts(upstream: Response, res: ServerResponse, signal: AbortS
 export function createConsole(options: {
   loadHub(): Promise<Hub>; router?: RouterHandler;
   routerSettings?: RouterSettingsService;
+  routerMemory?: ReturnType<typeof createRouterMemory>;
   pickFolder?: typeof pickProjectFolder;
   feishuStatus?: () => FeishuChatStatus;
   instance?: string;
@@ -205,6 +207,18 @@ export function createConsole(options: {
           AbortSignal.timeout(Math.max(1, session.until - Date.now()))]);
         const directory = await (options.pickFolder ?? pickProjectFolder)(signal);
         if (!res.destroyed) json(res, 200, { directory });
+        return;
+      }
+      const conversations = "/api/router/conversations";
+      if (url.pathname === conversations || url.pathname.startsWith(conversations + "/")) {
+        if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
+        if (req.method !== "GET" && req.method !== "POST") throw new RequestError(405, "会话请求方法不支持。");
+        const gone = new AbortController();
+        res.once("close", () => gone.abort());
+        const signal = AbortSignal.any([gone.signal, session.stop.signal]);
+        const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal);
+        res.setHeader("cache-control", "no-store");
+        if (!res.destroyed) json(res, 200, result);
         return;
       }
       const settingsPath = "/api/router/config";

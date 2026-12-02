@@ -6,7 +6,7 @@ import { parseEnv } from "node:util";
 import { powershell, psQuote } from "../agent-autoloop/host/command.ts";
 import { routerFields } from "../shared/router-settings.ts";
 import type { RouterField, RouterSettings } from "../shared/router-settings.ts";
-import { classify, routerConfig, routerEndpoint, RouterError, RouterModelError } from "./router.ts";
+import { classify, pairedRouterConfig, routerEndpoint, RouterError, RouterModelError } from "./router.ts";
 import { editRouterEnv } from "./router-dotenv.ts";
 import { withProjectLock } from "./router-rule-config.ts";
 
@@ -128,7 +128,7 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
     let safeBase = "";
     try { routerEndpoint(baseUrl); safeBase = hide(baseUrl); } catch {}
     let valid = false;
-    try { routerConfig(all); valid = true; } catch {}
+    try { pairedRouterConfig(env, all); valid = true; } catch {}
     const target = fingerprint(all, overrides);
     if (verification && verification.target !== target) verification = undefined;
     const settings: RouterSettings = {
@@ -162,6 +162,13 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
 
   return {
     async read() { return statusOf(await current()); },
+    async observe(config: { endpoint: URL; key: string; model: string }, state: "verified" | "failed") {
+      const active = await current();
+      const actual = pairedRouterConfig(env, active.all);
+      if (actual.endpoint.href === config.endpoint.href && actual.model === config.model && actual.key === config.key) {
+        verification = { target: fingerprint(active.all, active.overrides), state };
+      }
+    },
     async apply(body: Record<string, unknown>, revision: string | undefined, action: "test" | "save" | "test-and-save", signal: AbortSignal) {
       const draft = inputOf(body);
       const before = await current();
@@ -194,7 +201,7 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
         throw new RouterError(400, "请勿将 API Key 写入地址或模型 ID。");
       }
       // Validate disabled drafts too when testing, without enabling the saved Router.
-      const config = draft.enabled || action !== "save" ? routerConfig({ ...all, [variables.enabled]: "true" }) : undefined;
+      const config = draft.enabled || action !== "save" ? pairedRouterConfig(env, { ...all, [variables.enabled]: "true" }) : undefined;
       const changedFields = Object.fromEntries(Object.entries(updates).filter(([field, value]) => before.disk[field] !== value));
       const raw = action !== "test" && Object.keys(changedFields).length ? editRouterEnv(before.saved.raw, changedFields, Object.values(variables)) : before.saved.raw;
       if (Buffer.byteLength(raw) > maximum) throw new RouterError(409, "保存后 AI 配置超过 64 KiB。");

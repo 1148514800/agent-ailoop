@@ -27,7 +27,7 @@ process.env.PATH = bin + delimiter + process.env.PATH;
 await copyFile(join(import.meta.dirname, "fixtures", "agy.cjs"), join(bin, "agy.cjs"));
 if (process.platform !== "win32") {
   const shell = join(bin, "fixture-shell");
-  await writeFile(shell, '#!/bin/sh\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+  await writeFile(shell, '#!/bin/sh\nexport AUTOLOOP_ROUTER_API_KEY=fixture-login-shell-credential\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
   process.env.SHELL = shell;
 }
 const program = join(bin, process.platform === "win32" ? "agy.cmd" : "agy");

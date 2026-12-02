@@ -58,3 +58,11 @@ test("Finder launches can load .env.local from the project root without shell ex
   assert.equal((await localRouterConfig(root, {})).key, settings.AUTOLOOP_ROUTER_API_KEY);
   assert.equal((await localRouterConfig(root, { AUTOLOOP_ROUTER_MODEL: "override" })).model, "override");
 });
+
+test("a process endpoint cannot pick up a saved API key", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "autoloop-router-pair-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, ".env.local"), Object.entries(settings).map(([key, value]) => key + "=" + value).join("\n"));
+  await assert.rejects(localRouterConfig(root, { AUTOLOOP_ROUTER_BASE_URL: "https://elsewhere.invalid" }), /同时/);
+  await assert.rejects(localRouterConfig(root, { AUTOLOOP_ROUTER_API_KEY: "another-key" }), /同时/);
+});

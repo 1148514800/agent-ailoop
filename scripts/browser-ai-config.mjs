@@ -115,7 +115,7 @@ try {
   const status = (target, name) => target.locator(".topbar").getByText(name, { exact: true });
   const button = (target, name) => target.getByRole("button", { name, exact: true });
   const guide = page.getByRole("dialog", { name: "首次使用引导" });
-  await page.goto(address);
+  await page.goto(address + "#router?independent=1");
   await guide.getByText("AI 未启用", { exact: true }).waitFor();
   await shot(page, "first-use");
   await button(guide, "稍后继续").click();

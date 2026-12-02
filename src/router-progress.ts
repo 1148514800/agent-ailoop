@@ -8,7 +8,7 @@ export function stageStatus(run: Run) {
 }
 
 export const stageLabel = (run: Run) => stageStatus(run) === "failed" ? "执行失败" :
-  run.state === "cancelled" ? "已取消" : (runLabels[runStatus(run)] ?? runLabels.unknown)[0];
+  run.state === "cancelled" ? (run.summary.startsWith("需人工核对：") ? "需人工核对" : "已取消") : (runLabels[runStatus(run)] ?? runLabels.unknown)[0];
 
 const simpleLabels: Record<string, string> = {
   "执行链路待核对": "暂时无法确认执行状态",
@@ -43,6 +43,8 @@ export function taskProgress(chain: RouterChain, simple = false) {
   if (states.includes("retry")) return result("等待重试", "amber");
   if (states.includes("queued")) return result(followup ? "审批已处理 · 等待后续任务" : "排队中", "neutral");
   if (states.includes("failed")) return result("执行失败", "red", true);
+  if (leaf.some(({ run }) => run.state === "cancelled" && run.summary.startsWith("需人工核对：")))
+    return result("需人工核对", "amber");
   if (states.includes("cancelled") || cards.some(({ state, answerEvent }) => state === "closed" && !answerEvent))
     return result("已取消", "neutral", true);
   if (states.every((state) => state === "done" || state === "nothing"))

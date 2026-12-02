@@ -91,7 +91,7 @@ async function start() {
 }
 
 async function openConsole(page, address) {
-  await page.goto(address);
+  await page.goto(address + "#router?independent=1");
   await page.getByRole("heading", { name: "今天想完成什么？" }).waitFor();
   await page.getByText("中台在线", { exact: true }).waitFor();
 }
@@ -118,7 +118,7 @@ try {
   browser = await chromium.launch(process.env.AUTOLOOP_BROWSER_CHANNEL ? { channel: process.env.AUTOLOOP_BROWSER_CHANNEL } : {});
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, timezoneId: "Asia/Shanghai" });
   const page = await context.newPage();
-  await page.goto(address);
+  await page.goto(address + "#router?independent=1");
   await page.getByRole("button", { name: "切换高级模式" }).click();
   page.setDefaultTimeout(12_000);
   const errors = [];
@@ -758,3 +758,7 @@ try {
 const configChecks = spawn(process.execPath, [join(import.meta.dirname, "browser-ai-config.mjs"), ...process.argv.slice(2)], { stdio: "inherit" });
 const [code] = await once(configChecks, "exit");
 assert.equal(code, 0, "AI configuration browser checks failed");
+
+const memoryChecks = spawn(process.execPath, [join(import.meta.dirname, "browser-router-memory.mjs"), ...process.argv.slice(2)], { stdio: "inherit" });
+const [memoryCode] = await once(memoryChecks, "exit");
+assert.equal(memoryCode, 0, "Router conversation browser checks failed");

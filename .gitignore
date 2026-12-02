@@ -9,3 +9,6 @@ dist/
 # Private Feishu bridge state
 feishu-chat.json
 feishu-chat.sqlite*
+
+# Private Router conversation data
+router-memory.sqlite*

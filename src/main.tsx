@@ -4,6 +4,7 @@ import { Activity, Bot, ClipboardCheck, LayoutDashboard, ListTodo, LoaderCircle,
 import type { Pause } from "../shared/types.ts";
 import { Approvals } from "./approvals.tsx";
 import { Dashboard } from "./dashboard.tsx";
+import { ConversationPanel, ConversationSidebar, useConversations } from "./router-conversations.tsx";
 import { RouterPanel } from "./router.tsx";
 import type { SendRouterMessage } from "./router.tsx";
 import { ProjectDialogs, ProjectSidebar, useRouterWorkspace } from "./router-workspace.tsx";
@@ -61,6 +62,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const [mobileNav, setMobileNav] = useState(false);
   const [rail, setRail] = useState(() => localStorage.getItem("autoloop-sidebar") !== "closed");
   const [reset, setReset] = useState(0);
+  const [conversationReset, setConversationReset] = useState(0);
   const [routerPending, setRouterPending] = useState(false);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<RouterProject | null>(null);
@@ -121,7 +123,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const freshTask = () => {
     if (routerPending) return;
     setReset((value) => value + 1);
-    navigate("#router");
+    navigate("#router?independent=1");
   };
   const addProject = () => { setMobileNav(false); setAdding(true); };
   const write: Act = async (path, body) => {
@@ -142,6 +144,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     } catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 401) expired();
       throw error;
+    } finally {
+      if (!signal.aborted && mode === "auto") void aiConnection.refresh();
     }
   };
   const writeDisabled = online !== true || !!live.error;
@@ -149,6 +153,11 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const detailId = positiveId(route.detail);
   const upToDate = state && !live.error;
   const activeTask = pid === "router" ? detailId : null;
+  const independent = !!detailId || route.query.get("independent") === "1";
+  const conversationId = independent ? null : route.query.get("conversation");
+  const conversations = useConversations(csrf, pid === "router" && !independent);
+  const freshConversation = () => { setConversationReset((value) => value + 1); navigate("#router"); };
+  const openConversation = (id: string) => navigate("#router?conversation=" + encodeURIComponent(id));
   const visibleNavigation = simple ? navigation.filter(({ id }) => id === "settings" || id === "approvals") : navigation;
   const pendingConfirmations = state?.cards.filter((card) => card.state === "open").length ?? 0;
   const needsSetup = !ai?.valid || ai.connection === "failed" || !work.projects.some((project) => project.scope && project.execution && !project.error);
@@ -164,13 +173,19 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   return <div className={`layout ${rail ? "" : "rail-closed"} ${pid === "router" ? "router-layout" : ""}`}>
     {mobileNav && <button className="nav-scrim" type="button" aria-label="关闭导航" onClick={() => setMobileNav(false)} />}
     <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`} aria-label="工作台侧栏">
-      <a className="brand-link" href="#router" aria-label="Autoloop 新建任务" onClick={(event) => { event.preventDefault(); freshTask(); }}><Brand simple={simple} /></a>
-      <div className="rail-primary"><button type="button" className="rail-command rail-new" disabled={routerPending} onClick={freshTask}>
+      <a className="brand-link" href="#router" aria-label="Autoloop 新建会话" onClick={(event) => { event.preventDefault(); freshConversation(); }}><Brand simple={simple} /></a>
+      <div className="rail-primary">
+        <button type="button" className="rail-command rail-new" onClick={freshConversation}>
+          <SquarePen size={16} /><span>新建会话</span></button>
+        <button type="button" className="rail-command rail-new" disabled={routerPending} onClick={freshTask}>
         <SquarePen size={16} /><span>新建任务</span></button>
       <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
         if (routerPending) return;
-        work.setProjectId(project.id); freshTask();
+        work.setProjectId(project.id);
+        if (independent) freshTask(); else freshConversation();
       }} open={(id) => navigate("#router/" + id)} add={addProject} remove={(project) => { setMobileNav(false); setRemoving(project); }} />
+        {pid === "router" && !independent && <ConversationSidebar list={conversations} active={conversationId}
+          projects={work.projects} open={openConversation} />}
       </div>
       <nav aria-label="主导航" className="rail-management">
         {!simple && <div className="rail-section-label">管理</div>}
@@ -187,7 +202,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <header className="topbar">
         <div className="breadcrumb"><Button className="icon-button mobile-menu" icon={Menu} aria-label="打开导航" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)} />
           <Button className="icon-button desktop-menu" icon={PanelLeft} aria-label={rail ? "折叠侧栏" : "展开侧栏"} aria-expanded={rail} onClick={() => setRail(!rail)} />
-          <strong>{pid === "router" && detailId ? "任务详情" : pageName}</strong></div>
+          <strong>{pid === "router" ? (detailId ? "任务详情" : independent ? "新建任务" : "持续会话") : pageName}</strong></div>
         <div className="top-actions">
           {simple ? <a href="#settings" className="connection-status-link" title={availability.tip}><Badge tone={availability.tone} dot>{availability.label}</Badge></a>
             : <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? "中台在线" : online === false ? "中台离线" : "检测中"}</Badge>}
@@ -201,8 +216,11 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       </header>
       <main className={pid === "router" ? "content router-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
-        <div className="router-host" hidden={pid !== "router"}>
-          <RouterPanel simple={simple} visible={pid === "router"} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
+        {pid === "router" && !independent && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
+          csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
+          open={openConversation} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
+        <div className="router-host" hidden={pid !== "router" || !independent}>
+          <RouterPanel simple={simple} visible={pid === "router" && independent} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
             work={work} send={sendRouter} act={write} add={addProject} navigate={navigate} setPending={setRouterPending} online={online && !live.error} />
         </div>
         {pid === "router" && detailId && (route.query.get("details") === "1" || drawerId) && state &&

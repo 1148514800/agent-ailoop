@@ -1,0 +1,18 @@
+export type RouterConversation = {
+  id: string; title: string; projectId: string | null; projectScope: string | null;
+  created: number; updated: number; archived: number | null;
+};
+
+export type RouterTurnStatus = "thinking" | "ready" | "checking" | "unknown" | "error" | "done";
+
+export type RouterTurn = {
+  sequence: number; requestId: string; content: string; allowExecution: boolean; answer: string | null;
+  status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;
+};
+
+export type RouterConversationPage = { conversation: RouterConversation; turns: RouterTurn[]; before: number | null };
+
+export type RouterTaskMemory = {
+  eventId: number; runId: number | null; status: string; summary: string; detail?: string;
+  approvals: { id: number; title: string }[];
+};
