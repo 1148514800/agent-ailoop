@@ -19,6 +19,8 @@ export type RouterConversationPage = { conversation: RouterConversation; turns: 
 
 export type RouterTaskMemory = {
   eventId: number; runId: number | null; status: TaskStatus; summary: string; detail?: string;
+  historyBefore?: number | null;
+  historyIncomplete?: boolean;
   control?: TaskControls;
   approvals: { id: number; title: string }[];
 };

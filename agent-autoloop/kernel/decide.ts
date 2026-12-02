@@ -17,6 +17,11 @@ import {
   pauseOf,
   routingOf,
   sourceOf,
+  taskOrigin,
+  taskProjection,
+  taskSession,
+  taskStop,
+  taskThread,
   waitingOn,
   workerOf,
   workers,
@@ -113,6 +118,7 @@ function add(draft: Draft, table: Table, fields: Row) {
 
 const ruleNamed = (draft: Draft, name: string) => ruleOf(draft.rules, name);
 function assignQueued(draft: Draft, run: Row) {
+  if (run.continuation) return;
   const config = draft.view.get("config", "rules")!;
   const rule = ruleOf(config.value as Rules, run.rule);
   if (!rule) return;
@@ -134,8 +140,13 @@ function settleSession(draft: Draft, run: Row) {
     if (last?.state !== "cancelled" && last?.agent === rule.to) session = last.session;
   }
   if (!session) return;
-  const going = rows(draft.view, "runs", { ...thread, state: ["claimed", "unknown"] });
-  if (going.some((other) => (other.session ?? other.resume) === session)) {
+  const going = rows(draft.view, "runs", { state: ["claimed", "unknown"] });
+  const own = draft.rules.agents[run.agent];
+  const conflictingSession = (other: Row) =>
+    (other.session ?? other.resume) === session &&
+    ((other.rule === thread.rule && other.lane === thread.lane) ||
+      (other.continuation && configuration(draft.view, other.rules_version).agents[other.agent]?.use === own?.use));
+  if (going.some(conflictingSession)) {
     put(draft, "runs", run.id, nulls("session", "resume"));
   } else if (session !== carried) put(draft, "runs", run.id, { resume: session });
 }
@@ -226,7 +237,7 @@ function recordEvent(
   }).id;
 }
 
-function ingest(draft: Draft, source: string, given: unknown, sent = false) {
+function ingest(draft: Draft, source: string, given: unknown, sent = false, managed?: boolean) {
   const event = parseEvent(given);
   const existing = rows(draft.view, "events", { source, key: event.id })[0];
   if (existing) {
@@ -248,6 +259,7 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false) {
     paused,
     sent,
   );
+  if (managed !== undefined) put(draft, "events", id, { managed });
   if (tooDeep) {
     const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
@@ -324,7 +336,9 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
   const claimed = runs.filter((run) => run.state === "claimed");
   const groupLimit = (group: string) => draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? 1;
-  const claimable = (run: Row) => {
+  const claimable = (candidate: Row) => {
+    if (candidate.state !== "queued") return false;
+    const run = pinQueuedContinuation(draft, candidate);
     if (run.state !== "queued") return false;
     const continuation = run.continuation;
     if (continuation && !continuations) return false;
@@ -337,7 +351,6 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
       rows(draft.view, "runs", { state: ["claimed", "unknown"] }).some(
         (other) =>
           (other.session ?? other.resume) === run.resume &&
-          workerOf(draft.view, other) === worker &&
           configuration(draft.view, other.rules_version).agents[other.agent]?.use ===
             draft.rules.agents[run.agent]?.use,
       )
@@ -361,14 +374,15 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
   if (held?.continuation && !continuations) return null;
   if (held && !providers && ruleOf(configuration(draft.view, held.rules_version), held.rule)?.execution?.providerRef)
     return null;
-  const run = held ?? runs.find(claimable);
+  const found = held ?? runs.find(claimable);
+  const run = found && draft.view.get("runs", found.id);
   if (!run) return null;
   if (!held) {
     assignQueued(draft, run);
     if (!run.continuation) settleSession(draft, draft.view.get("runs", run.id)!);
   }
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
-  const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
+  const rules_version = held || run.continuation ? run.rules_version : draft.view.get("config", "rules")!.version;
   const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
   return jobOf(draft.view, draft.view.get("runs", run.id)!, draft.env);
@@ -398,11 +412,11 @@ function controlRun(draft: Draft, root: number, input: Row) {
     anchorKey.length > 200 ||
     typeof key !== "string" ||
     !/^[a-z0-9-]{1,80}$/.test(key) ||
-    !["stop", "resume", "fresh"].includes(kind)
+    !["stop", "resume", "supplement", "fresh"].includes(kind)
   ) {
     throw new InputError("操作参数不正确");
   }
-  const type = kind === "stop" ? STOP_EVENT : kind === "resume" ? CONTINUATION_EVENT : RESTART_EVENT;
+  const type = kind === "stop" ? STOP_EVENT : kind === "fresh" ? RESTART_EVENT : CONTINUATION_EVENT;
   const duplicate = controlReceipt(draft.view, root, anchor, anchorKey, key);
   if (duplicate) {
     if (duplicate.type !== type) throw new Conflict("操作类型已改变");
@@ -410,22 +424,28 @@ function controlRun(draft: Draft, root: number, input: Row) {
   }
   const original = draft.view.get("runs", root)!;
   const { rule: name, lane } = original;
-  const thread = { rule: name, lane };
-  const runs = rows(draft.view, "runs", thread);
-  const open = rows(draft.view, "cards", { ...thread, kind: "ask", state: "open" });
-  const pending = runs.filter(({ state }) => state === "queued" || state === "claimed");
-  const timers = rows(draft.view, "timers", thread);
-  if (runs.some(({ state }) => state === "unknown")) throw new Conflict("任务结果未知，请人工核对");
+  if (taskOrigin(draft.view, original)) taskProjection(draft.view, root, anchor, anchorKey, false);
+  const {
+    active: pending,
+    latest: previous,
+    approvals: open,
+    timers,
+    waiting,
+    stopped,
+  } = taskThread(draft.view, original);
+  if (pending.some(({ state }) => state === "unknown")) throw new Conflict("任务结果未知，请人工核对");
   let run: number | null = null;
   if (kind === "stop") {
+    if (!pending.length && !open.length && !timers.length && !waiting) throw new Conflict("任务已经结束");
     for (const item of pending) cancelRun(draft, item.id);
     for (const card of open) closeCard(draft, card, "工作已停止");
     for (const timer of timers) set(draft, "timers", timer.id, null);
   } else {
-    const previous = runs.reduce((latest, candidate) => (candidate.id > latest.id ? candidate : latest), original);
     const rule = ruleNamed(draft, name);
     if (
       pending.length ||
+      waiting ||
+      (kind === "supplement" && stopped) ||
       open.length ||
       timers.length ||
       !rule ||
@@ -445,9 +465,9 @@ function controlRun(draft: Draft, root: number, input: Row) {
       throw new InputError("补充要求最多 4000 字");
     }
     if (
-      kind === "resume" &&
+      kind !== "fresh" &&
       (!session ||
-        session !== previous.session ||
+        session !== taskSession(previous) ||
         !["done", "nothing", "cancelled"].includes(previous.state) ||
         (previous.state === "cancelled" && previous.summary.startsWith("需人工核对：")))
     ) {
@@ -468,12 +488,69 @@ function controlRun(draft: Draft, root: number, input: Row) {
     kind === "stop" ? [] : [name],
   );
   if (kind !== "stop") {
-    run = enqueue(draft, ruleNamed(draft, name)!, event, lane, kind === "resume" ? session : null);
-    put(draft, "runs", run, { continuation: kind });
+    run = enqueue(draft, ruleNamed(draft, name)!, event, lane, kind === "fresh" ? null : session);
+    put(draft, "runs", run, { continuation: kind === "fresh" ? "fresh" : "resume" });
   }
   // The originating run's why trace includes this operation without changing its state.
   put(draft, "runs", original.id, {});
   return { event, run, type };
+}
+
+const reviewSession = "需人工核对：原执行配置或会话已改变。";
+
+function managedContinuation(draft: Draft, rule: Rule | undefined, event: number, trigger: Row, origin?: Row) {
+  const task = origin && taskOrigin(draft.view, origin);
+  if (!task || task.event.managed === false) {
+    if (rule) enqueue(draft, rule, event, trigger.lane, trigger.agent === rule.to ? trigger.session : null);
+    return;
+  }
+  const original = ruleOf(configuration(draft.view, origin.rules_version), origin.rule)!;
+  const run = enqueue(draft, rule ?? original, event, trigger.lane);
+  pinContinuation(draft, draft.view.get("runs", run)!, trigger, origin);
+}
+
+function pinContinuation(draft: Draft, queued: Row, trigger: Row, origin: Row) {
+  const compatible =
+    !!trigger.session &&
+    trigger.session === origin.session &&
+    trigger.agent === origin.agent &&
+    sameExecution(draft, origin) &&
+    (!queued.continuation || (queued.continuation === "resume" && queued.resume === trigger.session));
+  const pinned = put(draft, "runs", queued.id, {
+    continuation: "resume",
+    agent: origin.agent,
+    rules_version: origin.rules_version,
+    resume: compatible ? trigger.session : null,
+  });
+  if (!compatible) stopRun(draft, pinned, "session-changed", reviewSession, "继续任务前请重新核对");
+  return draft.view.get("runs", queued.id)!;
+}
+
+// An approval or timer might have been queued by an older Hub before the upgrade.
+function pinQueuedContinuation(draft: Draft, queued: Row) {
+  if (queued.continuation || !String(queued.lane).startsWith("task-")) return queued;
+  const root = rows(draft.view, "runs", { rule: queued.rule, lane: queued.lane }, 1)[0];
+  const task = root && taskOrigin(draft.view, root);
+  if (!task || task.root.id === queued.id || task.event.managed === false) return queued;
+  let current = queued;
+  for (const event of eventsOf(draft.view, queued.id)) {
+    if (event.type !== "card.answered" && event.type !== "timer.due") continue;
+    const [trigger] = rows(
+      draft.view,
+      event.type === "card.answered" ? "cards" : "timers",
+      event.type === "card.answered" ? { answer_event: event.id } : { event_id: event.id },
+      1,
+    );
+    const id = trigger?.run_id ?? trigger?.origin_run;
+    const origin = id && draft.view.get("runs", id);
+    current = pinContinuation(draft, current, trigger ?? {}, origin ?? root);
+    if (!origin && current.state === "queued") {
+      stopRun(draft, current, "session-changed", reviewSession, "继续任务前请重新核对");
+      return draft.view.get("runs", current.id)!;
+    }
+    if (current.state !== "queued") break;
+  }
+  return current;
 }
 
 function clearFiredTimers(draft: Draft, run: Row) {
@@ -578,6 +655,7 @@ function scheduleReview(draft: Draft, run: Row, later: Later) {
     about: later.about,
     session,
     agent: run.agent,
+    origin_run: run.id,
     hops: hopsOf(draft, run),
     // Written now, like `hops`: the row names no run for a later round to follow back from, and it is removed when the
     // round it wakes ends, so the ids are recorded while the round that set the check is still here.
@@ -634,6 +712,17 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   return rejected;
 }
 
+function hasTaskStop(view: View, run: Row) {
+  const origin = taskOrigin(view, run);
+  if (origin) {
+    const stop = taskStop(view, origin.root);
+    return !!stop && eventsOf(view, run.id).every(({ id }) => id < stop.id);
+  }
+  return rows(view, "events", { source: CONTROL_SOURCE, subject: run.lane }).some(
+    ({ type, id }) => type === STOP_EVENT && eventsOf(view, run.id).every((event) => event.id < id),
+  );
+}
+
 function finish(draft: Draft, id: number, token: string, given: unknown) {
   const hash = digest(JSON.stringify(given ?? null));
   const prior = draft.view.get("runs", id);
@@ -643,8 +732,15 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     return { rejected: JSON.parse(prior.last_answer ?? "[]"), duplicate: true };
   }
   const run = heldRun(draft, id, token, ["claimed", "unknown"]);
-  const result = parseResult(given);
-  const session = result.session ?? run.session;
+  let result = parseResult(given);
+  if (
+    run.continuation &&
+    result.outcome !== "cancelled" &&
+    (result.outcome === "failed" || (run.continuation === "resume" && (result.session ?? run.session) !== run.resume))
+  ) {
+    result = { outcome: "cancelled", summary: reviewSession };
+  }
+  const session = run.continuation === "resume" ? run.resume : (result.session ?? run.session);
   const usage = result.usage
     ? JSON.stringify(addUsage(run.usage ? JSON.parse(run.usage) : undefined, result.usage))
     : run.usage;
@@ -661,12 +757,7 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     clearFiredTimers(draft, run);
     closeStopped(draft, id, "已停止");
   } else if (result.outcome === "failed") rejected = retryLater(draft, run, result);
-  else if (
-    run.cancel_at &&
-    rows(draft.view, "events", { source: CONTROL_SOURCE, subject: run.lane }).some(
-      ({ type, id }) => type === STOP_EVENT && eventsOf(draft.view, run.id).every((event) => event.id < id),
-    )
-  ) {
+  else if (run.cancel_at && hasTaskStop(draft.view, run)) {
     rejected = applyReceipt(draft, run, { outcome: result.outcome, summary: result.summary, detail: result.detail });
   } else rejected = applyReceipt(draft, run, result);
   put(draft, "runs", id, { last_answer: JSON.stringify(rejected) });
@@ -730,7 +821,7 @@ function answer(draft: Draft, id: number, given: Row) {
   const eventId = recordEvent(draft, card.source ?? SCHEDULE, event, rule ? [rule.name] : []);
   const decision = { choice: given.choice ?? null, answer: text, by: given.by ?? null, decided_at: draft.at };
   put(draft, "cards", id, { state: "decided", ...decision, answer_event: eventId, version: card.version + 1 });
-  if (rule) enqueue(draft, rule, eventId, card.lane, card.agent === rule.to ? card.session : null);
+  managedContinuation(draft, rule, eventId, card, card.run_id && draft.view.get("runs", card.run_id));
   return { changed: true, state: "decided" };
 }
 
@@ -794,9 +885,20 @@ function tick(draft: Draft) {
     const rule = ruleNamed(draft, timer.rule);
     const event = { id: `timer:${timer.id}`, type: "timer.due", subject: timer.lane, hops: timer.hops ?? 0 };
     const eventId = recordEvent(draft, timer.source, event, rule ? [rule.name] : []);
-    if (rule) {
+    const origin = timer.origin_run
+      ? draft.view.get("runs", timer.origin_run)
+      : rows(draft.view, "runs", { rule: timer.rule, lane: timer.lane }, 1)[0];
+    const task = origin && taskOrigin(draft.view, origin);
+    const strict = task && task.event.managed !== false;
+    if (rule || strict) {
       put(draft, "timers", timer.id, { event_id: eventId });
-      enqueue(draft, rule, eventId, timer.lane, timer.agent === rule.to ? timer.session : null);
+      managedContinuation(
+        draft,
+        rule,
+        eventId,
+        timer.origin_run ? timer : { ...timer, session: strict ? null : timer.session },
+        origin,
+      );
     } else {
       const [, words] = ruleGone(timer.rule, `到期的复查「${opening(timer.about)}」`);
       notify(draft, `timer:${timer.id}:rule-gone`, timer.rule, words, { rule: timer.rule, lane: timer.lane });
@@ -912,8 +1014,11 @@ const CONTROL = {
 const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   rules(draft, rules) {
     put(draft, "config", "rules", { value: rules, version: draft.seq });
-    for (const run of rows(draft.view, "runs", { state: "queued" })) {
+    for (const queued of rows(draft.view, "runs", { state: "queued" })) {
+      const run = pinQueuedContinuation(draft, queued);
+      if (run.state !== "queued") continue;
       if (ruleOf(rules, run.rule)) assignQueued(draft, run);
+      else if (run.continuation) stopRun(draft, run, "rule-gone", reviewSession, "继续任务前请重新核对");
       else stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
     }
     closeOpen(draft, (key) => key.startsWith("rules:"), "改好了");
@@ -926,7 +1031,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     set(draft, "keys", `${kind}:${name}`, null);
     return true;
   },
-  ingest: (draft, source, given) => ingest(draft, source, given, true),
+  ingest: (draft, source, given, managed) => ingest(draft, source, given, true, managed),
   createCard,
   /** A task elsewhere asks you; your answer goes on like a round of a rule, where its cwd says. */
   ask(draft, name, given) {
@@ -972,6 +1077,9 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       }
     }
     const run = heldRun(draft, id, token, ["claimed"]);
+    if (run.continuation === "resume" && session !== undefined && session !== run.resume) {
+      throw new Conflict("原会话编号不符");
+    }
     put(draft, "runs", id, { session: session ?? run.session, link: link ?? run.link, seen_at: draft.at });
   },
   finish,

@@ -82,6 +82,24 @@ function TaskCard({ turn, root, csrf, revision, policy }: {
 }) {
   const [task, setTask] = useState<RouterTaskMemory | null>();
   const [detail, setDetail] = useState(false);
+  const [older, setOlder] = useState<string[]>([]);
+  const [historyBefore, setHistoryBefore] = useState<number | null>();
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const cursor = historyBefore === undefined ? task?.historyBefore : historyBefore;
+
+  async function loadOlder() {
+    if (!cursor || loadingHistory) return;
+    setLoadingHistory(true);
+    setHistoryError("");
+    try {
+      const page = await api<RouterTaskMemory | null>(root + "/tasks/" + turn.requestId + "?detail=1&before=" + cursor, { csrf });
+      if (!page || page.historyBefore === undefined) throw new Error("暂时无法读取更早的结果。");
+      setOlder((reports) => [...reports, page.detail ?? "这一页暂无详细结果。"]);
+      setHistoryBefore(page.historyBefore);
+    } catch (failure) { setHistoryError(messageOf(failure)); }
+    finally { setLoadingHistory(false); }
+  }
   const [controlRevision, refresh] = useState(0);
   const [control, setControl] = useState<TaskActionKind | null>(null);
   const [instruction, setInstruction] = useState("");
@@ -123,8 +141,15 @@ function TaskCard({ turn, root, csrf, revision, policy }: {
     {task?.summary && <TaskMarkdown value={task.summary} />}
     {task?.approvals.length ? <a href="#approvals">查看待确认事项</a> : null}
     {task?.runId && <a href={"#router/" + task.runId}>打开任务详情</a>}
-    {task && <button type="button" onClick={() => setDetail(!detail)}>{detail ? "收起详细结果" : "展开详细结果"}</button>}
+    {task && <button type="button" onClick={() => {
+      if (loadingHistory) return;
+      setDetail(!detail); setOlder([]); setHistoryBefore(undefined); setHistoryError("");
+    }}>{detail ? "收起详细结果" : "展开详细结果"}</button>}
     {detail && task && (task.detail ? <TaskMarkdown value={task.detail} /> : <p>暂无可核对的详细结果。</p>)}
+    {detail && task?.historyIncomplete && <p>旧版中台只能读取部分历史。</p>}
+    {detail && older.map((report, index) => <TaskMarkdown key={index} value={report} />)}
+    {detail && historyError && <p role="alert">{historyError}</p>}
+    {detail && cursor && <button type="button" disabled={loadingHistory} onClick={() => void loadOlder()}>加载更早的结果</button>}
     {access && policy === "smart" && !control && <div className="conversation-control-buttons">
       {taskActionKindsFor(access).map((kind) => <button type="button" key={kind} onClick={() => {
         setControl(kind); setInstruction(""); setRequest(crypto.randomUUID()); setError("");

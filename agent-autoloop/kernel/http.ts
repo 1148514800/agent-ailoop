@@ -3,7 +3,7 @@ import { cardPage, PAGE_HEADERS, wordsPage } from "./card-page.ts";
 import { whose, type Environment } from "./credentials.ts";
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import { iso, rows, type Row, type View } from "./evolve.ts";
-import { agentsOf, cancels, cardView, configuration, controlReceipt, eventOutcome } from "./query.ts";
+import { agentsOf, cancels, cardView, configuration, controlReceipt, eventOutcome, taskProjection } from "./query.ts";
 import { eventRule, ruleOf } from "./rules.ts";
 import { rulesRevision } from "../protocol/rules.ts";
 import { isAsk } from "../protocol/validate.ts";
@@ -304,18 +304,26 @@ async function route(call: Call): Promise<Response> {
     const source = requireKey(call, "source");
     const expectedSource = request.headers.get("x-autoloop-source");
     const revision = request.headers.get("x-autoloop-rules-revision");
-    if (expectedSource === null && revision === null) return json(act(call, "ingest", source, await readJson(request)));
+    const managed = request.headers.get("x-autoloop-managed-task");
+    if (managed !== null && managed !== "0" && managed !== "1") throw new InputError("任务标志无效");
+    if (expectedSource === null && revision === null && managed === null)
+      return json(act(call, "ingest", source, await readJson(request)));
     if (!expectedSource || !revision || !/^[a-f0-9]{64}$/.test(revision)) {
       throw new InputError("来源和规则版本要一起提供");
     }
     const event = await readJson(request);
     return json(
-      services.dispatch("ingest", [source, event], services.now(), (latest) => {
-        if (source !== expectedSource || whose(latest, "source", token) !== source) {
-          throw new Conflict("来源密钥与预期来源不符");
-        }
-        if (rulesRevision(configuration(latest)) !== revision) throw new Conflict("生效规则已变化，请重新核对");
-      }),
+      services.dispatch(
+        "ingest",
+        [source, event, ...(managed === null ? [] : [managed === "1"])],
+        services.now(),
+        (latest) => {
+          if (source !== expectedSource || whose(latest, "source", token) !== source) {
+            throw new Conflict("来源密钥与预期来源不符");
+          }
+          if (rulesRevision(configuration(latest)) !== revision) throw new Conflict("生效规则已变化，请重新核对");
+        },
+      ),
     );
   }
   if (method === "GET" && path === "/v1/events") {
@@ -336,11 +344,29 @@ async function route(call: Call): Promise<Response> {
   if (method === "POST" && path === "/v1/tell") return tell(call);
   if (method === "GET" && path === "/v1/work") return work(call);
   const [, runPart, action] =
-    /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why|report|control)$/.exec(path) ?? [];
+    /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why|report|control|task)$/.exec(path) ?? [];
   const runId = Number(runPart);
   if (method === "GET" && action === "why") {
     requireKey(call, "owner");
     return json(services.why(runId));
+  }
+  if (method === "GET" && action === "task") {
+    requireKey(call, "owner");
+    const { searchParams } = call.url;
+    const anchor = Number(searchParams.get("anchor"));
+    const key = searchParams.get("anchorKey") ?? "";
+    const reports = searchParams.get("reports") === "1";
+    const before = searchParams.has("before") ? Number(searchParams.get("before")) : undefined;
+    if (
+      !Number.isSafeInteger(anchor) ||
+      anchor < 1 ||
+      !key ||
+      key.length > 200 ||
+      (before !== undefined && (!reports || !Number.isSafeInteger(before) || before < 1))
+    ) {
+      throw new InputError("任务查询参数无效");
+    }
+    return json(taskProjection(call.view, runId, anchor, key, reports, before));
   }
   if (action === "control") {
     requireKey(call, "owner");

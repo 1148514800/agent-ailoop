@@ -21,8 +21,23 @@ export type Fact = { version: 1; seq: number; at: number; type: string; changes:
 export type Match = Record<string, SQLInputValue | SQLInputValue[] | { not: null }>;
 const NUMBERED = new Set<Table>(["events", "runs", "cards", "timers"]);
 const indexes: Partial<Record<Table, string[][]>> = {
-  events: [["source", "key"], ["routed", "id"], ["paused", "id"], ["id"]],
-  runs: [["state", "id"], ["rule", "lane", "state", "id"], ["id"], ["finished_at"]],
+  events: [
+    ["source", "key"],
+    ["subject", "source", "routed", "id"],
+    ["subject", "source", "type", "link", "id"],
+    ["subject", "sent", "id"],
+    ["routed", "id"],
+    ["paused", "id"],
+    ["id"],
+  ],
+  runs: [
+    ["state", "id"],
+    ["rule", "lane", "state", "id"],
+    ["rule", "lane", "id"],
+    ["rule", "lane", "manual", "id"],
+    ["id"],
+    ["finished_at"],
+  ],
   run_events: [["run_id"], ["event_id"]],
   cards: [
     ["key", "id"],
@@ -109,10 +124,11 @@ export class View {
     return found;
   }
 
-  select(table: Table, match: Match = {}, limit?: number, reverse = false): Row[] {
+  select(table: Table, match: Match = {}, limit?: number, reverse = false, before?: number): Row[] {
     const changed = this.changes.get(table);
     if (this.base && changed?.size) {
       const accepts = (row: Row) =>
+        (before === undefined || row.id < before) &&
         Object.entries(match).every(([key, value]) =>
           Array.isArray(value)
             ? value.includes(row[key] ?? null)
@@ -121,7 +137,7 @@ export class View {
               : (row[key] ?? null) === value,
         );
       const found = this.base
-        .select(table, match, limit === undefined ? undefined : limit + changed.size, reverse)
+        .select(table, match, limit === undefined ? undefined : limit + changed.size, reverse, before)
         .filter((row) => !changed.has(keyOf(table, row)));
       for (const row of changed.values()) if (row && accepts(row)) found.push(row);
       if (NUMBERED.has(table)) found.sort((a, b) => (reverse ? b.id - a.id : a.id - b.id));
@@ -131,7 +147,7 @@ export class View {
         );
       return limit === undefined ? found : found.slice(0, limit);
     }
-    if (this.base) return this.base.select(table, match, limit, reverse);
+    if (this.base) return this.base.select(table, match, limit, reverse, before);
     const params: SQLInputValue[] = [];
     const conditions = Object.entries(match).map(([key, value]) => {
       if (Array.isArray(value)) {
@@ -142,6 +158,10 @@ export class View {
       params.push(value);
       return `${field(key)} IS ?`;
     });
+    if (before !== undefined) {
+      params.push(before);
+      conditions.push(`${field("id")} < ?`);
+    }
     // With IN filters, sorting the matching rows avoids the planner scanning every historic ID in order.
     const order = NUMBERED.has(table) ? `${Object.values(match).some(Array.isArray) ? "+" : ""}${field("id")}` : "key";
     const sql = `SELECT key,data FROM projections WHERE collection='${table}'${conditions.map((c) => ` AND ${c}`).join("")} ORDER BY ${order} ${reverse ? "DESC" : "ASC"}${limit === undefined ? "" : " LIMIT ?"}`;

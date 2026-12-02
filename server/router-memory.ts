@@ -60,9 +60,9 @@ export function createRouterMemory(options: {
     return { projectId: record.projectId, projectScope: record.projectScope };
   };
   const control = createTaskControl({ database: db, router: options.router, project, clean: async (value) => cleanMemory(value, await secrets()) });
-  const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean) => {
+  const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean, before?: number) => {
     const link = memoryLink(record, row);
-    return link ? options.router.memoryTask(link, signal, detailed).catch(() => null) : Promise.resolve(null);
+    return link ? options.router.memoryTask(link, signal, detailed, before).catch(() => null) : Promise.resolve(null);
   };
   const renderTurn = (entry: StoredTurn): RouterTurn => {
     const action = db().action(entry.requestId);
@@ -308,7 +308,12 @@ export function createRouterMemory(options: {
       const row = db().turn(requestId(parts[2]));
       if (!row || row.sessionId !== record.id) throw new RouterError(404, "该任务不属于当前会话。");
       if (method === "GET" && row.eventId !== null) {
-        const result = await task(record, row, signal, url.searchParams.get("detail") === "1");
+        const detailed = url.searchParams.get("detail") === "1";
+        const before = url.searchParams.has("before") ? Number(url.searchParams.get("before")) : undefined;
+        if (before !== undefined && (!detailed || !Number.isSafeInteger(before) || before < 1)) {
+          throw new RouterError(400, "历史页编号无效。");
+        }
+        const result = await task(record, row, signal, detailed, before);
         if (!result) return null;
         const privateValues = await secrets();
         const { proof: _proof, ...publicResult } = result;

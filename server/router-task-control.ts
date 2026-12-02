@@ -21,18 +21,19 @@ export function visibleAction({ requestId, taskId, kind, instruction, status, ru
   return { requestId, taskId, kind, instruction, status, runId, message };
 }
 
-function abilities(record: MemorySession, task: StoredTask, snapshot: Snapshot, pending: StoredAction[]) {
+function abilities(record: MemorySession, snapshot: Snapshot, pending: StoredAction[], pendingStop: boolean, uncertain: boolean) {
   const { status, proof } = snapshot;
   const authorized = record.policy === "smart" && record.archived === null && !!proof?.complete && status !== "unknown";
   const replay = !!proof?.use && LOCAL_AGENT_KINDS.some((kind) => kind === proof.use);
   const steady = (status === "done" || status === "nothing" || status === "cancelled") && !!proof?.nativeSession;
-  const uncertain = pending.some(({ status }) => status === "posting" || status === "unknown");
+
   return {
-    canFollowUp: authorized && replay && !task.stopped &&
+    canFollowUp: authorized && replay && !pendingStop &&
       ((running.has(status) && status !== "stopping") || ((status === "done" || status === "nothing") && steady)),
-    canResume: authorized && replay && steady && !uncertain,
-    canStop: authorized && !uncertain && (running.has(status) || pending.some(({ status }) => status === "queued" || status === "confirm")),
-    canRestart: authorized && replay && !uncertain &&
+    canResume: authorized && replay && steady && !uncertain && !pendingStop,
+    canStop: authorized && status !== "stopping" && !uncertain && !pendingStop &&
+      (running.has(status) || pending.some(({ status }) => status === "queued" || status === "confirm")),
+    canRestart: authorized && replay && !uncertain && !pendingStop &&
       (["review", "failed", "cancelled"].includes(status) || (!proof.nativeSession && ["done", "nothing"].includes(status))),
   };
 }
@@ -54,11 +55,16 @@ export function createTaskControl(options: {
     return { link, snapshot, origin };
   }
 
+  function accessFor(record: MemorySession, target: StoredTask, snapshot: Snapshot, actions: StoredAction[]) {
+    const db = options.database();
+    return abilities(record, snapshot, actions, db.pendingStop(target.id), db.inFlight(target.id));
+  }
+
   function format(record: MemorySession, target: StoredTask, origin: StoredTurn, snapshot: Snapshot): TaskControls {
     const actions = options.database().actions(target.id);
     return { id: target.id, ref: "T" + origin.sequence, title: [...origin.content.split("\n")[0]].slice(0, 72).join(""),
       stage: snapshot.proof?.stage ?? snapshot.runId, assistant: snapshot.proof?.assistant ?? "",
-      ...abilities(record, target, snapshot, actions), actions: actions.map(visibleAction) };
+      ...accessFor(record, target, snapshot, actions), actions: actions.map(visibleAction) };
   }
 
   function owns(record: MemorySession, id: string) {
@@ -105,9 +111,9 @@ export function createTaskControl(options: {
         return db.finishAction(action.requestId, "discarded", "原任务已停止。");
       }
       if (action.kind === "follow_up" && running.has(snapshot.status)) return action;
-      const access = abilities(record, target, snapshot, db.actions(target.id));
+      const access = accessFor(record, target, snapshot, db.actions(target.id));
       if (action.kind === "follow_up" ? !access.canFollowUp : action.kind === "resume_task" ? !access.canResume :
-          action.kind === "restart_task" ? !access.canRestart : !access.canStop && !target.stopped) {
+          action.kind === "restart_task" ? !access.canRestart : false) {
         return db.finishAction(action.requestId, "blocked", "当前状态不支持该操作，请核对原任务。");
       }
       const instruction = action.kind === "restart_task" ? [
@@ -158,7 +164,7 @@ export function createTaskControl(options: {
       await options.project(record);
       const { snapshot } = await state(record, target, signal, false);
       if (!snapshot?.proof) throw new RouterError(409, "暂时无法核对原任务。");
-      const access = abilities(record, target, snapshot, db.actions(id));
+      const access = accessFor(record, target, snapshot, db.actions(id));
       if (kind === "follow_up" ? !access.canFollowUp : kind === "resume_task" ? !access.canResume :
           kind === "restart_task" ? !access.canRestart : !access.canStop) {
         throw new RouterError(409, "当前任务状态不支持此操作。请先核对状态和待确认事项。");
