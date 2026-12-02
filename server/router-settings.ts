@@ -1,12 +1,13 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { constants, lstatSync, realpathSync } from "node:fs";
-import { lstat, open, rename, unlink } from "node:fs/promises";
+import { constants, lstatSync, realpathSync, renameSync } from "node:fs";
+import { lstat, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { powershell, psQuote } from "../agent-autoloop/host/command.ts";
 import { routerFields } from "../shared/router-settings.ts";
 import type { RouterField, RouterSettings } from "../shared/router-settings.ts";
 import { classify, pairedRouterConfig, routerEndpoint, RouterError, RouterModelError } from "./router.ts";
+import type { RouterModelConfig } from "./router.ts";
 import { editRouterEnv } from "./router-dotenv.ts";
 import { withProjectLock } from "./router-rule-config.ts";
 
@@ -63,8 +64,15 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
   const stamp = (info: { dev: bigint; ino: bigint; mode: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }) =>
     [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
   const changed = () => new RouterError(409, "AI 配置已变更，请重新加载后再试。");
-  let latestTest = 0;
-  let verification: { target: string; state: "verified" | "failed" } | undefined;
+  let requestOrder = 0;
+  let verification: { revision: string; order: number; state: "verified" | "failed" } | undefined;
+  const note = (revision: string, order: number, state: "verified" | "failed") => {
+    if (!verification || order >= verification.order) verification = { revision, order, state };
+  };
+  const checkCancelled = (signal: AbortSignal) => {
+    if (signal.aborted) throw new RouterError(408, "配置操作已取消。");
+  };
+  type ObservedConfig = RouterModelConfig & { revision: string; order: number };
 
   async function checkRoot(writing = false) {
     const current = await lstat(root, { bigint: true });
@@ -129,11 +137,10 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
     try { routerEndpoint(baseUrl); safeBase = hide(baseUrl); } catch {}
     let valid = false;
     try { pairedRouterConfig(env, all); valid = true; } catch {}
-    const target = fingerprint(all, overrides);
-    if (verification && verification.target !== target) verification = undefined;
+
     const settings: RouterSettings = {
       enabled, baseUrl: safeBase, model: hide(model), hasApiKey, source: { kind, overrides }, valid,
-      connection: valid && verification?.target === target ? verification.state : "unverified",
+      connection: valid && verification?.revision === revision ? verification.state : "unverified",
     };
     return { settings, revision };
   }
@@ -150,10 +157,11 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
       await handle.sync();
       const staged = stamp(await handle.stat({ bigint: true }));
       await handle.close();
-      if (signal.aborted) throw new RouterError(408, "配置操作已取消。");
+      checkCancelled(signal);
       if ((await current()).revision !== before.revision || stamp(await lstat(temp, { bigint: true })) !== staged) throw changed();
       await checkRoot(true);
-      await rename(temp, file);
+      checkCancelled(signal);
+      renameSync(temp, file);
     } finally {
       await handle.close().catch(() => {});
       await unlink(temp).catch(() => {});
@@ -162,14 +170,18 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
 
   return {
     async read() { return statusOf(await current()); },
-    async observe(config: { endpoint: URL; key: string; model: string }, state: "verified" | "failed") {
+    async config(): Promise<ObservedConfig> {
+      const order = ++requestOrder;
       const active = await current();
-      const actual = pairedRouterConfig(env, active.all);
-      if (actual.endpoint.href === config.endpoint.href && actual.model === config.model && actual.key === config.key) {
-        verification = { target: fingerprint(active.all, active.overrides), state };
-      }
+      return { ...pairedRouterConfig(env, active.all), revision: active.revision, order };
+    },
+    async observe(config: RouterModelConfig & Partial<ObservedConfig>, state: "verified" | "failed", signal: AbortSignal) {
+      const active = await current();
+      if (!signal.aborted && config.revision === active.revision && config.order !== undefined) note(active.revision, config.order, state);
     },
     async apply(body: Record<string, unknown>, revision: string | undefined, action: "test" | "save" | "test-and-save", signal: AbortSignal) {
+      const order = ++requestOrder;
+      checkCancelled(signal);
       const draft = inputOf(body);
       const before = await current();
       if (revision !== before.revision) throw changed();
@@ -206,36 +218,41 @@ export function createRouterSettings(project: string, options: { env?: NodeJS.Pr
       const raw = action !== "test" && Object.keys(changedFields).length ? editRouterEnv(before.saved.raw, changedFields, Object.values(variables)) : before.saved.raw;
       if (Buffer.byteLength(raw) > maximum) throw new RouterError(409, "保存后 AI 配置超过 64 KiB。");
       const target = fingerprint(all, before.overrides);
-      const index = ++latestTest;
-      const record = (state: "verified" | "failed") => { if (latestTest === index) verification = { target, state }; };
+
       if (config && action !== "save") {
         try {
-          const result = await classify(config, "请直接回答：1 加 1 等于几？", signal, options.request, options.timeoutMs ?? 12_000);
+          const result = await classify(config, "请直接回答：1 加 1 等于几？", signal, options.request, options.timeoutMs ?? 60_000);
           if (result.action !== "reply") throw new RouterModelError(502, "", "protocol");
         } catch (error) {
           if (!(error instanceof RouterModelError)) throw error;
-          if (fingerprint(before.all, before.overrides) === target) record("failed");
+          if (!signal.aborted && fingerprint(before.all, before.overrides) === target &&
+              (await current()).revision === before.revision) note(before.revision, order, "failed");
           throw new RouterError(error.status, publicModelError(error));
         }
       }
-      if (action !== "test" && raw !== before.saved.raw) {
-        try {
-          await checkRoot(true);
-          await withProjectLock(file, signal, () => replace(before, raw, signal));
-        } catch (error) {
-          if (error instanceof RouterError) throw error;
-          throw new RouterError(503, "无法保存 AI 配置，请检查本机目录权限。");
-        }
-      } else if ((await current()).revision !== before.revision) throw changed();
-
-      const active = await current();
-      const activeTarget = fingerprint(active.all, active.overrides);
-      if (action !== "test") {
-        if (activeTarget !== target) throw changed();
-        ++latestTest;
-        verification = action === "test-and-save" ? { target, state: "verified" } : undefined;
-      } else if (activeTarget === target) record("verified");
-      return { ...statusOf(active), tested: action !== "save" };
+      checkCancelled(signal);
+      if (action === "test") {
+        const active = await current();
+        checkCancelled(signal);
+        if (active.revision !== before.revision) throw changed();
+        if (fingerprint(active.all, active.overrides) === target) note(active.revision, order, "verified");
+        return { ...statusOf(active), tested: true };
+      }
+      try {
+        return await withProjectLock(file, signal, async () => {
+          checkCancelled(signal);
+          if ((await current()).revision !== before.revision) throw changed();
+          if (raw !== before.saved.raw) await replace(before, raw, signal);
+          const active = await current();
+          if (fingerprint(active.all, active.overrides) !== target || active.saved.raw !== raw) throw changed();
+          if (action === "test-and-save") note(active.revision, ++requestOrder, "verified");
+          return { ...statusOf(active), tested: action !== "save" };
+        });
+      } catch (error) {
+        if (signal.aborted && !(error instanceof RouterError)) checkCancelled(signal);
+        if (error instanceof RouterError) throw error;
+        throw new RouterError(503, "无法保存 AI 配置，请检查本机目录权限。");
+      }
     },
   };
 }

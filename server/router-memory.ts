@@ -6,7 +6,8 @@ import type { Hub } from "./hub.ts";
 import { buildRouterContext, cleanMemory, mentionedRuns, relevantTasks } from "./router-context.ts";
 import { openRouterMemory } from "./router-memory-store.ts";
 import type { StoredTurn } from "./router-memory-store.ts";
-import type { RouterHandler } from "./router-dispatch.ts";
+import { DispatchUnknown, type RouterHandler } from "./router-dispatch.ts";
+import { taskLabels } from "../shared/router-progress.ts";
 import { classify, RouterError } from "./router.ts";
 import type { RouterModelConfig } from "./router.ts";
 import { validProject } from "./router-rule-config.ts";
@@ -24,8 +25,6 @@ const requireFields = (body: Record<string, unknown>, ...fields: string[]) => {
 const publicTurn = ({ sequence, requestId, content, answer, status, created, eventId, runId, lease, allowExecution }: StoredTurn): RouterTurn =>
   ({ sequence, requestId, content, allowExecution: !!allowExecution, answer: status === "thinking" && lease <= Date.now() ? "上次模型请求中断，可核对后重试。" : answer,
     status: status === "thinking" && lease <= Date.now() ? "error" : status, created, eventId, runId });
-const stateLabel: Record<string, string> = { done: "已完成", claimed: "执行中", queued: "排队中", cancelled: "已停止", nothing: "无需处理",
-  unknown: "无法核对完整执行状态", paused: "规则已暂停", unmatched: "事件未匹配执行规则" };
 
 export function createRouterMemory(options: {
   home: string; router: RouterHandler; config(): Promise<RouterModelConfig>;
@@ -62,26 +61,40 @@ export function createRouterMemory(options: {
       signal, detailed,
     ).catch(() => null) : Promise.resolve(null);
 
+  const dispatching = new Set<string>();
   async function settle(record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, approved = false) {
     const database = db();
-    const prepared = row.status === "ready" ? JSON.parse(row.decision!) as Prepared : null;
-    if (prepared?.proposal && !approved) return row;
-    if (prepared && database.startDispatch(row.requestId)) {
+    const prepared = ["ready", "blocked", "cancelled"].includes(row.status) && row.decision
+      ? JSON.parse(row.decision) as Prepared : null;
+    if ((prepared?.proposal || row.status !== "ready") && prepared && !approved) return row;
+    if (prepared && !dispatching.has(row.requestId)) {
+      dispatching.add(row.requestId);
+      let posted = false;
+      let accepted = false;
       try {
         const authorize = async () => {
           if (database.session(record.id)?.archived !== null) throw new RouterError(409, "会话已归档。");
           await project(record);
         };
-        const target = await project(record);
+        await authorize();
         const result = await options.router.memorySubmit(
-          { ...target, requestId: row.dispatchId, message: prepared.proposal ?? row.content, executionProfile: "auto" },
-          signal, prepared.execution, row.hubIdentity!, authorize,
+          { ...await project(record), requestId: row.dispatchId, message: prepared.proposal ?? row.content, executionProfile: "auto" },
+          signal, prepared.execution, row.hubIdentity!, authorize, () => {
+            if (!database.startDispatch(row.requestId)) throw new DispatchUnknown();
+            posted = true;
+          },
         );
         if (result.action !== "execute") throw new Error("Unexpected Router decision");
+        accepted = true;
         return database.complete(row.requestId, result.eventId, result.run?.id ?? null, null);
-      } catch {
-        // The event may already have been accepted, including if storing the link failed.
-      }
+      } catch (error) {
+        if (!(error instanceof DispatchUnknown) && !accepted && (!posted || error instanceof RouterError)) {
+          const cancelled = !posted && (signal.aborted || error instanceof RouterError && error.status === 408);
+          const message = cancelled ? "提交前已取消，可重试原请求。" : error instanceof RouterError
+            ? cleanMemory(error.message, await secrets()) : "任务未提交，可核对配置后重试原请求。";
+          return database.rejectDispatch(row.requestId, cancelled ? "cancelled" : "blocked", message);
+        }
+      } finally { dispatching.delete(row.requestId); }
     }
     const current = database.turn(row.requestId)!;
     if (current.status !== "checking" && current.status !== "unknown") return current;
@@ -202,7 +215,7 @@ export function createRouterMemory(options: {
           ...(result.detail && { detail: cleanMemory(result.detail, privateValues) }),
           approvals: result.approvals.map((approval) => ({ ...approval, title: cleanMemory(approval.title, privateValues) })) };
       }
-      if (method === "POST" && ["ready", "checking", "unknown"].includes(row.status)) {
+      if (method === "POST" && ["ready", "checking", "unknown", "blocked", "cancelled"].includes(row.status)) {
         requireFields(body);
         return publicTurn(await settle(record, row, signal, true));
       }
@@ -230,7 +243,7 @@ function publicSession({ directoryIdentity: _identity, ...record }: RouterConver
 
 function formatTask(task: RouterTaskMemory) {
   const title = task.runId ? "Run #" + task.runId : "事件 #" + task.eventId;
-  const status = task.approvals.length ? "待确认" : stateLabel[task.status] ?? "无法核对";
+  const status = taskLabels[task.status];
   return [title + " · " + status, task.detail || task.summary, ...task.approvals.map(({ id, title }) => "待确认 #" + id + " " + title)]
     .filter(Boolean).join("\n\n");
 }

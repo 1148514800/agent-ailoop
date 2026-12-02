@@ -11,7 +11,7 @@ import { createConsole } from "./proxy.ts";
 import { createRouter } from "./router-dispatch.ts";
 import { createRouterMemory } from "./router-memory.ts";
 import { createRouterSettings } from "./router-settings.ts";
-import { classify, localRouterConfig, localRouterKey, localRouterKeys, RouterModelError } from "./router.ts";
+import { classify, localRouterKey, localRouterKeys, RouterModelError } from "./router.ts";
 
 const root = join(import.meta.dirname, "..");
 const dev = process.argv.includes("--dev");
@@ -58,16 +58,16 @@ const routerSettings = createRouterSettings(root);
 const classifyAndObserve = (async (...args: Parameters<typeof classify>) => {
   try {
     const decision = await classify(...args);
-    await routerSettings.observe(args[0], "verified").catch(() => {});
+    await routerSettings.observe(args[0], "verified", args[2]).catch(() => {});
     return decision;
   } catch (error) {
-    if (error instanceof RouterModelError) await routerSettings.observe(args[0], "failed").catch(() => {});
+    if (error instanceof RouterModelError) await routerSettings.observe(args[0], "failed", args[2]).catch(() => {});
     throw error;
   }
 }) as typeof classify;
-const router = createRouter({ config: () => localRouterConfig(root), modelKey: () => localRouterKey(root), loadHub, classify: classifyAndObserve });
+const router = createRouter({ config: routerSettings.config, modelKey: () => localRouterKey(root), loadHub, classify: classifyAndObserve });
 const routerMemory = createRouterMemory({ home: dataHome(), router, loadHub, model: classifyAndObserve,
-  config: () => localRouterConfig(root), modelKeys: () => localRouterKeys(root) });
+  config: routerSettings.config, modelKeys: () => localRouterKeys(root) });
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
 const server = createConsole({
   loadHub, router, routerSettings, routerMemory, frontend: serve, feishuStatus: feishu.status,

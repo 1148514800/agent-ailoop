@@ -23,7 +23,7 @@ export async function api<T>(path: string, opts: { body?: object; csrf?: string;
 export const messageOf = (error: unknown) => error instanceof Error && !(error instanceof TypeError) ? error.message : "无法连接本地控制台。";
 export const rulePath = (name: string, action: string) => "/rules/" + encodeURIComponent(name) + "/" + action;
 export const active = (run: Run) => ["queued", "claimed", "unknown"].includes(run.state);
-export const runStatus = (run: Run) => run.state === "claimed" && run.stopping ? "stopping" : run.state === "queued" && run.attempts > 0 ? "retry" : run.state;
+export { runStatus } from "../shared/router-progress.ts";
 
 export const runLabels: Record<string, [string, string]> = {
   claimed: ["执行中", "blue"], queued: ["排队中", "neutral"], retry: ["等待重试", "amber"],

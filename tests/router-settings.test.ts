@@ -211,3 +211,26 @@ test("rejects symlink and replaced directory targets", { skip: process.platform 
   await symlink(root, state.root);
   await assert.rejects(pinned.read(), { status: 409 });
 });
+
+test("configuration generations reject late observations after A → B → A and cancellation does not save", async (t) => {
+  const { root } = await setup(t);
+  const service = createRouterSettings(root, { env: {}, request: async () => modelReply() });
+  const save = async (draft: typeof good) => service.apply(draft, (await service.read()).revision, "save", signal);
+  await save(good);
+  const oldA = await service.config();
+  await save({ ...good, model: "another-model" });
+  await save(good);
+  await service.observe(oldA, "failed", signal);
+  assert.equal((await service.read()).settings.connection, "unverified");
+  const first = await service.config();
+  const second = await service.config();
+  await service.observe(second, "verified", signal);
+  await service.observe(first, "failed", signal);
+  assert.equal((await service.read()).settings.connection, "verified");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(service.apply({ ...good, model: "cancelled" }, (await service.read()).revision,
+    "test-and-save", controller.signal), { status: 408 });
+  assert.equal((await service.read()).settings.model, good.model);
+  assert.equal((await service.read()).settings.connection, "verified");
+});

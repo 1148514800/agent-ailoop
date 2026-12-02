@@ -1,9 +1,11 @@
+import type { TaskStatus } from "./router-progress.ts";
+
 export type RouterConversation = {
   id: string; title: string; projectId: string | null; projectScope: string | null;
   created: number; updated: number; archived: number | null;
 };
 
-export type RouterTurnStatus = "thinking" | "ready" | "checking" | "unknown" | "error" | "done";
+export type RouterTurnStatus = "thinking" | "ready" | "checking" | "unknown" | "error" | "blocked" | "cancelled" | "done";
 
 export type RouterTurn = {
   sequence: number; requestId: string; content: string; allowExecution: boolean; answer: string | null;
@@ -13,6 +15,6 @@ export type RouterTurn = {
 export type RouterConversationPage = { conversation: RouterConversation; turns: RouterTurn[]; before: number | null };
 
 export type RouterTaskMemory = {
-  eventId: number; runId: number | null; status: string; summary: string; detail?: string;
+  eventId: number; runId: number | null; status: TaskStatus; summary: string; detail?: string;
   approvals: { id: number; title: string }[];
 };

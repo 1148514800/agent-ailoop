@@ -193,8 +193,8 @@ export async function classify(
       return context ? conversationDecision(choice.message.content, context) : decisionOf(choice.message.content, profiles, structured);
     } catch { throw new RouterModelError(502, BAD_OUTPUT, "protocol"); }
   } catch (error) {
-    if (deadline.aborted) throw new RouterModelError(504, "Router 模型请求超时，任务未提交。", "timeout");
     if (signal.aborted) throw new RouterError(408, "Router 请求已取消，任务未提交。");
+    if (deadline.aborted) throw new RouterModelError(504, "Router 模型请求超时，任务未提交。", "timeout");
     if (error instanceof RouterError) throw error;
     throw new RouterModelError(502, "无法连接 Router 模型服务，任务未提交。", "connection");
   }

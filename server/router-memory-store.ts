@@ -137,11 +137,16 @@ export function openRouterMemory(home: string) {
       return turn(request)!;
     },
     startDispatch(request: string) {
-      return db.prepare("UPDATE router_messages SET status='checking' WHERE request_id=? AND status='ready'").run(request).changes === 1;
+      return db.prepare("UPDATE router_messages SET status='checking' WHERE request_id=? AND status IN ('ready','blocked','cancelled')").run(request).changes === 1;
+    },
+    rejectDispatch(request: string, status: "blocked" | "cancelled", answer: string) {
+      db.prepare(`UPDATE router_messages SET status=?,answer=? WHERE request_id=? AND status IN ('ready','checking','blocked','cancelled')`)
+        .run(status, answer, request);
+      return turn(request)!;
     },
     complete(request: string, event: number | null, run: number | null, answer: string | null) {
       db.prepare(`UPDATE router_messages SET status=?,event_id=?,run_id=?,answer=?
-        WHERE request_id=? AND status IN ('checking','unknown')`).run(event === null ? "unknown" : "done", event, run, answer, request);
+        WHERE request_id=? AND status IN ('ready','checking','unknown','blocked','cancelled')`).run(event === null ? "unknown" : "done", event, run, answer, request);
       return turn(request)!;
     },
   };

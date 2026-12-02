@@ -44,16 +44,18 @@ export function useAiConnection(csrf: string, expired: () => void) {
     };
   }, [refresh]);
 
-  async function apply(draft: RouterSettingsDraft, revision: string, operation: Operation) {
+  async function apply(draft: RouterSettingsDraft, revision: string, operation: Operation, signal?: AbortSignal) {
+    const generation = ++version.current;
     try {
       let nextRevision = "";
       const route = "/router/config" + (operation === "save" ? "" : "/" + operation);
       const { settings } = await api<{ settings: RouterSettings }>(route, {
-        body: draft, csrf, revision, onResponse: (response) => { nextRevision = response.headers.get("etag") ?? ""; },
+        body: draft, csrf, revision, signal, onResponse: (response) => { nextRevision = response.headers.get("etag") ?? ""; },
       });
-      version.current++;
-      setSnapshot({ settings, revision: nextRevision });
-      setError("");
+      if (!signal?.aborted && version.current === generation) {
+        setSnapshot({ settings, revision: nextRevision });
+        setError("");
+      } else if (!signal?.aborted) await refresh();
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) expired();
       void refresh();
@@ -106,6 +108,8 @@ function AiForm({ initial, connection, guided, cancel, saved, reload }: {
   const [model, setModel] = useState(starting.settings.model);
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState<Operation>();
+  const operationController = useRef<AbortController | null>(null);
+  useEffect(() => () => operationController.current?.abort(), []);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const locked = (field: RouterField) => starting.settings.source.overrides.includes(field);
@@ -125,18 +129,23 @@ function AiForm({ initial, connection, guided, cancel, saved, reload }: {
     const operation = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") as Operation | undefined;
     if (!operation) return;
     const draft = { enabled, baseUrl, model, ...(apiKey.trim() && { apiKey }) };
+    const controller = new AbortController();
+    operationController.current = controller;
     setBusy(operation);
     setError("");
     setNotice("");
     try {
-      await connection.apply(draft, starting.revision, operation);
+      await connection.apply(draft, starting.revision, operation, controller.signal);
+      if (controller.signal.aborted) return;
       if (operation === "test") setNotice("连接测试通过。点击「测试并保存」应用这份配置。");
       else {
         setApiKey("");
         saved(operation === "test-and-save");
       }
-    } catch (failure) { setError(messageOf(failure)); }
-    finally { setBusy(undefined); }
+    } catch (failure) {
+      if (controller.signal.aborted) setNotice("已取消等待测试结果。");
+      else setError(messageOf(failure));
+    } finally { operationController.current = null; setBusy(undefined); }
   }
 
   return <form className="ai-config-form" autoComplete="off" onSubmit={(event) => void submit(event)}>
@@ -158,6 +167,7 @@ function AiForm({ initial, connection, guided, cancel, saved, reload }: {
     {stale && <><ErrorLine>配置已在别处修改。</ErrorLine><Button disabled={!!busy} onClick={reload}>重新加载表单</Button></>}
     {notice && <Notice>{notice}</Notice>}
     <div className="ai-config-actions">
+      {(busy === "test" || busy === "test-and-save") && <Button type="button" onClick={() => operationController.current?.abort()}>取消测试</Button>}
       {!guided && <Button disabled={!!busy} onClick={cancel}>取消</Button>}
       {!guided && <Button type="submit" value="save" disabled={stale || !!busy} busy={busy === "save"}>仅保存</Button>}
       <Button type="submit" value="test" disabled={stale || !!busy} busy={busy === "test"}>测试连接</Button>

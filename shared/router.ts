@@ -64,7 +64,7 @@ export type RouterHistory = {
 
 export type RouterApproval = {
   id: number; title: string; state: "open" | "decided" | "done" | "closed";
-  answerEvent: number | null; runs: number[];
+  answerEvent: number | null; runs: number[]; unverified?: boolean;
 };
 
 export type RouterChain = {

@@ -10,6 +10,7 @@ import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, Ro
 import type { Fact, RunState, State } from "../shared/types.ts";
 import type { Hub } from "./hub.ts";
 import { routerHistory, routerChain } from "./router-history.ts";
+import { taskProgress } from "../shared/router-progress.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
 import { localAgent, scanAgents } from "./local-agents.ts";
@@ -33,6 +34,9 @@ type RecordOfRequest = {
   pending?: Promise<RouterResult>;
 };
 type HubSource = Hub & { source: NonNullable<Hub["source"]> };
+export class DispatchUnknown extends RouterError {
+  constructor(message = "中台未确认事件是否记录。请核对原请求。") { super(502, message); }
+}
 type EventSubmission = { body: object; source: string; revision: string };
 type EventOutcome = {
   event: number; paused: string[]; routed: string[];
@@ -58,12 +62,15 @@ async function hubRequest<T>(hub: Hub, path: string, key: string, signal: AbortS
       if (submission && response.status === 409) {
         throw new RouterError(409, "中台生效规则已变更，或 Source 凭据不属于配置的来源。任务未提交。");
       }
+      if (submission && [400, 404, 413, 415, 422].includes(response.status)) {
+        throw new RouterError(409, "中台拒绝了请求。任务未提交。");
+      }
       throw new Error();
     }
     return await response.json() as T;
   } catch (error) {
     if (error instanceof RouterError) throw error;
-    if (submission) throw new RouterError(502, "中台未确认事件是否记录。请保留原请求并重试。");
+    if (submission) throw new DispatchUnknown();
     if (path.startsWith("/v1/events?key=")) throw new RouterError(502, "暂时无法确认上次提交是否已记录。请保留原请求并重试。");
     if (path.startsWith("/v1/events/")) throw new RouterError(502, "事件已记录，暂时无法读取关联轮次。请保留原请求并重试。");
     throw new RouterError(502, "无法核对中台规则，任务未提交。");
@@ -200,7 +207,7 @@ export function createRouter(options: {
     })) };
   }
 
-  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string }) {
+  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; posting?(): void }) {
     const { requestId, message, needsPlan, projectScope } = body;
     const choice = body.executionProfile === undefined ? "default" : body.executionProfile;
     const projectId = body.projectId === undefined && mode === "auto" ? "default" : body.projectId;
@@ -313,105 +320,118 @@ export function createRouter(options: {
       const target = hub.url + "/" + hub.source.name;
       if (saved && saved.target !== target) throw new RouterError(409, "该请求的中台地址或来源已改变，请在原中台核对事件。");
 
-      let rule = saved?.rule ?? ruleName(projectId);
-      let eventId = saved ? await store.receipt() : undefined;
-      if (saved && (eventId === undefined || projectScope)) {
-        const existing = await hubRequest<{ event: number; source: string } | undefined>(
-          hub, "/v1/events?key=router-" + id, hub.source.key, signal,
-        );
-        if (eventId !== undefined && existing?.event !== eventId) {
-          throw new RouterError(409, "当前中台无法确认原请求对应的事件。请核对记录，提交结果未知。");
-        }
-        if (existing) {
-          if (existing.source !== hub.source.name || !Number.isSafeInteger(existing.event) || existing.event < 1) {
-            throw new RouterError(409, "中台返回的事件来源或编号与本机请求不符。");
+      let acceptedByHub = false;
+      try {
+        let rule = saved?.rule ?? ruleName(projectId);
+        let eventId = saved ? await store.receipt() : undefined;
+        acceptedByHub = eventId !== undefined;
+        if (saved && (eventId === undefined || projectScope)) {
+          const existing = await hubRequest<{ event: number; source: string } | undefined>(
+            hub, "/v1/events?key=router-" + id, hub.source.key, signal,
+          );
+          if (eventId !== undefined && existing?.event !== eventId) {
+            throw new RouterError(409, "当前中台无法确认原请求对应的事件。请核对记录，提交结果未知。");
           }
-          eventId = await store.confirm(existing.event);
-        }
-      }
-      if (eventId === undefined) {
-        const source = hub.source;
-        const file = rulesFile();
-        const dispatch = async (rules: Rules) => {
-          checkScope(rules);
-          const baseRoute = await validateProject(rules, projectId, source.name);
-          const active = await guardRevision(hub, rules, signal);
-          const plans = matchingPlans((await readPlans()).entries, rules, projectId);
-          const selectedPlan = requirements && choosePlan(plans, requirements, saved?.profile ?? choice, !!probe);
-          if (selectedPlan) {
-            const agent = rules.agents[selectedPlan.plan.agentId];
-            if (probe && (agent.use !== "codex" || agent.worker !== hub.localWorker || agent.access === "full")) {
-              throw new RouterError(409, "验证需要本机 Codex 方案及只读或工作区权限。");
+          if (existing) {
+            if (existing.source !== hub.source.name || !Number.isSafeInteger(existing.event) || existing.event < 1) {
+              throw new RouterError(409, "中台返回的事件来源或编号与本机请求不符。");
             }
-            profile = "plan:" + selectedPlan.plan.id;
+            acceptedByHub = true;
+            eventId = await store.confirm(existing.event);
           }
-          const variant = selectedPlan?.rule ?? (isModelProfile(profile) ? profileRule(rules, projectId, profile, saved?.rule ?? offered.get(profile)) : undefined);
-          if ((isModelProfile(profile) || isPlanChoice(profile)) && !variant) {
-            throw new RouterError(409, "所选档位未配置，或规则与当前项目配置冲突。");
-          }
-          if (variant && active.lines.some((line) => line.id === ruleName(projectId) && line.paused)) {
-            throw new RouterError(409, "项目已暂停。请恢复项目后再提交档位任务。");
-          }
-          const selected = variant ?? projectRule(rules, projectId);
-          const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
-            : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
-          const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
-          saved ??= await store.bind({ digest: fingerprint, needsPlan: planning as boolean, target, route,
-            profile, rule: selected.name, execution: config, requirements, planName: selectedPlan?.plan.name });
-          if (saved.digest !== fingerprint) throw changed();
-          if (saved.target !== target || saved.route !== route || saved.needsPlan === null ||
-              (saved.profile ?? "default") !== profile || (saved.rule ?? ruleName(projectId)) !== selected.name) {
-            throw new RouterError(409, "该请求绑定的项目、Agent 或中台配置已变更，请核对原任务。");
-          }
-          rule = selected.name;
-          planning = saved.needsPlan;
-          const type = variant ? variant.when.types[planning ? 1 : 0] : eventPrefix(projectId) + (planning ? ".plan" : ".direct");
-          const revision = active.rulesRevision;
-          // If a response was lost, the hub checks this same source and external ID before inserting anything.
-          await remote?.authorize();
-          const accepted = await hubRequest<{ event: number }>(hub, "/v1/events", source.key, signal, {
-            source: source.name, revision,
-            body: { id: "router-" + id, type, subject: "task-" + id, summary: probe ? probe.summary : selectedPlan ? selectedPlan.plan.name + " · " + requirements?.type : "AI Router 提交的任务", detail: message },
-          });
-          if (!Number.isSafeInteger(accepted?.event) || accepted.event < 1) {
-            throw new RouterError(502, "中台未返回有效事件编号。请保留原请求并重试。");
-          }
-          return store.confirm(accepted.event);
-        };
-        const rules = await loadRules();
-        const entry = projectId === "default" ? undefined
-          : readProjectMetadata(await configSnapshot(metadataFile(file))).get(projectId);
-        eventId = entry || isModelProfile(profile) || isPlanChoice(profile) || choice === "auto" ? await withProjectLock(file, signal, async () => {
-          const metadata = readProjectMetadata(await configSnapshot(metadataFile(file)));
-          if (metadata.get(projectId)?.removed) throw new RouterError(409, "该项目已从 AI Router 移除。任务未提交。");
-          return dispatch(await loadRules());
-        }) : await dispatch(rules);
-      }
+        }
+        if (eventId === undefined) {
+          const source = hub.source;
+          const file = rulesFile();
+          const dispatch = async (rules: Rules) => {
+            checkScope(rules);
+            const baseRoute = await validateProject(rules, projectId, source.name);
+            const active = await guardRevision(hub, rules, signal);
+            const plans = matchingPlans((await readPlans()).entries, rules, projectId);
+            const selectedPlan = requirements && choosePlan(plans, requirements, saved?.profile ?? choice, !!probe);
+            if (selectedPlan) {
+              const agent = rules.agents[selectedPlan.plan.agentId];
+              if (probe && (agent.use !== "codex" || agent.worker !== hub.localWorker || agent.access === "full")) {
+                throw new RouterError(409, "验证需要本机 Codex 方案及只读或工作区权限。");
+              }
+              profile = "plan:" + selectedPlan.plan.id;
+            }
+            const variant = selectedPlan?.rule ?? (isModelProfile(profile) ? profileRule(rules, projectId, profile, saved?.rule ?? offered.get(profile)) : undefined);
+            if ((isModelProfile(profile) || isPlanChoice(profile)) && !variant) {
+              throw new RouterError(409, "所选档位未配置，或规则与当前项目配置冲突。");
+            }
+            if (variant && active.lines.some((line) => line.id === ruleName(projectId) && line.paused)) {
+              throw new RouterError(409, "项目已暂停。请恢复项目后再提交档位任务。");
+            }
+            const selected = variant ?? projectRule(rules, projectId);
+            const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
+              : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
+            const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
+            saved ??= await store.bind({ digest: fingerprint, needsPlan: planning as boolean, target, route,
+              profile, rule: selected.name, execution: config, requirements, planName: selectedPlan?.plan.name });
+            if (saved.digest !== fingerprint) throw changed();
+            if (saved.target !== target || saved.route !== route || saved.needsPlan === null ||
+                (saved.profile ?? "default") !== profile || (saved.rule ?? ruleName(projectId)) !== selected.name) {
+              throw new RouterError(409, "该请求绑定的项目、Agent 或中台配置已变更，请核对原任务。");
+            }
+            rule = selected.name;
+            planning = saved.needsPlan;
+            const type = variant ? variant.when.types[planning ? 1 : 0] : eventPrefix(projectId) + (planning ? ".plan" : ".direct");
+            const revision = active.rulesRevision;
+            // If a response was lost, the hub checks this same source and external ID before inserting anything.
+            await remote?.authorize();
+            if (signal.aborted) throw new RouterError(408, "派发前已取消。");
+            remote?.posting?.();
+            const accepted = await hubRequest<{ event: number }>(hub, "/v1/events", source.key, signal, {
+              source: source.name, revision,
+              body: { id: "router-" + id, type, subject: "task-" + id, summary: probe ? probe.summary : selectedPlan ? selectedPlan.plan.name + " · " + requirements?.type : "AI Router 提交的任务", detail: message },
+            });
+            acceptedByHub = true;
+            if (!Number.isSafeInteger(accepted?.event) || accepted.event < 1) {
+              throw new RouterError(502, "中台未返回有效事件编号。请保留原请求并重试。");
+            }
+            return store.confirm(accepted.event);
+          };
+          const rules = await loadRules();
+          const entry = projectId === "default" ? undefined
+            : readProjectMetadata(await configSnapshot(metadataFile(file))).get(projectId);
+          eventId = entry || isModelProfile(profile) || isPlanChoice(profile) || choice === "auto" ? await withProjectLock(file, signal, async () => {
+            const metadata = readProjectMetadata(await configSnapshot(metadataFile(file)));
+            if (metadata.get(projectId)?.removed) throw new RouterError(409, "该项目已从 AI Router 移除。任务未提交。");
+            return dispatch(await loadRules());
+          }) : await dispatch(rules);
+        }
 
-      const result = await hubRequest<EventOutcome>(hub, "/v1/events/" + eventId, hub.source.key, signal);
-      if (result?.event !== eventId || !Array.isArray(result.runs) ||
-          !Array.isArray(result.paused) || !Array.isArray(result.routed)) {
-        throw new RouterError(502, "无法确认已记录事件的关联轮次，请保留原请求并重试。");
+        const result = await hubRequest<EventOutcome>(hub, "/v1/events/" + eventId, hub.source.key, signal);
+        if (result?.event !== eventId || !Array.isArray(result.runs) ||
+            !Array.isArray(result.paused) || !Array.isArray(result.routed)) {
+          throw new RouterError(502, "无法确认已记录事件的关联轮次，请保留原请求并重试。");
+        }
+        const found = result.runs.find((run) => run.rule === rule);
+        if (!found && [...result.routed, ...result.paused].some((name) => name !== rule)) {
+          throw new RouterError(409, "该请求编号已有其他规则的事件。请核对原任务。");
+        }
+        if (found && (!Number.isSafeInteger(found.run) || found.run < 1 || !STATES.has(found.state))) {
+          throw new RouterError(502, "中台返回的关联轮次无效，请保留原请求并重试。");
+        }
+        if (!found && result.routed.includes(rule)) {
+          throw new RouterError(502, "中台已记录规则命中，但尚未取得关联轮次，请保留原请求并重试。");
+        }
+        const decision: ExecuteDecision = { action: "execute", needs_plan: planning, answer: "" };
+        return { ...decision, execution_profile: profile, ...(saved?.planName && { planName: saved.planName, requirements: saved.requirements }), ...(saved?.execution && { execution: saved.execution }), eventId: result.event,
+          status: found ? "submitted" : result.paused.includes(rule) ? "paused" : "unmatched",
+          run: found ? {
+            id: found.run, state: found.state, attempts: found.attempts,
+            summary: typeof found.summary === "string" ? redactText(found.summary, secrets) : null,
+            error: typeof found.error === "string" ? redactText(found.error, secrets) : null,
+          } : null,
+        };
+      } catch (error) {
+        if (remote?.posting && acceptedByHub && !(error instanceof DispatchUnknown)) {
+          throw new DispatchUnknown("中台已接受事件，关联轮次待核对。");
+        }
+        throw error;
       }
-      const found = result.runs.find((run) => run.rule === rule);
-      if (!found && [...result.routed, ...result.paused].some((name) => name !== rule)) {
-        throw new RouterError(409, "该请求编号已有其他规则的事件。请核对原任务。");
-      }
-      if (found && (!Number.isSafeInteger(found.run) || found.run < 1 || !STATES.has(found.state))) {
-        throw new RouterError(502, "中台返回的关联轮次无效，请保留原请求并重试。");
-      }
-      if (!found && result.routed.includes(rule)) {
-        throw new RouterError(502, "中台已记录规则命中，但尚未取得关联轮次，请保留原请求并重试。");
-      }
-      const decision: ExecuteDecision = { action: "execute", needs_plan: planning, answer: "" };
-      return { ...decision, execution_profile: profile, ...(saved?.planName && { planName: saved.planName, requirements: saved.requirements }), ...(saved?.execution && { execution: saved.execution }), eventId: result.event,
-        status: found ? "submitted" : result.paused.includes(rule) ? "paused" : "unmatched",
-        run: found ? {
-          id: found.run, state: found.state, attempts: found.attempts,
-          summary: typeof found.summary === "string" ? redactText(found.summary, secrets) : null,
-          error: typeof found.error === "string" ? redactText(found.error, secrets) : null,
-        } : null,
-      };
     })();
     try { return await record.pending; }
     finally { record.pending = undefined; }
@@ -545,22 +565,22 @@ export function createRouter(options: {
     if (!history || history.projectScope !== link.projectScope || !facts.some((fact) =>
       fact.changes.some(({ table, row }) => table === "events" && row?.id === found.event &&
         row.key === "router-" + link.requestId && row.source === hub.source.name))) return null;
-    const chain = detailed ? await routerChain(history, facts, (id) => load(id).catch(() => null)) : null;
+    const chain = await routerChain(history, facts, (id) => load(id).catch(() => null));
+    const progress = taskProgress(chain);
     const clean = (value: string, max: number) => [...redactText(value, secrets)].slice(0, max).join("");
     const secrets = await safeSecrets(hub);
-    const approvals = (chain?.runs.flatMap(({ approvals }) => approvals.filter(({ state }) => state === "open")) ?? history.approvals)
+    const approvals = progress.waiting
       .slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) }));
-    const report = chain?.runs.map(({ run }) =>
+    const report = detailed ? chain.runs.map(({ run }) =>
       [run.id === history.run.id ? null : run.summary, run.error, run.detail].filter(Boolean).join("\n\n")
-    ).filter(Boolean).join("\n\n");
-    const status = chain?.incomplete ? "unknown" : chain?.runs.at(-1)?.run.state ?? history.run.state;
-    return { eventId: found.event, runId: run.run, status, approvals,
-      summary: clean(history.run.summary || history.run.error || "", 500),
+    ).filter(Boolean).join("\n\n") : undefined;
+    return { eventId: found.event, runId: run.run, status: progress.status, approvals,
+      summary: clean(progress.leaf.at(-1)?.run.summary || progress.leaf.at(-1)?.run.error || "", 500),
       ...(detailed && report && { detail: clean(report, 12_000) }) };
   }
 
-  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>) =>
-    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize });
+  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void) =>
+    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting });
 
   const memoryTarget = async () => memoryHubIdentity(await loadSource());
 

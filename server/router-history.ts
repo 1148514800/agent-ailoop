@@ -106,6 +106,7 @@ export async function routerChain(root: RouterHistory, rootFacts: Fact[], read: 
         const state = card.state as RouterApproval["state"];
         const answerEvent = positive(card.answer_event) ? card.answer_event : null;
         const next = new Set<number>();
+        let unverified = false;
         if (answerEvent) {
           for (const link of links.values()) {
             if (link.event_id !== answerEvent || !positive(link.run_id)) continue;
@@ -113,11 +114,11 @@ export async function routerChain(root: RouterHistory, rootFacts: Fact[], read: 
             if (child <= id) { incomplete = true; continue; }
             candidates.add(child);
             if (readable.has(child) && runs.has(child)) { next.add(child); todo.push(child); }
-            else incomplete = true;
+            else { incomplete = true; unverified = true; }
           }
         }
         if ((state === "done" || state === "decided") && !answerEvent) incomplete = true;
-        approvals.push({ id: cardId, title: text(card.title), state, answerEvent, runs: [...next].sort((a, b) => a - b) });
+        approvals.push({ id: cardId, title: text(card.title), state, answerEvent, runs: [...next].sort((a, b) => a - b), ...(unverified && { unverified }) });
       }
       stages.push({ run: runFromRow(id, row, id === rootId ? root.run.events : []), approvals });
     }

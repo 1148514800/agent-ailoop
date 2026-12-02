@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { RouterProject } from "../shared/router.ts";
 import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
 import { api, messageOf } from "./data.ts";
+import { taskLabels } from "../shared/router-progress.ts";
 import { TaskMarkdown } from "./task-markdown.tsx";
 
 const path = "/router/conversations";
@@ -52,11 +53,6 @@ export function ConversationSidebar({ list, active, projects, open }: {
   </section>;
 }
 
-const taskLabels: Record<string, string> = {
-  done: "已完成", claimed: "执行中", queued: "排队中", unknown: "执行状态待核对",
-  nothing: "无需处理", cancelled: "已停止", paused: "规则已暂停", unmatched: "事件未匹配规则",
-};
-
 function TaskCard({ turn, root, csrf, revision }: { turn: RouterTurn; root: string; csrf: string; revision: number }) {
   const [task, setTask] = useState<RouterTaskMemory | null>();
   const [detail, setDetail] = useState(false);
@@ -70,7 +66,7 @@ function TaskCard({ turn, root, csrf, revision }: { turn: RouterTurn; root: stri
   }, [csrf, root, turn.requestId, detail, revision]);
   return <section className="conversation-task" aria-label="Agent 任务">
     <strong>{task?.runId ? "Run #" + task.runId : "任务事件 #" + turn.eventId}</strong>
-    <span role="status">{task === undefined ? "正在核对" : task === null ? "暂时无法核对" : task.approvals.length ? "待确认" : taskLabels[task.status] ?? "暂时无法核对"}</span>
+    <span role="status">{task === undefined ? "正在核对" : task === null ? "暂时无法核对" : taskLabels[task.status]}</span>
     {task?.summary && <TaskMarkdown value={task.summary} />}
     {task?.approvals.length ? <a href="#approvals">查看待确认事项</a> : null}
     {task?.runId && <a href={"#router/" + task.runId}>打开任务详情</a>}
@@ -180,11 +176,11 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
         {turn.answer && <div className="conversation-answer"><small>Router</small><TaskMarkdown value={turn.answer} /></div>}
         {turn.eventId !== null && <TaskCard turn={turn} root={root} csrf={csrf} revision={revision} />}
         {turn.status === "thinking" && <p role="status">正在处理消息</p>}
-        {["ready", "checking", "unknown"].includes(turn.status) && <button type="button" disabled={busy}
+        {["ready", "checking", "unknown", "blocked", "cancelled"].includes(turn.status) && <button type="button" disabled={busy}
           onClick={() => void action(async () => {
             await api(root + "/tasks/" + turn.requestId, { csrf, body: {} });
             setRecheck((value) => value + 1);
-          })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : "核对原任务"}</button>}
+          })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : turn.status === "blocked" || turn.status === "cancelled" ? "重试原派发" : "核对原任务"}</button>}
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
           onClick={() => send({ requestId: turn.requestId, content: turn.content, allowExecution: turn.allowExecution })}>重试原消息</button>}
       </article>)}
