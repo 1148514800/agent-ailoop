@@ -1075,3 +1075,15 @@ for (const [what, script, why] of [
     assert.equal(groupGoing(pid), false, "and nothing of it is left");
   });
 }
+
+test("an explicit continuation never launches a fresh session if the original disappeared", async () => {
+  const hub = fakeHub();
+  const launches = join(folder, "missing-confirmed-session");
+  const script = `echo x >>"${launches}"; if [ -n "$1" ]; then echo "session missing" >&2; exit 1; fi; printf 'session=new\\n不该执行\\n'`;
+  hub.jobs.push({ ...job({ use: "scripted", command: [script], session: "old" }), continuation: "resume" });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "cancelled");
+  assert.match(hub.results[0].summary!, /需人工核对.*session missing/);
+  assert.equal(readFileSync(launches, "utf8"), "x\n");
+});

@@ -1,11 +1,15 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
-import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
+import type { RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
 import { ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
 import type { ExecuteDecision } from "../shared/router.ts";
 import type { Hub } from "./hub.ts";
-import { buildRouterContext, cleanMemory, mentionedRuns, relevantTasks } from "./router-context.ts";
+import { buildRouterContext, cleanMemory, mentionedRuns, mentionedTasks, relevantTasks } from "./router-context.ts";
+import { createTaskControl, memoryLink, taskActionKinds, visibleAction } from "./router-task-control.ts";
+import type { TaskActionKind } from "../shared/router-controls.ts";
 import { openRouterMemory } from "./router-memory-store.ts";
-import type { StoredTurn } from "./router-memory-store.ts";
+import type { MemorySession, StoredTurn } from "./router-memory-store.ts";
 import { DispatchUnknown, type RouterHandler } from "./router-dispatch.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import { classify, RouterError } from "./router.ts";
@@ -14,7 +18,7 @@ import { validProject } from "./router-rule-config.ts";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX = Number.MAX_SAFE_INTEGER;
-type Prepared = { execution: ExecuteDecision; proposal?: string };
+type Prepared = { execution: ExecuteDecision; proposal?: string; policyRevision?: number };
 const requestId = (value: unknown) => {
   if (typeof value !== "string" || !UUID.test(value)) throw new RouterError(400, "请求编号无效。");
   return value;
@@ -55,11 +59,36 @@ export function createRouterMemory(options: {
     }
     return { projectId: record.projectId, projectScope: record.projectScope };
   };
-  const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean) =>
-    record.projectScope && row.hubIdentity ? options.router.memoryTask(
-      { requestId: row.dispatchId, projectScope: record.projectScope, hubIdentity: row.hubIdentity, eventId: row.eventId, runId: row.runId },
-      signal, detailed,
-    ).catch(() => null) : Promise.resolve(null);
+  const control = createTaskControl({ database: db, router: options.router, project, clean: async (value) => cleanMemory(value, await secrets()) });
+  const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean) => {
+    const link = memoryLink(record, row);
+    return link ? options.router.memoryTask(link, signal, detailed).catch(() => null) : Promise.resolve(null);
+  };
+  const renderTurn = (entry: StoredTurn): RouterTurn => {
+    const action = db().action(entry.requestId);
+    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }) };
+  };
+  const answerTask = async (record: ReturnType<typeof session>, row: StoredTurn | undefined, signal: AbortSignal) => {
+    const result = row && await task(record, row, signal, true);
+    return result ? cleanMemory(formatTask(result), await secrets()) : "目前无法核对该任务的真实状态或结果。请检查中台连接和历史记录。";
+  };
+  const explicitTask = (record: ReturnType<typeof session>, ref: string, before: number) =>
+    ref.startsWith("T") ? db().byRef(record.id, Number(ref.slice(1)), before) : db().byRun(record.id, Number(ref), before);
+
+  async function fastPath(record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal) {
+    const explicit = /^(查询|查看|补充|继续|停止)\s*(T[1-9]\d*|Run\s*#?\s*[1-9]\d*)(?:\s*[：:]\s*([\s\S]+))?$/i.exec(row.content);
+    if (!explicit) return undefined;
+    const verb = explicit[1];
+    const ref = explicit[2].toUpperCase().replace(/^RUN\s*#?\s*/, "");
+    const target = explicitTask(record, ref, row.sequence);
+    if (!target) return "没有找到属于本会话的任务。请核对任务卡片中的编号。";
+    if (verb === "查询" || verb === "查看") return answerTask(record, target, signal);
+    const kind = verb === "停止" ? "cancel_task" : verb === "继续" ? "resume_task" : "follow_up";
+    const instruction = explicit[3]?.trim() ?? "";
+    if (kind === "follow_up" && !instruction) return "请写明要补充的要求。";
+    await control.add(record, target.requestId, kind, row.requestId, instruction, false, signal);
+    return "已关联原任务 T" + target.sequence + "。";
+  }
 
   const dispatching = new Set<string>();
   async function settle(record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, approved = false) {
@@ -73,14 +102,22 @@ export function createRouterMemory(options: {
       let accepted = false;
       try {
         const authorize = async () => {
-          if (database.session(record.id)?.archived !== null) throw new RouterError(409, "会话已归档。");
+          const live = database.session(record.id);
+          if (!live || live.archived !== null || live.policy !== "smart" || live.policyRevision !== prepared.policyRevision) {
+            throw new RouterError(403, "会话执行授权已变更，请重新发起任务。");
+          }
           await project(record);
+          return live;
         };
         await authorize();
         const result = await options.router.memorySubmit(
           { ...await project(record), requestId: row.dispatchId, message: prepared.proposal ?? row.content, executionProfile: "auto" },
-          signal, prepared.execution, row.hubIdentity!, authorize, () => {
-            if (!database.startDispatch(row.requestId)) throw new DispatchUnknown();
+          signal, prepared.execution, row.hubIdentity!, async () => { await authorize(); }, () => {
+            const live = database.session(record.id);
+            if (live?.policyRevision !== prepared.policyRevision || live?.policy !== "smart" || live.archived !== null) {
+              throw new RouterError(403, "会话执行授权已变更，请重新发起任务。");
+            }
+            if (!database.startDispatch(row.requestId, prepared.policyRevision)) throw new DispatchUnknown();
             posted = true;
           },
         );
@@ -108,45 +145,81 @@ export function createRouterMemory(options: {
     requireFields(body, "requestId", "content", "allowExecution");
     const id = requestId(body.requestId);
     if (typeof body.content !== "string" || !body.content.trim() || !body.content.isWellFormed() ||
-        [...body.content].length > ROUTER_MESSAGE_LIMIT || typeof body.allowExecution !== "boolean") {
+        [...body.content].length > ROUTER_MESSAGE_LIMIT || (body.allowExecution !== undefined && typeof body.allowExecution !== "boolean")) {
       throw new RouterError(400, "请输入 1 到 4000 字的消息。");
     }
-    const allowed = body.allowExecution;
+    const allowed = record.policy === "smart";
     const original = body.content.trim();
     const privateValues = await secrets();
     const content = cleanMemory(original, privateValues);
     if (content !== original) throw new RouterError(400, "消息包含可能的凭据，请移除后重试。");
-    const digest = createHash("sha256").update(JSON.stringify([content, allowed])).digest("hex");
+    const previous = db().turn(id);
+    const digest = previous?.sessionId === record.id && previous.content === content
+      ? previous.digest : createHash("sha256").update(content).digest("hex");
     const database = db();
     let { entry, claimed } = database.begin(record.id, id, digest, content, allowed);
     if (claimed) {
       try {
+        const recoveredAction = database.action(id);
+        const fast = recoveredAction && database.task(recoveredAction.taskId)?.sessionId === record.id
+          ? "已关联原任务。" : await fastPath(record, entry, signal);
+        if (fast !== undefined) return renderTurn(database.decide(id, entry.lease, "done", fast, null, null));
         const config = await options.config();
         if (content.includes(config.key)) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
         privateValues.push(config.key);
         const previous = database.page(record.id, entry.sequence, 12).reverse();
         const candidates = database.linked(record.id, entry.sequence);
-        for (const id of mentionedRuns(content)) {
-          if (candidates.some(({ runId }) => runId === id)) continue;
-          const mentioned = database.byRun(record.id, id, entry.sequence);
-          if (mentioned) candidates.push(mentioned);
-        }
-        const linked = relevantTasks(content, candidates);
-        const tasks = await Promise.all(linked.map(async (turn) => ({ turn, task: await task(record, turn, signal, false) })));
+        const runRefs = mentionedRuns(content);
+        const taskRefs = mentionedTasks(content);
+        const explicit = [
+          ...taskRefs.map((ref) => database.byRef(record.id, ref, entry.sequence)),
+          ...runRefs.map((ref) => database.byRun(record.id, ref, entry.sequence)),
+        ].filter((turn): turn is StoredTurn => !!turn);
+        const mentioned = new Set(explicit.map(({ requestId }) => requestId));
+        const ranked = [...new Map([...explicit, ...relevantTasks(content, candidates, candidates.length)]
+          .map((turn) => [turn.requestId, turn])).values()];
+        const snapshots = await Promise.all(ranked.slice(0, 12).map(async (turn) => ({ turn, snapshot: await task(record, turn, signal, false) })));
+        const priority = (item: typeof snapshots[number]) => mentioned.has(item.turn.requestId) ? 2 :
+          ["claimed", "queued", "stopping", "approval", "continuing", "retry"].includes(item.snapshot?.status ?? "") ? 1 : 0;
+        const selected = snapshots.sort((a, b) => priority(b) - priority(a)).slice(0, 5);
+        const linked = selected.map(({ turn }) => turn);
+        const tasks = selected.map(({ turn, snapshot }) => {
+          const target = database.task(turn.requestId);
+          return { turn, task: snapshot && target ? { ...snapshot, control: control.format(record, target, turn, snapshot) } : snapshot };
+        });
         const context = buildRouterContext({ turns: previous, tasks, secrets: privateValues, model: config.model, allowExecution: allowed && !!record.projectId });
         const decision = await (options.model ?? classify)(config, content, signal, fetch, undefined, [], true, context);
         signal.throwIfAborted();
         let answer: string | null = null;
         let stored: Prepared | null = null;
         let identity: string | null = null;
-        if (decision.action === "reply") answer = cleanMemory(decision.answer, privateValues);
+        if (decision.action === "reply" || decision.action === "clarify") answer = cleanMemory(decision.answer, privateValues);
         else if (decision.action === "query_task") {
+          const refs = "task_refs" in decision ? decision.task_refs : [decision.task_ref];
+          const replies = await Promise.all(refs.map((ref) =>
+            answerTask(record, linked.find((turn) => "T" + turn.sequence === ref), signal)));
+          answer = replies.join("\n\n");
+        } else if (decision.action === "follow_up" || decision.action === "resume_task" || decision.action === "cancel_task") {
           const chosen = linked.find((turn) => "T" + turn.sequence === decision.task_ref);
-          const result = chosen && await task(record, chosen, signal, true);
-          answer = result ? cleanMemory(formatTask(result), privateValues) : "目前无法核对该任务的真实状态或结果。请检查中台连接和历史记录。";
-        } else if (!allowed || !record.projectId) {
-          answer = "发起新任务需要绑定项目，并明确勾选允许本条消息派发。";
-        } else {
+          const target = tasks.find(({ turn }) => turn === chosen);
+          if (!chosen || !target?.task?.control) throw new RouterError(409, "无法核对该任务，请明确任务编号。");
+          const otherActive = tasks.filter(({ task }) => task?.control?.canStop).length > 1;
+          if ((taskRefs.length || runRefs.length) &&
+              (explicit.length !== taskRefs.length + runRefs.length || mentioned.size !== 1 || !mentioned.has(chosen.requestId))) {
+            answer = "请核对任务编号。一次只能对本会话的一个明确目标执行操作。";
+          } else if (!mentioned.size && otherActive && /(?:那个|这个|它|刚才的任务|上一项)$|(?:把那个|把这个|停掉它|继续它)/u.test(content)) {
+            answer = "有多个任务可能符合，请提供任务卡片中的编号，或从卡片上选择操作。";
+          } else {
+            const instruction = "instruction" in decision ? decision.instruction : "";
+            await control.add(record, chosen.requestId, decision.action, id, instruction, true, signal);
+            answer = "请确认要对任务 T" + chosen.sequence + " 执行的操作。";
+          }
+        } else if (decision.action === "execute" && (!allowed || !record.projectId)) {
+          answer = "发起新任务需要绑定项目，并启用会话的智能执行。";
+        } else if (decision.action === "execute" && linked.length &&
+            /^(?:请)?(?:继续|接着|补充|追加|停止|取消|暂停|在上一版|在刚才)/u.test(content)) {
+          answer = "这条要求可能属于已有任务。请给出任务卡片上的编号，或明确说明要发起独立任务。";
+        } else if (decision.action === "execute") {
           await project(record);
           identity = await options.router.memoryTarget();
           const { task: description, ...execution } = decision;
@@ -154,7 +227,7 @@ export function createRouterMemory(options: {
             throw new RouterError(400, "任务描述包含可能的凭据，请改写为单条明确任务。");
           }
           const proposal = description && description !== content ? description : undefined;
-          stored = { execution, proposal };
+          stored = { execution, proposal, policyRevision: record.policyRevision };
           if (proposal) answer = "请确认是否派发以下任务描述：\n\n" + proposal;
         }
         entry = database.decide(id, entry.lease, stored ? "ready" : "done", answer, stored && JSON.stringify(stored), identity);
@@ -163,7 +236,7 @@ export function createRouterMemory(options: {
           ? cleanMemory(error.message, privateValues) : "暂时无法完成本次会话请求，可重试原消息。", null, null);
       }
     }
-    return publicTurn(await settle(record, entry, signal));
+    return renderTurn(await settle(record, entry, signal));
   }
 
   async function handle(method: string | undefined, url: URL, body: Record<string, unknown>, signal: AbortSignal) {
@@ -178,32 +251,59 @@ export function createRouterMemory(options: {
       return { items: items.slice(0, 40).map(publicSession), before: items.length > 40 ? last.updated + ":" + last.id : null };
     }
     if (!parts.length && method === "POST") {
-      requireFields(body, "projectId", "projectScope");
+      requireFields(body, "projectId", "projectScope", "policy");
+      if (body.policy !== undefined && body.policy !== "chat" && body.policy !== "smart") throw new RouterError(400, "执行策略无效。");
       if (body.projectId === null || body.projectId === undefined) {
-        if (body.projectScope != null) throw new RouterError(400, "无项目会话不能指定项目身份。");
+        if (body.projectScope != null || body.policy === "smart") throw new RouterError(400, "无项目会话不能指定项目身份。");
         return publicSession(db().create(null, null, null));
       }
       if (!validProject(body.projectId) || typeof body.projectScope !== "string" || !/^[a-f0-9]{64}$/.test(body.projectScope)) {
         throw new RouterError(400, "项目身份不正确。");
       }
       const identity = await options.router.memoryProject(body.projectId, body.projectScope);
-      return publicSession(db().create(body.projectId, body.projectScope, identity));
+      const created = db().create(body.projectId, body.projectScope, identity);
+      if (body.policy === "smart") db().setPolicy(created.id, "smart");
+      return publicSession(session(created.id));
     }
     const record = session(requestId(parts[0]));
     if (parts.length === 1 && method === "GET") {
       const entries = db().page(record.id, Number(cursor) || MAX, pageSize + 1);
-      return { conversation: publicSession(record), turns: entries.slice(0, pageSize).reverse().map(publicTurn),
+      return { conversation: publicSession(record), turns: entries.slice(0, pageSize).reverse().map(renderTurn),
         before: entries.length > pageSize ? entries[pageSize - 1].sequence : null } satisfies RouterConversationPage;
     }
     if (parts.length === 1 && method === "POST") {
-      requireFields(body, "title", "archived");
+      requireFields(body, "title", "archived", "policy");
+      if (Object.keys(body).length !== 1) throw new RouterError(400, "请一次修改一项会话设置。");
       if (typeof body.title === "string" && body.archived === undefined && body.title.trim() && body.title.length <= 100 && body.title.isWellFormed()) {
         db().rename(record.id, cleanMemory(body.title.trim(), await secrets()));
       } else if (typeof body.archived === "boolean" && body.title === undefined) db().archive(record.id, body.archived);
-      else throw new RouterError(400, "会话名称或归档状态无效。");
+      else if (body.policy === "chat" || body.policy === "smart") {
+        if (body.policy === "smart") {
+          if (record.archived !== null) throw new RouterError(409, "请先恢复会话。");
+          await project(record);
+        }
+        db().setPolicy(record.id, body.policy);
+      } else throw new RouterError(400, "会话名称或归档状态无效。");
       return publicSession(session(record.id));
     }
     if (parts.length === 2 && method === "POST" && parts[1] === "messages") return message(record, body, signal);
+    if (parts.length === 4 && parts[1] === "tasks" && parts[3] === "actions" && method === "POST") {
+      requireFields(body, "kind", "requestId", "instruction");
+      const id = requestId(parts[2]);
+      const kind = taskActionKinds.find((value) => value === body.kind);
+      const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
+      if (!kind || (body.instruction !== undefined && typeof body.instruction !== "string") ||
+          !instruction.isWellFormed() || [...instruction].length > ROUTER_MESSAGE_LIMIT ||
+          ((kind === "follow_up" || kind === "restart_task") && !instruction) || (kind === "cancel_task" && instruction)) {
+        throw new RouterError(400, "操作类型或补充要求无效。");
+      }
+      return visibleAction(await control.add(record, id, kind as TaskActionKind, requestId(body.requestId), instruction, false, signal));
+    }
+    if (parts.length === 3 && parts[1] === "actions" && method === "POST") {
+      requireFields(body, "approve");
+      if (body.approve !== undefined && typeof body.approve !== "boolean") throw new RouterError(400, "确认参数无效。");
+      return control.review(record, requestId(parts[2]), body.approve, signal);
+    }
     if (parts.length === 3 && parts[1] === "tasks") {
       const row = db().turn(requestId(parts[2]));
       if (!row || row.sessionId !== record.id) throw new RouterError(404, "该任务不属于当前会话。");
@@ -211,25 +311,31 @@ export function createRouterMemory(options: {
         const result = await task(record, row, signal, url.searchParams.get("detail") === "1");
         if (!result) return null;
         const privateValues = await secrets();
-        return { ...result, summary: cleanMemory(result.summary, privateValues),
+        const { proof: _proof, ...publicResult } = result;
+        const target = db().task(row.requestId);
+        return { ...publicResult, ...(target && { control: control.format(record, target, row, result) }), summary: cleanMemory(result.summary, privateValues),
           ...(result.detail && { detail: cleanMemory(result.detail, privateValues) }),
           approvals: result.approvals.map((approval) => ({ ...approval, title: cleanMemory(approval.title, privateValues) })) };
       }
       if (method === "POST" && ["ready", "checking", "unknown", "blocked", "cancelled"].includes(row.status)) {
         requireFields(body);
-        return publicTurn(await settle(record, row, signal, true));
+        return renderTurn(await settle(record, row, signal, true));
       }
     }
     throw new RouterError(404, "会话操作无效。");
   }
 
   return {
+    start() {
+      if (existsSync(join(options.home, "router-memory", "router-memory.sqlite"))) control.start();
+    },
     route(...args: Parameters<typeof handle>) {
       const result = handle(...args);
       active.add(result);
       return result.finally(() => active.delete(result));
     },
     async close() {
+      await control.close();
       closing = true;
       await Promise.allSettled(active);
       store?.close();
@@ -237,7 +343,7 @@ export function createRouterMemory(options: {
   };
 }
 
-function publicSession({ directoryIdentity: _identity, ...record }: RouterConversation & { directoryIdentity: string | null }) {
+function publicSession({ directoryIdentity: _identity, policyRevision: _revision, ...record }: MemorySession) {
   return record;
 }
 

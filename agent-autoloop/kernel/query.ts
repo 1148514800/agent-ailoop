@@ -1,8 +1,9 @@
+import { Conflict, NotFound } from "./errors.ts";
 // Reading the view: what the decisions and the doors ask of it, and the shapes they hand out.
 import { credential, type Environment } from "./credentials.ts";
 import { rows, type Fact, type Row, type View } from "./evolve.ts";
-import { ruleOf, type Rule, type Rules } from "./rules.ts";
-import type { Job } from "../protocol/job.ts";
+import { eventRule, ruleOf, type Rule, type Rules } from "./rules.ts";
+import { CONTROL_SOURCE, STOP_EVENT, type Job } from "../protocol/job.ts";
 
 export function configuration(view: View, version?: number): Rules {
   const current = view.get("config", "rules");
@@ -59,7 +60,11 @@ export function askedAbout(view: View, runId: number | null, seen = new Set<numb
 
 export function sourceOf(view: View, runId: number) {
   const sources = [...new Set(eventsOf(view, runId).map((event) => event.source))];
-  return sources.length === 1 ? sources[0] : null;
+  if (sources.length !== 1) return null;
+  if (sources[0] !== CONTROL_SOURCE) return sources[0];
+  const run = view.get("runs", runId)!;
+  const rule = ruleOf(configuration(view, run.rules_version), run.rule);
+  return rule && eventRule(rule) ? rule.when.source : null;
 }
 
 /** The rules an event went to, and the ones that would have taken it but were paused. */
@@ -141,6 +146,22 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
   };
 }
 
+export function controlReceipt(view: View, root: number, anchor: number, anchorKey: string, key: string) {
+  const original = view.get("runs", root);
+  if (!original?.lane || !eventsOf(view, root).some(({ id, key }) => id === anchor && key === anchorKey))
+    throw new NotFound("没有这个原始任务");
+  const [event] = rows(view, "events", { source: CONTROL_SOURCE, key: "action:" + key });
+  if (!event) return null;
+  if (
+    event.subject !== original.lane ||
+    (event.type === STOP_EVENT ? event.link !== "run:" + root : !JSON.parse(event.routed).includes(original.rule))
+  ) {
+    throw new Conflict("操作编号已用于其他任务");
+  }
+  const [linked] = rows(view, "run_events", { event_id: event.id });
+  return { event: event.id, run: linked?.run_id ?? null, type: event.type };
+}
+
 export function jobOf(view: View, run: Row, env: Environment): Job {
   const rules = configuration(view, run.rules_version);
   const { name, cwd, skill, prompt, title, emits, execution } = ruleOf(rules, run.rule)!;
@@ -175,6 +196,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     rule: { name, cwd, skill, prompt, title, emits },
     agent: { ...agent, id: run.agent, ...(execution?.providerRef && { providerRef: execution.providerRef }) },
     session: run.session ?? run.resume,
+    ...(run.continuation && { continuation: run.continuation }),
     askFirst: rules.askFirst,
     context: {
       events: events.map(({ key: id, source, type, subject, summary, detail, link, received_at: receivedAt, hops }) => {

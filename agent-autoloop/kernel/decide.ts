@@ -10,6 +10,7 @@ import {
   askedAbout,
   cardView,
   configuration,
+  controlReceipt,
   eventsOf,
   jobOf,
   openInScope,
@@ -20,6 +21,8 @@ import {
   workerOf,
   workers,
 } from "./query.ts";
+import { CONTROL_SOURCE, CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../protocol/job.ts";
+import { rulesRevision } from "../protocol/rules.ts";
 import { cronOf, eventRule, ruleOf, SCHEDULE, typeMatches, type Rule, type Rules } from "./rules.ts";
 import {
   addUsage,
@@ -303,13 +306,43 @@ function sweep(draft: Draft) {
   }
 }
 
-function claimNext(draft: Draft, worker: string, claim: string, providers = false) {
+function sameExecution(draft: Draft, run: Row) {
+  const previous = configuration(draft.view, run.rules_version);
+  const original = ruleOf(previous, run.rule);
+  const current = ruleNamed(draft, run.rule);
+  return (
+    !!original &&
+    !!current &&
+    current.to === run.agent &&
+    JSON.stringify([original, previous.agents[run.agent], previous.askFirst]) ===
+      JSON.stringify([current, draft.rules.agents[run.agent], draft.rules.askFirst])
+  );
+}
+
+function claimNext(draft: Draft, worker: string, claim: string, providers = false, continuations = false) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
   const claimed = runs.filter((run) => run.state === "claimed");
   const groupLimit = (group: string) => draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? 1;
   const claimable = (run: Row) => {
     if (run.state !== "queued") return false;
+    const continuation = run.continuation;
+    if (continuation && !continuations) return false;
+    if (continuation && (!sameExecution(draft, run) || (continuation === "resume" && !run.resume))) {
+      stopRun(draft, run, "执行配置已改变", "需人工核对：原执行配置或会话已改变。", "继续任务前请重新核对");
+      return false;
+    }
+    if (
+      continuation === "resume" &&
+      rows(draft.view, "runs", { state: ["claimed", "unknown"] }).some(
+        (other) =>
+          (other.session ?? other.resume) === run.resume &&
+          workerOf(draft.view, other) === worker &&
+          configuration(draft.view, other.rules_version).agents[other.agent]?.use ===
+            draft.rules.agents[run.agent]?.use,
+      )
+    )
+      return false;
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
     if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
@@ -325,19 +358,122 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
   };
   // The same claim again means the answer got lost: it gets back the run it already has.
   const held = claimed.find((run) => run.claim === claim && workerOf(draft.view, run) === worker);
+  if (held?.continuation && !continuations) return null;
   if (held && !providers && ruleOf(configuration(draft.view, held.rules_version), held.rule)?.execution?.providerRef)
     return null;
   const run = held ?? runs.find(claimable);
   if (!run) return null;
   if (!held) {
     assignQueued(draft, run);
-    settleSession(draft, draft.view.get("runs", run.id)!);
+    if (!run.continuation) settleSession(draft, draft.view.get("runs", run.id)!);
   }
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
   const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
   return jobOf(draft.view, draft.view.get("runs", run.id)!, draft.env);
+}
+
+function cancelRun(draft: Draft, id: number) {
+  const run = draft.view.get("runs", id);
+  if (!run) throw new NotFound("没有这一轮");
+  if (run.state === "queued") {
+    put(draft, "runs", id, { state: "cancelled", finished_at: draft.at });
+    clearFiredTimers(draft, run);
+    closeStopped(draft, id, "已停止");
+  } else if (run.state === "claimed") {
+    if (!run.cancel_at) put(draft, "runs", id, { cancel_at: draft.at });
+  } else throw new InputError("这一轮已经结束了");
+}
+
+function controlRun(draft: Draft, root: number, input: Row) {
+  const { anchor, anchorKey, key, kind, from, session, instruction, revision } = input;
+  const fields =
+    kind === "stop" ? "anchor,anchorKey,key,kind" : "anchor,anchorKey,from,instruction,key,kind,revision,session";
+  if (
+    Object.keys(input).sort().join() !== fields ||
+    !Number.isSafeInteger(anchor) ||
+    anchor < 1 ||
+    typeof anchorKey !== "string" ||
+    anchorKey.length > 200 ||
+    typeof key !== "string" ||
+    !/^[a-z0-9-]{1,80}$/.test(key) ||
+    !["stop", "resume", "fresh"].includes(kind)
+  ) {
+    throw new InputError("操作参数不正确");
+  }
+  const type = kind === "stop" ? STOP_EVENT : kind === "resume" ? CONTINUATION_EVENT : RESTART_EVENT;
+  const duplicate = controlReceipt(draft.view, root, anchor, anchorKey, key);
+  if (duplicate) {
+    if (duplicate.type !== type) throw new Conflict("操作类型已改变");
+    return duplicate;
+  }
+  const original = draft.view.get("runs", root)!;
+  const { rule: name, lane } = original;
+  const thread = { rule: name, lane };
+  const runs = rows(draft.view, "runs", thread);
+  const open = rows(draft.view, "cards", { ...thread, kind: "ask", state: "open" });
+  const pending = runs.filter(({ state }) => state === "queued" || state === "claimed");
+  const timers = rows(draft.view, "timers", thread);
+  if (runs.some(({ state }) => state === "unknown")) throw new Conflict("任务结果未知，请人工核对");
+  let run: number | null = null;
+  if (kind === "stop") {
+    for (const item of pending) cancelRun(draft, item.id);
+    for (const card of open) closeCard(draft, card, "工作已停止");
+    for (const timer of timers) set(draft, "timers", timer.id, null);
+  } else {
+    const previous = runs.reduce((latest, candidate) => (candidate.id > latest.id ? candidate : latest), original);
+    const rule = ruleNamed(draft, name);
+    if (
+      pending.length ||
+      open.length ||
+      timers.length ||
+      !rule ||
+      pauseOf(draft.view, rule, draft.now) ||
+      previous.id !== from ||
+      !sameExecution(draft, previous) ||
+      revision !== rulesRevision(draft.rules)
+    ) {
+      throw new Conflict("任务或执行配置已改变，暂不能继续");
+    }
+    if (
+      typeof instruction !== "string" ||
+      !instruction.trim() ||
+      !instruction.isWellFormed() ||
+      [...instruction].length > 4000
+    ) {
+      throw new InputError("补充要求最多 4000 字");
+    }
+    if (
+      kind === "resume" &&
+      (!session ||
+        session !== previous.session ||
+        !["done", "nothing", "cancelled"].includes(previous.state) ||
+        (previous.state === "cancelled" && previous.summary.startsWith("需人工核对：")))
+    ) {
+      throw new Conflict("无法核对原会话，请确认是否根据历史重新开始");
+    }
+    if (kind === "fresh" && session !== null) throw new InputError("重新开始不能指定会话");
+  }
+  const event = recordEvent(
+    draft,
+    CONTROL_SOURCE,
+    {
+      id: "action:" + key,
+      type,
+      subject: lane,
+      detail: instruction ?? "",
+      link: "run:" + (from ?? root),
+    },
+    kind === "stop" ? [] : [name],
+  );
+  if (kind !== "stop") {
+    run = enqueue(draft, ruleNamed(draft, name)!, event, lane, kind === "resume" ? session : null);
+    put(draft, "runs", run, { continuation: kind });
+  }
+  // The originating run's why trace includes this operation without changing its state.
+  put(draft, "runs", original.id, {});
+  return { event, run, type };
 }
 
 function clearFiredTimers(draft: Draft, run: Row) {
@@ -525,7 +661,14 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     clearFiredTimers(draft, run);
     closeStopped(draft, id, "已停止");
   } else if (result.outcome === "failed") rejected = retryLater(draft, run, result);
-  else rejected = applyReceipt(draft, run, result);
+  else if (
+    run.cancel_at &&
+    rows(draft.view, "events", { source: CONTROL_SOURCE, subject: run.lane }).some(
+      ({ type, id }) => type === STOP_EVENT && eventsOf(draft.view, run.id).every((event) => event.id < id),
+    )
+  ) {
+    rejected = applyReceipt(draft, run, { outcome: result.outcome, summary: result.summary, detail: result.detail });
+  } else rejected = applyReceipt(draft, run, result);
   put(draft, "runs", id, { last_answer: JSON.stringify(rejected) });
   return { rejected };
 }
@@ -833,16 +976,8 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   },
   finish,
   restoreReport,
-  cancel(draft, id) {
-    const run = draft.view.get("runs", id);
-    if (!run) throw new NotFound("没有这一轮");
-    if (run.state === "queued") {
-      put(draft, "runs", id, { state: "cancelled", finished_at: draft.at });
-      clearFiredTimers(draft, run);
-      closeStopped(draft, id, "已停止");
-    } else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
-    else throw new InputError("这一轮已经结束了");
-  },
+  cancel: cancelRun,
+  controlRun,
   resolve(draft, id, reason, by) {
     const card = draft.view.get("cards", id);
     if (!card) throw new NotFound("没有这张卡片");

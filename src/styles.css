@@ -630,3 +630,11 @@ dialog::backdrop { background: var(--overlay); }
 }
 .conversation-compose textarea { grid-column: 1 / -1; width: 100%; min-height: 76px; resize: vertical; }
 .conversation-compose label { font-size: 13px; }
+
+.conversation-control-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.conversation-control-form, .conversation-control-item { display: grid; gap: 6px; width: 100%; }
+.conversation-control-form textarea { width: 100%; min-height: 70px; resize: vertical; }
+.conversation-control-item { padding: 10px 0; border-top: 1px solid var(--line); }
+.conversation-control-item p { margin: 0; white-space: pre-wrap; }
+.conversation-control-item > button { justify-self: start; }
+.conversation-compose > button { grid-column: 2; }

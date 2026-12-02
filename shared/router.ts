@@ -68,7 +68,8 @@ export type RouterApproval = {
 };
 
 export type RouterChain = {
-  runs: { run: Run; approvals: RouterApproval[] }[];
+  runs: { run: Run; approvals: RouterApproval[]; continuations?: number[] }[];
+  stopped?: boolean;
   incomplete: boolean;
 };
 

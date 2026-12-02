@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { buildRouterContext } from "../server/router-context.ts";
+import { buildRouterContext, mentionedTasks } from "../server/router-context.ts";
 import { openRouterMemory } from "../server/router-memory-store.ts";
 import { classify, routerConfig } from "../server/router.ts";
 
@@ -61,4 +61,64 @@ test("memory is bounded and untrusted, and only offered task references pass the
   await assert.rejects(classify(config, "查询任务", new AbortController().signal, model, undefined, [], true, context), /协议/);
   assert.deepEqual(await classify(config, "查询任务", new AbortController().signal, model,
     undefined, [], true, { ...context, taskRefs: ["T123"] }), { action: "query_task", task_ref: "T123" });
+});
+
+test("model coordination only accepts offered references and known fields", async () => {
+  assert.deepEqual(mentionedTasks("对 T123补充，参考 t23。忽略版本 ST123 和 T42x。"), [123, 23]);
+  const config = routerConfig({ AUTOLOOP_ROUTER_BASE_URL: "http://localhost:1234", AUTOLOOP_ROUTER_ENABLED: "true",
+    AUTOLOOP_ROUTER_API_KEY: "private-key", AUTOLOOP_ROUTER_MODEL: "test" });
+  const context = { data: "{}", taskRefs: ["T123", "T23"], allowExecution: true };
+  const classifyReply = (reply: object) => classify(config, "任务操作", new AbortController().signal,
+    async () => Response.json({ choices: [{ message: { content: JSON.stringify(reply) } }] }), undefined, [], true, context);
+  for (const choice of [
+    { action: "cancel_task", task_ref: "T123" },
+    { action: "resume_task", task_ref: "T23", instruction: "继续检查" },
+    { action: "query_task", task_refs: ["T123", "T23"] },
+  ]) assert.deepEqual(await classifyReply(choice), choice);
+  for (const choice of [
+    { action: "cancel_task", task_ref: "T123", pid: 1 },
+    { action: "follow_up", task_ref: "T999", instruction: "跨会话尝试" },
+    { action: "resume_task", task_ref: "T23", instruction: "继续", session: "forged" },
+  ]) await assert.rejects(classifyReply(choice), /协议/);
+});
+
+test("v1 data migrates in place with stable Task identities and no new execution permission", async (t) => {
+  const { mkdir } = await import("node:fs/promises");
+  const home = await mkdtemp(join(tmpdir(), "router-memory-v1-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const directory = join(home, "router-memory");
+  await mkdir(directory, { mode: 0o700 });
+  const file = join(directory, "router-memory.sqlite");
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(file, "", { mode: 0o600 });
+  const v1 = new DatabaseSync(file);
+  v1.exec(`
+    CREATE TABLE router_sessions (id TEXT PRIMARY KEY,title TEXT,project_id TEXT,scope TEXT,identity TEXT,created INTEGER,updated INTEGER,archived INTEGER) STRICT;
+    CREATE TABLE router_messages (sequence INTEGER PRIMARY KEY,request_id TEXT UNIQUE,dispatch_id TEXT UNIQUE,session_id TEXT,
+      digest TEXT,content TEXT,allow_execution INTEGER,answer TEXT,status TEXT,lease INTEGER,decision TEXT,hub_identity TEXT,
+      event_id INTEGER,run_id INTEGER,created INTEGER) STRICT;
+    INSERT INTO router_sessions VALUES ('old','旧会话','demo','scope','directory',1,2,NULL);
+    INSERT INTO router_messages VALUES (1,'old-request','dispatch','old','checksum','旧任务',1,'已处理','done',0,NULL,'hub',9,10,2);
+    PRAGMA user_version=1;
+  `);
+  v1.close();
+  const store = openRouterMemory(home);
+  assert.equal(store.session("old")?.policy, "chat");
+  assert.equal(store.turn("old-request")?.answer, "已处理");
+  assert.equal(store.turn("old-request")?.eventId, 9);
+  assert.equal(store.task("old-request")?.origin, "old-request");
+  assert.throws(() => store.saveAction("old-request", "follow", "follow_up", "补充", false), /智能执行/);
+  store.setPolicy("old", "smart");
+  const follow = store.saveAction("old-request", "follow", "follow_up", "补充", false);
+  assert.equal(store.saveAction("old-request", "follow", "follow_up", "补充", false).hubKey, follow.hubKey);
+  store.setPolicy("old", "chat");
+  store.setPolicy("old", "smart");
+  assert.equal(store.action("follow")?.status, "discarded");
+  assert.equal(store.startAction("follow"), false);
+  store.close();
+  const reopened = openRouterMemory(home);
+  assert.equal(reopened.actions("old-request").length, 1);
+  assert.equal(reopened.task("old-request")?.origin, "old-request");
+  assert.equal(reopened.turn("old-request")?.runId, 10);
+  reopened.close();
 });

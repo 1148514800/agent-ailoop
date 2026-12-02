@@ -23,7 +23,7 @@ export function taskProgress(chain: RouterChain) {
   const cards = chain.runs.flatMap(({ approvals }) => approvals);
   const waiting = cards.filter(({ state }) => state === "open");
   const unresolved = cards.some(({ answerEvent, runs }) => answerEvent !== null && !runs.length);
-  const leaf = chain.runs.filter(({ approvals }) => approvals.every(({ runs }) => !runs.length));
+  const leaf = chain.runs.filter(({ approvals, continuations }) => !continuations?.length && approvals.every(({ runs }) => !runs.length));
   // Only completed branches with no unfinished handoff can supply an overall result.
   const result = (status: TaskStatus, label: string, tone: string, finished = false) => ({ status, label, tone, finished, leaf, waiting });
   const followup = chain.runs.length > 1;
@@ -37,12 +37,14 @@ export function taskProgress(chain: RouterChain) {
   if (states.includes("claimed")) return result("claimed", followup ? "审批后继续执行" : "执行中", "blue");
   if (states.includes("retry")) return result("retry", "等待重试", "amber");
   if (states.includes("queued")) return result("queued", followup ? "审批已处理 · 等待后续任务" : "排队中", "neutral");
-  if (states.includes("failed")) return result("failed", "执行失败", "red", true);
+  const terminal = leaf.map(({ run }) => stageStatus(run));
+  if (chain.stopped) return result("cancelled", "已取消", "neutral", true);
+  if (terminal.includes("failed")) return result("failed", "执行失败", "red", true);
   if (leaf.some(({ run }) => run.state === "cancelled" && run.summary.startsWith("需人工核对：")))
     return result("review", "需人工核对", "amber");
-  if (states.includes("cancelled") || cards.some(({ state, answerEvent }) => state === "closed" && !answerEvent))
+  if (terminal.includes("cancelled") || leaf.some(({ approvals }) => approvals.some(({ state, answerEvent }) => state === "closed" && !answerEvent)))
     return result("cancelled", "已取消", "neutral", true);
-  if (states.every((state) => state === "done" || state === "nothing"))
-    return states.every((state) => state === "nothing") ? result("nothing", "无需处理", "green", true) : result("done", "已完成", "green", true);
+  if (terminal.length && terminal.every((state) => state === "done" || state === "nothing"))
+    return terminal.every((state) => state === "nothing") ? result("nothing", "无需处理", "green", true) : result("done", "已完成", "green", true);
   return result("unknown", "状态未知", "amber");
 }

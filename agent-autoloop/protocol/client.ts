@@ -37,12 +37,14 @@ export function hubClient(url: string, key: string) {
       running,
       capacity,
       providers,
+      continuations,
     }: {
       claim: string;
       wait: number;
       running: number[];
       capacity: boolean;
       providers?: boolean;
+      continuations?: boolean;
     }) {
       const query = {
         claim,
@@ -50,6 +52,7 @@ export function hubClient(url: string, key: string) {
         running: running.join(","),
         capacity: capacity ? "1" : "0",
         ...(providers && { providers: "1" }),
+        ...(continuations && { continuations: "1" }),
       };
       return call("GET", `/v1/work?${new URLSearchParams(query)}`, { timeout: wait + 30 });
     },

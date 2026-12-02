@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export async function fixture(home) {
+export async function fixture(home, { taskControls = false } = {}) {
   const original = resolve(process.env.AUTOLOOP_SOURCE ?? join(import.meta.dirname, "../agent-autoloop"));
   const rulesFile = join(home, "rules.json");
   const secondProject = join(home, "game-box");
@@ -21,7 +21,8 @@ export async function fixture(home) {
       "router-codex": { name: "项目 Codex", use: "codex", worker: "router-worker" },
       dsh: { name: "测试 DeepSeek Harness", use: "dsh", worker: "studio-mac" },
       claude: { name: "Claude Code", use: "claude", worker: "studio-mac" },
-      router: { name: "Router 测试 Agent", use: "command", worker: "router-worker", command: ["node", "--version"] },
+      router: { name: "Router 测试 Agent", worker: "router-worker",
+        ...(taskControls ? { use: "codex" } : { use: "command", command: ["node", "--version"] }) },
       runner: { name: "巡检脚本", use: "command", worker: "ops-runner", command: ["node", "-e", "process.exit(0)"] },
     },
     channels: { terminal: { name: "测试通道" }, feishu: { name: "飞书测试通道", answerers: ["fixture-user"] } },
@@ -77,7 +78,7 @@ export async function fixture(home) {
   }
   let serial = 0;
   const emit = (type, subject, summary) => call("/v1/events", "POST", local, { id: "test-" + (++serial), type, subject, summary });
-  const claim = (running = [], key = worker, capacity = 1) => call("/v1/work?" + new URLSearchParams({ claim: "work-" + (++serial), wait: "0", running: running.join(","), capacity: String(capacity) }), "GET", key);
+  const claim = (running = [], key = worker, capacity = 1, continuations = false) => call("/v1/work?" + new URLSearchParams({ claim: "work-" + (++serial), wait: "0", running: running.join(","), capacity: String(capacity), ...(continuations && { continuations: "1" }) }), "GET", key);
   const start = (job) => call(`/v1/runs/${job.run}/started`, "POST", job.token, { session: "fixture-session-" + job.run });
   const finish = (job, result) => call(`/v1/runs/${job.run}/result`, "POST", job.token, result);
   const state = () => call("/v1/state");
@@ -143,5 +144,5 @@ export async function fixture(home) {
     return job;
   }
   return { url, emit, claim, finish, state, close, disconnect, running, exhaustRouter, asFeishu, cancel, claimRetry,
-    claimRouter: () => claim([], routerWorker) };
+    claimRouter: (continuations = false) => claim([], routerWorker, 1, continuations) };
 }

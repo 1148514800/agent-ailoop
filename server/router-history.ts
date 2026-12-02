@@ -3,6 +3,7 @@ import type { RouterApproval, RouterChain, RouterHistory } from "../shared/route
 import type { Fact, FactRow, Run } from "../shared/types.ts";
 import type { Rules } from "../agent-autoloop/kernel/rules.ts";
 import { executionConfig } from "./router-profiles.ts";
+import { CONTROL_SOURCE, CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { projectScopeOf } from "./router-rule-config.ts";
 
 const text = (value: unknown) => typeof value === "string" ? value : "";
@@ -82,11 +83,13 @@ export async function routerChain(root: RouterHistory, rootFacts: Fact[], read: 
     const runs = new Map<number, FactRow>();
     const cards = new Map<number, FactRow>();
     const links = new Map<string, FactRow>();
+    const controls = new Map<number, FactRow>();
     for (const { changes } of [...facts.values()].sort((a, b) => a.seq - b.seq)) {
       for (const { table, key, row } of changes) {
         if (table === "runs") { if (row) runs.set(Number(key), row); else runs.delete(Number(key)); }
         if (table === "cards") { if (row) cards.set(Number(key), row); else cards.delete(Number(key)); }
         if (table === "run_events") { if (row) links.set(key, row); else links.delete(key); }
+        if (table === "events" && row?.source === CONTROL_SOURCE && positive(row.id)) controls.set(row.id, row);
       }
     }
     const stages: RouterChain["runs"] = [];
@@ -120,15 +123,26 @@ export async function routerChain(root: RouterHistory, rootFacts: Fact[], read: 
         if ((state === "done" || state === "decided") && !answerEvent) incomplete = true;
         approvals.push({ id: cardId, title: text(card.title), state, answerEvent, runs: [...next].sort((a, b) => a - b), ...(unverified && { unverified }) });
       }
-      stages.push({ run: runFromRow(id, row, id === rootId ? root.run.events : []), approvals });
+      const continuations = [...links.values()].flatMap((link) => {
+        const event = controls.get(Number(link.event_id));
+        if (!event || ![CONTINUATION_EVENT, RESTART_EVENT].includes(text(event.type)) || event.link !== "run:" + id ||
+            event.subject !== row.lane || !positive(link.run_id) || link.run_id <= id) return [];
+        const child = link.run_id;
+        candidates.add(child);
+        if (runs.has(child) && readable.has(child)) todo.push(child);
+        else incomplete = true;
+        return [child];
+      });
+      stages.push({ run: runFromRow(id, row, id === rootId ? root.run.events : []), approvals, ...(continuations.length && { continuations }) });
     }
-    return { candidates, incomplete, runs: stages.sort((a, b) => a.run.id - b.run.id) };
+    const latest = [...controls.values()].filter(({ subject }) => subject === runs.get(rootId)?.lane).at(-1);
+    return { candidates, incomplete, stopped: latest?.type === STOP_EVENT, runs: stages.sort((a, b) => a.run.id - b.run.id) };
   }
 
   for (;;) {
-    const { candidates, incomplete, runs } = relationships();
+    const { candidates, incomplete, stopped, runs } = relationships();
     const next = [...candidates].filter((id) => !checked.has(id));
-    if (!next.length) return { incomplete, runs };
+    if (!next.length) return { incomplete, runs, stopped };
     const batch = next.slice(0, Math.min(4, 32 - checked.size));
     if (!batch.length) { limited = true; return { incomplete: true, runs }; }
     await Promise.all(batch.map(async (id) => {

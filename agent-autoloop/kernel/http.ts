@@ -3,7 +3,7 @@ import { cardPage, PAGE_HEADERS, wordsPage } from "./card-page.ts";
 import { whose, type Environment } from "./credentials.ts";
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import { iso, rows, type Row, type View } from "./evolve.ts";
-import { agentsOf, cancels, cardView, configuration, eventOutcome } from "./query.ts";
+import { agentsOf, cancels, cardView, configuration, controlReceipt, eventOutcome } from "./query.ts";
 import { eventRule, ruleOf } from "./rules.ts";
 import { rulesRevision } from "../protocol/rules.ts";
 import { isAsk } from "../protocol/validate.ts";
@@ -168,10 +168,11 @@ async function work(call: Call) {
   act(call, "heartbeat", worker, running.map(Number));
   const until = waitUntil(call);
   const providers = url.searchParams.get("providers") === "1";
+  const continuations = url.searchParams.get("continuations") === "1";
   for (;;) {
     if (!whose(services.view(), "worker", token)) throw new AuthError("密钥已失效");
     const wantsWork = !request.signal.aborted && url.searchParams.get("capacity") !== "0";
-    const job = wantsWork ? act(call, "claimNext", worker, claim, providers) : null;
+    const job = wantsWork ? act(call, "claimNext", worker, claim, providers, continuations) : null;
     const cancel = cancels(services.view(), worker);
     if (job || cancel.length || services.now() >= until || request.signal.aborted) return json({ job, cancel });
     await services.wait(until, request.signal);
@@ -334,11 +335,36 @@ async function route(call: Call): Promise<Response> {
   }
   if (method === "POST" && path === "/v1/tell") return tell(call);
   if (method === "GET" && path === "/v1/work") return work(call);
-  const [, runPart, action] = /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why|report)$/.exec(path) ?? [];
+  const [, runPart, action] =
+    /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why|report|control)$/.exec(path) ?? [];
   const runId = Number(runPart);
   if (method === "GET" && action === "why") {
     requireKey(call, "owner");
     return json(services.why(runId));
+  }
+  if (action === "control") {
+    requireKey(call, "owner");
+    if (method === "POST") {
+      const body = await readJson(request);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new InputError("需要任务操作对象");
+      return json(act(call, "controlRun", runId, body));
+    }
+    if (method === "GET") {
+      const key = call.url.searchParams.get("key") ?? "";
+      const anchor = Number(call.url.searchParams.get("anchor"));
+      const anchorKey = call.url.searchParams.get("anchorKey") ?? "";
+      if (
+        !/^[a-z0-9-]{1,80}$/.test(key) ||
+        !Number.isSafeInteger(anchor) ||
+        anchor < 1 ||
+        !anchorKey ||
+        anchorKey.length > 200
+      )
+        throw new InputError("操作编号无效");
+      const receipt = controlReceipt(call.view, runId, anchor, anchorKey, key);
+      if (!receipt) throw new NotFound("没有这个操作");
+      return json(receipt);
+    }
   }
   if (method === "POST" && action === "cancel") return ownerAct(call, "cancel", runId);
   if (method === "POST" && action === "report") {

@@ -380,7 +380,7 @@ export function createWorker({
     try {
       writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
       const adapter = await adapterFor(job.agent.use);
-      if (adapter.retryManually) entry.retryManually = true;
+      if (adapter.retryManually || job.continuation) entry.retryManually = true;
       entry.prompt = promptFor(job, path.join(dir, "context.json"));
       save(entry);
       await launch(entry, adapter, entry.prompt);
@@ -448,6 +448,9 @@ export function createWorker({
     const usage = entry.usage && { usage: entry.usage };
     const known = session && { session };
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
+    if (entry.job.continuation === "resume" && code === 0 && !seen.error && seen.session !== entry.job.session) {
+      return endWith(entry, { outcome: "failed", error: "无法验证恢复的是原会话。", ...usage });
+    }
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
       const error = `超过 ${minutes} 分钟还没结束，已停止`;
@@ -482,7 +485,7 @@ export function createWorker({
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
     if (!problem) return endWith(entry, result);
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
-    if (entry.repairs < REPAIRS && seen.session) {
+    if (!entry.job.continuation && entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
       entry.repairs += 1;
       entry.resume = seen.session;
@@ -662,6 +665,7 @@ export function createWorker({
         running: held.map((entry) => entry.run),
         capacity: held.length < capacity,
         providers: true,
+        continuations: true,
       });
       for (const id of answer?.cancel ?? []) {
         const entry = held.find((entry) => entry.run === id);

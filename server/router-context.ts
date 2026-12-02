@@ -21,13 +21,18 @@ export const mentionedRuns = (message: string) =>
   [...new Set(Array.from(message.matchAll(/(?:Run\s*#?\s*|任务\s*#|轮次\s*#)([1-9]\d*)/gi), ([, id]) => Number(id)))]
     .filter(Number.isSafeInteger).slice(0, 5);
 
-export function relevantTasks(message: string, rows: StoredTurn[]) {
+export const mentionedTasks = (message: string) =>
+  [...new Set(Array.from(message.matchAll(/(?:^|[^a-z0-9])T([1-9]\d*)(?![a-z0-9])/gi), ([, id]) => Number(id)))]
+    .filter(Number.isSafeInteger).slice(0, 5);
+
+export function relevantTasks(message: string, rows: StoredTurn[], maximum = 5) {
   const words = terms(message);
-  const mentioned = new Set(mentionedRuns(message));
+  const runs = new Set(mentionedRuns(message));
+  const tasks = new Set(mentionedTasks(message));
   return rows.map((turn, index) => ({
-    turn, index, relevance: (mentioned.has(turn.runId ?? -1) ? 100 : 0) +
+    turn, index, relevance: (tasks.has(turn.sequence) || runs.has(turn.runId ?? -1) ? 100 : 0) +
       words.filter((word) => turn.content.toLowerCase().includes(word)).length,
-  })).sort((a, b) => b.relevance - a.relevance || a.index - b.index).slice(0, 5).map(({ turn }) => turn);
+  })).sort((a, b) => b.relevance - a.relevance || a.index - b.index).slice(0, maximum).map(({ turn }) => turn);
 }
 
 export function buildRouterContext(options: {
@@ -40,13 +45,19 @@ export function buildRouterContext(options: {
   const configured = Number(override ?? process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS ?? 9_000);
   const budget = Number.isFinite(configured) ? Math.max(1000, Math.min(24_000, Math.floor(configured))) : 9000;
   const messages: { role: "user" | "assistant"; content: string }[] = [];
-  const tasks: { taskRef: string; run: number | null; state: string; request: string; summary: string }[] = [];
+  const tasks: object[] = [];
   const refs: string[] = [];
-  const serialize = () => JSON.stringify({ messages, tasks });
+  const serialize = () => JSON.stringify({ policy: options.allowExecution ? "smart" : "chat", messages, tasks });
   for (const { turn, task } of options.tasks) {
     const taskRef = "T" + turn.sequence;
     tasks.push({ taskRef, run: turn.runId, state: task?.status ?? "无法核对",
-      request: clean(turn.content, 280), summary: clean(task?.summary ?? "", 380) });
+      request: clean(turn.content, 280), summary: clean(task?.summary ?? "", 380),
+      approvals: task?.approvals.slice(0, 3).map(({ title }) => clean(title, 80)),
+      actions: task?.control?.actions.slice(0, 3).map(({ kind, instruction, status }) =>
+        ({ kind, instruction: clean(instruction, 180), status })),
+      available: task?.control && [task.control.canFollowUp && "follow_up", task.control.canResume && "resume_task",
+        task.control.canStop && "cancel_task"].filter(Boolean),
+    });
     if (serialize().length > budget) { tasks.pop(); break; }
     refs.push(taskRef);
   }

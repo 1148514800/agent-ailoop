@@ -336,6 +336,17 @@ POST /v1/runs/12/cancel     {}
 
 `GET /healthz` 不带密钥，返回 `{ "ok": true, "commit": "<中台运行的版本>" }`；`doctor`、服务状态和一致性检查都用它判断中台是否在线。
 
+### 停止事项或继续原会话
+
+本人可用 `POST /v1/runs/:root/control` 对带独立事项标识的轮次操作。请求附上原轮次的事件编号 `anchor` 和事件键 `anchorKey`，以及稳定操作编号 `key`。
+
+- `kind: "stop"` 核对归属后停止该事项的排队和执行轮次，关闭未答审批及取消后续计时。已跑出的结果保留。正在执行的进程仍由 Worker 停止，最终状态由回执确认。
+- `kind: "resume"` 另带 `from`、`session`、`revision` 和 `instruction`。Hub 核对最近一轮、原会话、最新规则及未结束工作，生成独立轮次，沿用原执行配置。
+- `kind: "fresh"` 同样需要以上字段，`session` 必须为 `null`。调用者负责在提交新会话之前取得本人的明确确认。
+- `GET /v1/runs/:root/control?anchor=…&anchorKey=…&key=…` 核对同一操作，回复 `{ event, run, type }`。停止操作的 `run` 为 `null`。
+
+只有带 `continuations=1` 领取任务的 Worker 会获得这些新建轮次。Job 的可选 `continuation` 字段为 `resume` 或 `fresh`。恢复原会话失败后回报需人工核对。其他来源事件和 Worker 保持原接口。
+
 ### 暂停、恢复、补跑、立即运行
 
 ```

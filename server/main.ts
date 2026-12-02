@@ -79,6 +79,7 @@ server.on("error", (error: NodeJS.ErrnoException) => {
 });
 server.listen(port, "127.0.0.1", () => {
   feishu.start();
+  routerMemory.start();
   console.log("本地控制台 http://127.0.0.1:" + (server.address() as AddressInfo).port);
 });
 

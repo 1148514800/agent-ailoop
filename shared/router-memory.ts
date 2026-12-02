@@ -1,7 +1,9 @@
+import type { ExecutionPolicy, RouterTaskAction, TaskControls } from "./router-controls.ts";
 import type { TaskStatus } from "./router-progress.ts";
 
 export type RouterConversation = {
   id: string; title: string; projectId: string | null; projectScope: string | null;
+  policy: ExecutionPolicy;
   created: number; updated: number; archived: number | null;
 };
 
@@ -9,6 +11,7 @@ export type RouterTurnStatus = "thinking" | "ready" | "checking" | "unknown" | "
 
 export type RouterTurn = {
   sequence: number; requestId: string; content: string; allowExecution: boolean; answer: string | null;
+  action?: RouterTaskAction;
   status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;
 };
 
@@ -16,5 +19,6 @@ export type RouterConversationPage = { conversation: RouterConversation; turns: 
 
 export type RouterTaskMemory = {
   eventId: number; runId: number | null; status: TaskStatus; summary: string; detail?: string;
+  control?: TaskControls;
   approvals: { id: number; title: string }[];
 };

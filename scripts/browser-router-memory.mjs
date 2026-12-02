@@ -23,7 +23,9 @@ const model = createServer(async (req, res) => {
   const data = JSON.parse(messages[1].content.split("\n").slice(1).join("\n"));
   calls.push({ input, data });
   if (input === "等待模型") await hold;
-  const result = input === "查询任务报告" ? { action: "query_task", task_ref: data.tasks[0].taskRef }
+  const result = input === "补进报告的目录说明" ? { action: "follow_up", task_ref: data.tasks[0].taskRef, instruction: "请在报告里附上项目目录结构。" }
+    : input === "把那个停掉" ? { action: "clarify", answer: "请明确要停止哪个任务。" }
+    : input === "查询任务报告" ? { action: "query_task", task_ref: data.tasks[0].taskRef }
     : input.includes("发起") ? { action: "execute", needs_plan: false, answer: "", requirements: { type: "general", tools: [], complexity: "simple" },
       ...(input === "发起依赖上文的任务" && { task: "只读复核测试项目 README.md，并报告项目代号。" }) }
     : { action: "reply", needs_plan: false, answer: input === "记得代号吗？" && data.messages.some(({ content }) => content.includes("琥珀星"))
@@ -57,7 +59,7 @@ async function start(port = 0) {
 }
 
 try {
-  hub = await fixture(home);
+  hub = await fixture(home, { taskControls: true });
   await new Promise((resolve) => model.listen(0, "127.0.0.1", resolve));
   const base = await start();
   browser = await chromium.launch(process.env.AUTOLOOP_BROWSER_CHANNEL ? { channel: process.env.AUTOLOOP_BROWSER_CHANNEL } : {});
@@ -65,9 +67,17 @@ try {
   await page.addInitScript(() => localStorage.setItem("autoloop-guide-dismissed", "true"));
   await page.goto(base);
   const panel = page.getByRole("region", { name: "持续会话工作台" });
+  const setPolicy = async (value) => {
+    const select = panel.getByLabel("执行策略");
+    if (await select.inputValue() === value) return;
+    const update = page.waitForResponse((response) => response.request().method() === "POST" && response.request().postDataJSON()?.policy === value);
+    await select.selectOption(value);
+    assert.ok((await update).ok());
+    await page.waitForFunction((policy) => document.querySelector('[aria-label="执行策略"]')?.value === policy, value);
+  };
   const send = async (message, permit = false) => {
     await panel.getByRole("textbox", { name: "会话消息" }).fill(message);
-    if (permit) await panel.getByLabel("允许本条消息发起新的项目任务").check();
+    if (permit) await setPolicy("smart");
     const accepted = page.waitForResponse((response) => response.url().endsWith("/messages"));
     await panel.getByRole("button", { name: "发送消息" }).click();
     const response = await accepted;
@@ -86,7 +96,7 @@ try {
   await page.reload();
   await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
   const forbidden = await send("发起任务但未授权");
-  assert.match(forbidden.turn.answer, /明确勾选/);
+  assert.match(forbidden.turn.answer, /智能执行/);
   const execution = await send("发起隔离工程只读检查", true);
   assert.ok(execution.turn.runId);
   const job = (await hub.claimRouter()).job;
@@ -100,16 +110,8 @@ try {
   await card.getByText("检查报告：v050-browser-sentinel", { exact: true }).waitFor();
   await send("查询任务报告");
   await panel.getByText("检查报告：v050-browser-sentinel", { exact: true }).last().waitFor();
-  if (output && process.argv.includes("--screenshots")) {
-    await mkdir(output, { recursive: true });
-    await page.setViewportSize({ width: 1360, height: 1640 });
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.screenshot({ path: join(output, "v0.5.0-conversation-task.png"), fullPage: true });
-    await page.setViewportSize({ width: 1360, height: 960 });
-  }
-
   const csrf = (await (await page.request.get(base + "/api/session")).json()).csrf;
-  const headers = { origin: base, "x-console-csrf": csrf };
+  let headers = { origin: base, "x-console-csrf": csrf };
   const request = (url, data) => page.request.post(url, { data, headers });
   const count = calls.length;
   assert.equal((await (await request(execution.url, execution.draft)).json()).runId, job.run);
@@ -127,7 +129,83 @@ try {
   await send("发起第二个隔离任务", true);
   const second = (await hub.claimRouter()).job;
   assert.ok(second && second.run !== job.run);
-  await hub.finish(second, { outcome: "done", summary: "第二项完成" });
+  const secondCard = panel.getByRole("region", { name: "Agent 任务" }).filter({ hasText: "Run #" + second.run });
+  const pending = await send("补进报告的目录说明");
+  assert.equal(pending.turn.action?.kind, "follow_up");
+  const actionMessage = panel.locator("article").filter({ hasText: "补进报告的目录说明" });
+  await actionMessage.getByRole("button", { name: "确认操作" }).click();
+  await secondCard.getByText("补充要求 · 等待交付", { exact: true }).waitFor();
+  assert.equal((await hub.claimRouter(true)).job, null);
+  await secondCard.getByRole("button", { name: "补充要求", exact: true }).click();
+  await secondCard.getByRole("textbox", { name: "补充要求" }).fill("补充第二条：列出测试入口。");
+  await secondCard.getByRole("button", { name: "提交", exact: true }).click();
+  await secondCard.getByText("补充第二条：列出测试入口。", { exact: true }).waitFor();
+  await page.reload();
+  await secondCard.getByText("补充第二条：列出测试入口。", { exact: true }).waitFor();
+  await stop();
+  await start(Number(new URL(base).port));
+  await page.reload();
+  await secondCard.getByText("补充第二条：列出测试入口。", { exact: true }).waitFor();
+  headers = { origin: base, "x-console-csrf": (await (await page.request.get(base + "/api/session")).json()).csrf };
+
+  async function nextContinuation() {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const { job } = await hub.claimRouter(true);
+      if (job) return job;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.fail("No continuation was delivered");
+  }
+
+  await hub.finish(second, { outcome: "done", summary: "第二项完成", session: "browser-fixture-native" });
+  const follow = await nextContinuation();
+  assert.equal(follow.continuation, "resume");
+  assert.equal(follow.session, "browser-fixture-native");
+  assert.equal(follow.context.events[0].detail, "请在报告里附上项目目录结构。");
+  await secondCard.getByText("执行中", { exact: true }).waitFor();
+  await hub.finish(follow, { outcome: "done", summary: "已添加目录结构", session: follow.session });
+  const next = await nextContinuation();
+  assert.equal(next.session, follow.session);
+  assert.equal(next.context.events[0].detail, "补充第二条：列出测试入口。");
+  await secondCard.getByText("执行中", { exact: true }).waitFor();
+  const noGuess = await send("把那个停掉");
+  assert.match(noGuess.turn.answer, /明确/);
+  assert.equal(noGuess.turn.action, undefined);
+  await secondCard.getByRole("button", { name: "补充要求", exact: true }).click();
+  await secondCard.getByRole("textbox", { name: "补充要求" }).fill("停止后必须撤回此项。");
+  await secondCard.getByRole("button", { name: "提交", exact: true }).click();
+  await secondCard.getByText("停止后必须撤回此项。", { exact: true }).waitFor();
+  await secondCard.getByRole("button", { name: "停止任务", exact: true }).click();
+  await secondCard.getByRole("button", { name: "确认停止", exact: true }).click();
+  await secondCard.getByText("正在停止", { exact: true }).waitFor();
+  await hub.finish(next, { outcome: "cancelled", summary: "已停止", session: next.session });
+  await secondCard.getByRole("status").getByText("已停止", { exact: true }).waitFor();
+  await secondCard.getByText("补充要求 · 已撤回", { exact: true }).waitFor();
+  assert.equal((await hub.claimRouter(true)).job, null);
+  await card.getByText("已完成", { exact: true }).waitFor();
+  const stoppedInfo = await (await page.request.get(base + "/api/router/conversations/" +
+    new URL(original).hash.split("conversation=")[1] + "/tasks/" + execution.draft.requestId)).json();
+  assert.equal(stoppedInfo.status, "done");
+  await secondCard.getByRole("button", { name: "继续任务", exact: true }).click();
+  await secondCard.getByRole("textbox", { name: "继续任务" }).fill("明确授权继续这个任务。");
+  await secondCard.getByRole("button", { name: "提交", exact: true }).click();
+  const recovery = await nextContinuation();
+  assert.equal(recovery.continuation, "resume");
+  await hub.finish(recovery, { outcome: "cancelled", summary: "需人工核对：找不到原生会话。" });
+  await secondCard.getByRole("status").getByText("需人工核对", { exact: true }).waitFor();
+  await secondCard.getByRole("button", { name: "从历史重新开始", exact: true }).click();
+  await secondCard.getByRole("textbox", { name: "从历史重新开始" }).fill("仅根据核对过的报告重新检查。");
+  await secondCard.getByRole("button", { name: "提交", exact: true }).click();
+  const fresh = await nextContinuation();
+  assert.equal(fresh.session, null);
+  assert.equal(fresh.continuation, "fresh");
+  assert.match(fresh.context.events[0].detail, /用户已确认从历史重新开始/);
+  await hub.finish(fresh, { outcome: "done", summary: "新的会话完成", session: "fixture-fresh" });
+  await secondCard.getByRole("status").getByText("已完成", { exact: true }).waitFor();
+  if (process.argv.includes("--screenshots")) {
+    await mkdir(output, { recursive: true });
+    await secondCard.screenshot({ path: join(output, "v0.5.1-task-control.png") });
+  }
 
   let lostPayload;
   let lostResult;
@@ -138,7 +216,6 @@ try {
     await route.abort();
   }, { times: 1 });
   await panel.getByRole("textbox", { name: "会话消息" }).fill("发起响应丢失验收任务");
-  await panel.getByLabel("允许本条消息发起新的项目任务").check();
   await panel.getByRole("button", { name: "发送消息" }).click();
   await panel.getByRole("button", { name: "重试发送" }).waitFor();
   assert.ok(lostResult.runId);

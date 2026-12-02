@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterProject } from "../shared/router.ts";
 import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
 import { api, messageOf } from "./data.ts";
@@ -7,7 +8,7 @@ import { TaskMarkdown } from "./task-markdown.tsx";
 
 const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
-type Draft = { requestId: string; content: string; allowExecution: boolean };
+type Draft = { requestId: string; content: string };
 
 export function useConversations(csrf: string, enabled: boolean) {
   const [items, setItems] = useState<RouterConversation[]>([]);
@@ -53,9 +54,40 @@ export function ConversationSidebar({ list, active, projects, open }: {
   </section>;
 }
 
-function TaskCard({ turn, root, csrf, revision }: { turn: RouterTurn; root: string; csrf: string; revision: number }) {
+const actionTitle: Record<TaskActionKind, string> = {
+  follow_up: "补充要求", resume_task: "继续任务", cancel_task: "停止任务", restart_task: "从历史重新开始",
+};
+const actionStatus: Record<RouterTaskAction["status"], string> = {
+  confirm: "等待确认", queued: "等待交付", posting: "正在提交", unknown: "结果待核对",
+  accepted: "中台已接收", blocked: "操作未提交", discarded: "已撤回",
+};
+
+function ActionSummary({ entry, review, canApprove }: {
+  entry: RouterTaskAction; review(approved?: boolean): void; canApprove: boolean;
+}) {
+  return <div className="conversation-control-item">
+    <span>{actionTitle[entry.kind]} · {actionStatus[entry.status]}{entry.runId && " · Run #" + entry.runId}</span>
+    {entry.instruction && <p>{entry.instruction}</p>}
+    {entry.message && <small>{entry.message}</small>}
+    {entry.status === "confirm" && canApprove && <div className="conversation-control-buttons">
+      <button type="button" onClick={() => review(true)}>确认操作</button>
+      <button type="button" onClick={() => review(false)}>撤回操作</button>
+    </div>}
+    {entry.status === "unknown" && <button type="button" onClick={() => review()}>核对操作</button>}
+  </div>;
+}
+
+function TaskCard({ turn, root, csrf, revision, policy }: {
+  turn: RouterTurn; root: string; csrf: string; revision: number; policy: ExecutionPolicy;
+}) {
   const [task, setTask] = useState<RouterTaskMemory | null>();
   const [detail, setDetail] = useState(false);
+  const [controlRevision, refresh] = useState(0);
+  const [control, setControl] = useState<TaskActionKind | null>(null);
+  const [instruction, setInstruction] = useState("");
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+  const [request, setRequest] = useState<string | null>(null);
   useEffect(() => {
     const stop = new AbortController();
     const url = root + "/tasks/" + turn.requestId + (detail ? "?detail=1" : "");
@@ -63,16 +95,66 @@ function TaskCard({ turn, root, csrf, revision }: { turn: RouterTurn; root: stri
       if (!stop.signal.aborted) setTask(null);
     });
     return () => stop.abort();
-  }, [csrf, root, turn.requestId, detail, revision]);
+  }, [csrf, root, turn.requestId, detail, revision, controlRevision, policy]);
+  const pending = task?.control?.actions.some(({ status }) => ["queued", "posting", "unknown"].includes(status));
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setInterval(() => refresh((old) => old + 1), 3500);
+    return () => clearInterval(timer);
+  }, [pending]);
+  const access = task?.control;
+
+  async function update(path: string, body: object, sent = false) {
+    if (sending) return;
+    setSending(true);
+    setError("");
+    try {
+      await api(root + path, { csrf, body });
+      if (sent) { setControl(null); setInstruction(""); setRequest(null); }
+      refresh((old) => old + 1);
+    } catch (failure) { setError(messageOf(failure)); }
+    finally { setSending(false); }
+  }
   return <section className="conversation-task" aria-label="Agent 任务">
     <strong>{task?.runId ? "Run #" + task.runId : "任务事件 #" + turn.eventId}</strong>
+    {access && <small>{access.ref} · {access.title}{access.assistant && " · " + access.assistant}
+      {access.stage && access.stage !== task?.runId && " · 当前阶段 #" + access.stage}</small>}
     <span role="status">{task === undefined ? "正在核对" : task === null ? "暂时无法核对" : taskLabels[task.status]}</span>
     {task?.summary && <TaskMarkdown value={task.summary} />}
     {task?.approvals.length ? <a href="#approvals">查看待确认事项</a> : null}
     {task?.runId && <a href={"#router/" + task.runId}>打开任务详情</a>}
     {task && <button type="button" onClick={() => setDetail(!detail)}>{detail ? "收起详细结果" : "展开详细结果"}</button>}
     {detail && task && (task.detail ? <TaskMarkdown value={task.detail} /> : <p>暂无可核对的详细结果。</p>)}
+    {access && policy === "smart" && !control && <div className="conversation-control-buttons">
+      {taskActionKindsFor(access).map((kind) => <button type="button" key={kind} onClick={() => {
+        setControl(kind); setInstruction(""); setRequest(crypto.randomUUID()); setError("");
+      }}>{actionTitle[kind]}</button>)}
+    </div>}
+    {control && access && policy === "smart" && <form className="conversation-control-form" onSubmit={(event) => {
+      event.preventDefault();
+      void update("/tasks/" + access.id + "/actions", { kind: control, requestId: request, instruction: instruction.trim() }, true);
+    }}>
+      {control === "cancel_task" ? <p>停止 {access.ref}。已完成的修改会保留。</p> :
+        <textarea aria-label={actionTitle[control]} placeholder="输入后续要求…" value={instruction} maxLength={4000}
+          onChange={(event) => setInstruction(event.target.value)} disabled={sending} />}
+      <div className="conversation-control-buttons"><button disabled={sending ||
+        ((control === "restart_task" || control === "follow_up") && !instruction.trim())}>
+        {control === "cancel_task" ? "确认停止" : "提交"}</button>
+        <button type="button" disabled={sending} onClick={() => setControl(null)}>返回</button></div>
+    </form>}
+    {error && <p role="alert">{error}</p>}
+    {access?.actions.map((entry) => <ActionSummary key={entry.requestId} entry={entry}
+      canApprove={policy === "smart"} review={(approve) => void update("/actions/" + entry.requestId, { approve })} />)}
   </section>;
+}
+
+function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): TaskActionKind[] {
+  const actions: TaskActionKind[] = [];
+  if (access.canFollowUp) actions.push("follow_up");
+  if (access.canResume) actions.push("resume_task");
+  if (access.canStop) actions.push("cancel_task");
+  if (access.canRestart) actions.push("restart_task");
+  return actions;
 }
 
 export function ConversationPanel({ csrf, id, projects, selected, revision, open, changed }: {
@@ -82,7 +164,7 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
   const [page, setPage] = useState<RouterConversationPage | null>(null);
   const [target, setTarget] = useState(projects.some(({ id, scope, error }) => id === selected && scope && !error) ? selected : "");
   const [message, setMessage] = useState("");
-  const [permit, setPermit] = useState(false);
+  const [policy, setPolicy] = useState<ExecutionPolicy>("chat");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [title, setTitle] = useState<string | null>(null);
@@ -111,12 +193,12 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
   }
 
   function send(again?: Draft) {
-    const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(), allowExecution: permit };
+    const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim() };
     if (!next.content) return;
     setDraft(next);
     void action(async () => {
       const record = id ? null : await api<RouterConversation>(path, { csrf, body: {
-        projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null,
+        projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat",
       } });
       const sessionId = record?.id ?? id;
       if (!sessionId) return;
@@ -124,13 +206,12 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
       finally { if (record) open(record.id); }
       setDraft(null);
       setMessage("");
-      setPermit(false);
       setRecheck((value) => value + 1);
       changed();
     });
   }
 
-  function edit(body: { title: string } | { archived: boolean }) {
+  function edit(body: { title: string } | { archived: boolean } | { policy: ExecutionPolicy }) {
     void action(async () => {
       await api(root, { csrf, body });
       setTitle(null);
@@ -159,9 +240,17 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
         <button type="button" disabled={busy} onClick={() => edit({ archived: conversation.archived === null })}>
           {conversation.archived === null ? "归档会话" : "恢复会话"}
         </button>
-      </> : !id && <label>会话项目 <select value={target} onChange={(event) => { setTarget(event.target.value); setPermit(false); }}>
+      </> : !id && <label>会话项目 <select value={target} onChange={(event) => { setTarget(event.target.value); setPolicy("chat"); }}>
         <option value="">普通聊天（不绑定项目）</option>
         {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+      </select></label>}
+      {(!id || conversation) && <label>执行策略 <select aria-label="执行策略" value={conversation?.policy ?? policy}
+        disabled={conversation?.archived != null || (!currentProject && (conversation?.policy ?? policy) === "chat")}
+        onChange={(event) => {
+          const next = event.target.value as ExecutionPolicy;
+          if (conversation) edit({ policy: next }); else setPolicy(next);
+        }}>
+        <option value="chat">仅聊天</option><option value="smart">智能执行</option>
       </select></label>}
     </header>
     {error && <p role="alert">{error}</p>}
@@ -174,7 +263,13 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
       {page?.turns.map((turn) => <article key={turn.requestId} className="conversation-turn">
         <div className="conversation-user"><small>你</small><p>{turn.content}</p></div>
         {turn.answer && <div className="conversation-answer"><small>Router</small><TaskMarkdown value={turn.answer} /></div>}
-        {turn.eventId !== null && <TaskCard turn={turn} root={root} csrf={csrf} revision={revision} />}
+        {turn.eventId !== null && <TaskCard turn={turn} root={root} csrf={csrf} revision={revision + recheck}
+          policy={conversation?.archived === null ? conversation.policy : "chat"} />}
+        {turn.action && <ActionSummary entry={turn.action} canApprove={conversation?.policy === "smart" && conversation.archived === null}
+          review={(approve) => void action(async () => {
+            await api(root + "/actions/" + turn.action!.requestId, { csrf, body: { approve } });
+            setRecheck((value) => value + 1);
+          })} />}
         {turn.status === "thinking" && <p role="status">正在处理消息</p>}
         {["ready", "checking", "unknown", "blocked", "cancelled"].includes(turn.status) && <button type="button" disabled={busy}
           onClick={() => void action(async () => {
@@ -182,13 +277,13 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
             setRecheck((value) => value + 1);
           })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : turn.status === "blocked" || turn.status === "cancelled" ? "重试原派发" : "核对原任务"}</button>}
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
-          onClick={() => send({ requestId: turn.requestId, content: turn.content, allowExecution: turn.allowExecution })}>重试原消息</button>}
+          onClick={() => send({ requestId: turn.requestId, content: turn.content })}>重试原消息</button>}
       </article>)}
     </div>
     {(!id || conversation?.archived === null) && <form className="conversation-compose" onSubmit={(event) => { event.preventDefault(); send(); }}>
       <textarea aria-label="会话消息" placeholder="输入下一条消息…" maxLength={4000} value={message} disabled={busy || !!draft}
         onChange={(event) => setMessage(event.target.value)} />
-      <label><input type="checkbox" checked={permit} disabled={!currentProject || busy || !!draft} onChange={(event) => setPermit(event.target.checked)} /> 允许本条消息发起新的项目任务</label>
+
       <button type="submit" disabled={busy || pending || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : "发送消息"}</button>
     </form>}
   </section>;

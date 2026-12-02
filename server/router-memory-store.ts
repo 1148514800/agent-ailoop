@@ -4,12 +4,21 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { privateDirectory } from "../agent-autoloop/host/files.ts";
 import type { RouterConversation, RouterTurn } from "../shared/router-memory.ts";
+import type { ExecutionPolicy, RouterTaskAction, TaskActionKind, TaskActionStatus } from "../shared/router-controls.ts";
 import { RouterError } from "./router.ts";
 
-type Session = RouterConversation & { directoryIdentity: string | null };
-export type StoredTurn = Omit<RouterTurn, "allowExecution"> & { sessionId: string; dispatchId: string; digest: string; allowExecution: number;
+export type MemorySession = RouterConversation & { directoryIdentity: string | null; policyRevision: number };
+type Session = MemorySession;
+export type StoredTask = { id: string; sessionId: string; origin: string; stopped: number };
+export type StoredAction = RouterTaskAction & {
+  hubKey: string; eventId: number | null; policyRevision: number; order: number; approved: number;
+};
+const taskColumns = "id, session_id AS sessionId, origin, stopped";
+const actionColumns = `sequence AS "order",request_id AS requestId,task_id AS taskId,kind,instruction,status,message,
+  run_id AS runId,hub_key AS hubKey,event_id AS eventId,policy_revision AS policyRevision,approved`;
+export type StoredTurn = Omit<RouterTurn, "allowExecution" | "action"> & { sessionId: string; dispatchId: string; digest: string; allowExecution: number;
   lease: number; decision: string | null; hubIdentity: string | null };
-const sessions = `id,title,project_id AS projectId,scope AS projectScope,identity AS directoryIdentity,created,updated,archived`;
+const sessions = `id,title,project_id AS projectId,scope AS projectScope,identity AS directoryIdentity,created,updated,archived,policy,policy_revision AS policyRevision`;
 const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch_id AS dispatchId,digest,content,allow_execution AS allowExecution,
   answer,status,lease,decision,hub_identity AS hubIdentity,event_id AS eventId,run_id AS runId,created`;
 
@@ -44,9 +53,9 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 1) return;
-      if (version !== 0) throw new Error("Unsupported Router memory version");
-      db.exec(`
+      if (version === 2) return;
+      if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
+      if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
           id TEXT PRIMARY KEY, title TEXT NOT NULL, project_id TEXT, scope TEXT, identity TEXT,
           created INTEGER NOT NULL, updated INTEGER NOT NULL, archived INTEGER
@@ -61,7 +70,27 @@ export function openRouterMemory(home: string) {
         CREATE INDEX router_messages_session ON router_messages(session_id, sequence DESC);
         CREATE INDEX router_messages_by_run ON router_messages(session_id,run_id) WHERE run_id IS NOT NULL;
         CREATE INDEX router_messages_linked ON router_messages(session_id, sequence DESC) WHERE event_id IS NOT NULL;
-        PRAGMA user_version=1;
+      `);
+      db.exec(`
+        ALTER TABLE router_sessions ADD COLUMN policy TEXT NOT NULL DEFAULT 'chat' CHECK (policy IN ('chat','smart'));
+        ALTER TABLE router_sessions ADD COLUMN policy_revision INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE router_tasks (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES router_sessions(id),
+          origin TEXT NOT NULL UNIQUE REFERENCES router_messages(request_id),
+          stopped INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE INDEX router_tasks_session ON router_tasks(session_id);
+        CREATE TABLE router_task_actions (
+          sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL REFERENCES router_tasks(id),
+          kind TEXT NOT NULL, instruction TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+          hub_key TEXT NOT NULL UNIQUE, policy_revision INTEGER NOT NULL, approved INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0,
+          event_id INTEGER, run_id INTEGER
+        ) STRICT;
+        CREATE INDEX router_task_actions_task ON router_task_actions(task_id,sequence);
+        CREATE INDEX router_task_actions_pending ON router_task_actions(status,sequence);
+        INSERT INTO router_tasks(id,session_id,origin)
+          SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
+        PRAGMA user_version=2;
       `);
     });
   } catch (error) {
@@ -71,10 +100,98 @@ export function openRouterMemory(home: string) {
 
   const session = (id: string) => db.prepare("SELECT " + sessions + " FROM router_sessions WHERE id=?").get(id) as Session | undefined;
   const turn = (id: string) => db.prepare("SELECT " + turns + " FROM router_messages WHERE request_id=?").get(id) as StoredTurn | undefined;
+  const task = (id: string) => db.prepare("SELECT " + taskColumns + " FROM router_tasks WHERE id=?").get(id) as StoredTask | undefined;
+  const action = (id: string) => db.prepare("SELECT " + actionColumns + " FROM router_task_actions WHERE request_id=?").get(id) as StoredAction | undefined;
+  const inFlight = (id: string) => !!db.prepare(
+    "SELECT 1 FROM router_task_actions WHERE task_id=? AND status IN ('posting','unknown')"
+  ).get(id);
+  const sessionCanAct = (id: string, revision: number) => {
+    const owner = session(id);
+    return !!owner && owner.archived === null && owner.policy === "smart" && owner.policyRevision === revision;
+  };
+  function discardSession(id: string) {
+    db.prepare(`UPDATE router_task_actions SET status='discarded',message='会话权限已变更。'
+      WHERE status IN ('confirm','queued') AND task_id IN (SELECT id FROM router_tasks WHERE session_id=?)`).run(id);
+  }
+  function armStop(id: string, except: string) {
+    if (inFlight(id)) throw new RouterError(409, "请先核对尚未确认的任务操作。");
+    db.prepare("UPDATE router_tasks SET stopped=1 WHERE id=?").run(id);
+    db.prepare(`UPDATE router_task_actions SET status='discarded',message='任务已请求停止。'
+      WHERE task_id=? AND request_id<>? AND status IN ('queued','confirm')`).run(id, except);
+  }
   return {
     close: () => db.close(),
     session,
     turn,
+    task,
+    action,
+    actions(id: string) {
+      return db.prepare("SELECT " + actionColumns + " FROM router_task_actions WHERE task_id=? ORDER BY sequence DESC LIMIT 12").all(id) as StoredAction[];
+    },
+    pending() {
+      return db.prepare(`SELECT ${actionColumns} FROM router_task_actions AS a WHERE status IN ('queued','posting','unknown')
+        AND checked<=? AND NOT EXISTS (SELECT 1 FROM router_task_actions AS older WHERE older.task_id=a.task_id AND
+          older.sequence<a.sequence AND older.status IN ('confirm','queued','posting','unknown'))
+        ORDER BY checked,sequence LIMIT 16`).all(Date.now()) as StoredAction[];
+    },
+    deferAction(request: string) {
+      db.prepare("UPDATE router_task_actions SET checked=? WHERE request_id=?").run(Date.now() + 5000, request);
+    },
+    saveAction(id: string, request: string, kind: TaskActionKind, instruction: string, confirm: boolean, revision?: number) {
+      return transaction(() => {
+        const previous = action(request);
+        if (previous) {
+          if (previous.taskId !== id || previous.kind !== kind || previous.instruction !== instruction) {
+            throw new RouterError(409, "该编号已用于另一项任务操作。");
+          }
+          return previous;
+        }
+        const target = task(id);
+        if (!target) throw new RouterError(404, "没有该任务。");
+        const owner = session(target.sessionId)!;
+        if (!sessionCanAct(owner.id, revision ?? owner.policyRevision)) throw new RouterError(403, "会话须启用智能执行。");
+        if (target.stopped && kind === "follow_up") throw new RouterError(409, "任务已停止，请明确使用继续任务。");
+        if (kind === "cancel_task" && !confirm) armStop(id, request);
+        db.prepare(`INSERT INTO router_task_actions(request_id,task_id,kind,instruction,status,hub_key,policy_revision,approved)
+          VALUES(?,?,?,?,?,?,?,?)`).run(request, id, kind, instruction, confirm ? "confirm" : "queued", randomUUID(), owner.policyRevision, Number(!confirm));
+        return action(request)!;
+      });
+    },
+    approveAction(request: string, accept: boolean) {
+      return transaction(() => {
+        const previous = action(request)!;
+        if (previous.status !== "confirm") return previous;
+        const target = task(previous.taskId)!;
+        if (!sessionCanAct(target.sessionId, previous.policyRevision)) throw new RouterError(403, "会话须重新授权。");
+        if (accept && previous.kind === "cancel_task") armStop(target.id, request);
+        db.prepare("UPDATE router_task_actions SET status=?,approved=? WHERE request_id=?")
+          .run(accept ? "queued" : "discarded", Number(accept), request);
+        return action(request)!;
+      });
+    },
+    startAction(request: string) {
+      return transaction(() => {
+        const previous = action(request)!;
+        const target = task(previous.taskId)!;
+        if (previous.status !== "queued" || !sessionCanAct(target.sessionId, previous.policyRevision) ||
+            (target.stopped && previous.kind === "follow_up") || inFlight(target.id)) return false;
+        if (db.prepare(`SELECT 1 FROM router_task_actions WHERE task_id=? AND sequence<? AND
+          status IN ('queued','confirm','posting','unknown')`).get(target.id, previous.order)) return false;
+        return db.prepare("UPDATE router_task_actions SET status='posting' WHERE request_id=?").run(request).changes === 1;
+      });
+    },
+    finishAction(request: string, status: TaskActionStatus, message: string, event: number | null = null, run: number | null = null) {
+      return transaction(() => {
+        const previous = action(request)!;
+        if (previous.status === "accepted" || previous.status === "discarded") return previous;
+        db.prepare("UPDATE router_task_actions SET status=?,message=?,event_id=?,run_id=? WHERE request_id=?")
+          .run(status, message, event, run, request);
+        if (status === "accepted" && run !== null && previous.kind !== "follow_up") {
+          db.prepare("UPDATE router_tasks SET stopped=0 WHERE id=?").run(previous.taskId);
+        }
+        return action(request)!;
+      });
+    },
     list(before: number, beforeId: string, search: string, archived: boolean) {
       return db.prepare(`SELECT ${sessions} FROM router_sessions
         WHERE (archived IS NOT NULL)=? AND (updated<? OR (updated=? AND id>?)) AND instr(lower(title),lower(?))>0
@@ -83,22 +200,37 @@ export function openRouterMemory(home: string) {
     create(projectId: string | null, scope: string | null, identity: string | null) {
       const id = randomUUID();
       const now = Date.now();
-      db.prepare("INSERT INTO router_sessions VALUES (?,?,?,?,?,?,?,NULL)").run(id, "新会话", projectId, scope, identity, now, now);
+      db.prepare("INSERT INTO router_sessions(id,title,project_id,scope,identity,created,updated,archived) VALUES (?,?,?,?,?,?,?,NULL)").run(id, "新会话", projectId, scope, identity, now, now);
       return session(id)!;
     },
     rename(id: string, title: string) {
       db.prepare("UPDATE router_sessions SET title=? WHERE id=?").run(title, id);
     },
     archive(id: string, archived: boolean) {
-      db.prepare("UPDATE router_sessions SET archived=? WHERE id=?").run(archived ? Date.now() : null, id);
+      transaction(() => {
+        db.prepare("UPDATE router_sessions SET archived=?,policy_revision=policy_revision+1 WHERE id=?").run(archived ? Date.now() : null, id);
+        if (archived) discardSession(id);
+      });
+    },
+    setPolicy(id: string, policy: ExecutionPolicy) {
+      transaction(() => {
+        if (policy === "smart" && session(id)?.archived !== null) throw new RouterError(409, "请先恢复会话。");
+        db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1 WHERE id=? AND policy<>?").run(policy, id, policy);
+        if (policy === "chat") discardSession(id);
+      });
     },
     page(id: string, before: number, limit: number) {
       return db.prepare("SELECT " + turns +
         " FROM router_messages WHERE session_id=? AND sequence<? ORDER BY sequence DESC LIMIT ?").all(id, before, limit) as StoredTurn[];
     },
+    byRef(id: string, sequence: number, before = Number.MAX_SAFE_INTEGER) {
+      return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence=? AND sequence<? AND event_id IS NOT NULL`)
+        .get(id, sequence, before) as StoredTurn | undefined;
+    },
     byRun(id: string, run: number, before: number) {
-      return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND run_id=? AND sequence<?
-        ORDER BY sequence DESC LIMIT 1`).get(id, run, before) as StoredTurn | undefined;
+      return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<? AND (run_id=? OR request_id IN (
+          SELECT task_id FROM router_task_actions WHERE run_id=? AND status='accepted'))
+        ORDER BY sequence DESC LIMIT 1`).get(id, before, run, run) as StoredTurn | undefined;
     },
     linked(id: string, before: number) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<?
@@ -136,8 +268,10 @@ export function openRouterMemory(home: string) {
         WHERE request_id=? AND status='thinking' AND lease=?`).run(status, answer, decision, identity, request, lease);
       return turn(request)!;
     },
-    startDispatch(request: string) {
-      return db.prepare("UPDATE router_messages SET status='checking' WHERE request_id=? AND status IN ('ready','blocked','cancelled')").run(request).changes === 1;
+    startDispatch(request: string, revision?: number) {
+      return db.prepare(`UPDATE router_messages SET status='checking' WHERE request_id=? AND status IN ('ready','blocked','cancelled')
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM router_sessions WHERE id=router_messages.session_id AND policy='smart'
+          AND archived IS NULL AND policy_revision=?))`).run(request, revision ?? null, revision ?? null).changes === 1;
     },
     rejectDispatch(request: string, status: "blocked" | "cancelled", answer: string) {
       db.prepare(`UPDATE router_messages SET status=?,answer=? WHERE request_id=? AND status IN ('ready','checking','blocked','cancelled')`)
@@ -145,9 +279,14 @@ export function openRouterMemory(home: string) {
       return turn(request)!;
     },
     complete(request: string, event: number | null, run: number | null, answer: string | null) {
-      db.prepare(`UPDATE router_messages SET status=?,event_id=?,run_id=?,answer=?
-        WHERE request_id=? AND status IN ('ready','checking','unknown','blocked','cancelled')`).run(event === null ? "unknown" : "done", event, run, answer, request);
-      return turn(request)!;
+      return transaction(() => {
+        db.prepare(`UPDATE router_messages SET status=?,event_id=?,run_id=?,answer=?
+          WHERE request_id=? AND status IN ('ready','checking','unknown','blocked','cancelled')`).run(event === null ? "unknown" : "done", event, run, answer, request);
+        const saved = turn(request)!;
+        if (saved.eventId !== null) db.prepare("INSERT OR IGNORE INTO router_tasks(id,session_id,origin) VALUES(?,?,?)")
+          .run(request, saved.sessionId, request);
+        return saved;
+      });
     },
   };
 }

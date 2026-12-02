@@ -1,4 +1,9 @@
 import type { Rule } from "../kernel/rules.ts";
+
+export const CONTROL_SOURCE = "owner:control";
+export const CONTINUATION_EVENT = "owner.continued";
+export const RESTART_EVENT = "owner.restarted";
+export const STOP_EVENT = "owner.stopped";
 export type Job = {
   run: number;
   token: string;
@@ -18,6 +23,7 @@ export type Job = {
     timeout?: number;
   };
   session: string | null;
+  continuation?: "resume" | "fresh";
   askFirst: string[];
   context: {
     events: {

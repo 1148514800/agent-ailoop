@@ -4,6 +4,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
+import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
 import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult, TaskRequirements } from "../shared/router.ts";
@@ -11,6 +12,7 @@ import type { Fact, RunState, State } from "../shared/types.ts";
 import type { Hub } from "./hub.ts";
 import { routerHistory, routerChain } from "./router-history.ts";
 import { taskProgress } from "../shared/router-progress.ts";
+import type { TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
 import { localAgent, scanAgents } from "./local-agents.ts";
@@ -34,6 +36,13 @@ type RecordOfRequest = {
   pending?: Promise<RouterResult>;
 };
 type HubSource = Hub & { source: NonNullable<Hub["source"]> };
+export type MemoryLink = { requestId: string; hubIdentity: string; projectScope: string; eventId: number | null; runId: number | null };
+export type MemoryTaskProof = {
+  root: number; stage: number; nativeSession: string | null; assistant: string; use: string;
+  anchor: number; anchorKey: string; complete: boolean; stages: number[];
+};
+type ControlReceipt = { event: number; run: number | null; type: string };
+
 export class DispatchUnknown extends RouterError {
   constructor(message = "中台未确认事件是否记录。请核对原请求。") { super(502, message); }
 }
@@ -540,8 +549,7 @@ export function createRouter(options: {
     return identity;
   }
 
-  async function memoryTask(link: { requestId: string; hubIdentity: string; projectScope: string; eventId: number | null; runId: number | null },
-    signal: AbortSignal, detailed: boolean): Promise<RouterTaskMemory | null> {
+  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
     const hub = await loadSource();
     if (memoryHubIdentity(hub) !== link.hubIdentity) return null;
     const saved = await routerRecords(join(dataHome(), "router-requests"), link.requestId).request();
@@ -574,9 +582,62 @@ export function createRouter(options: {
     const report = detailed ? chain.runs.map(({ run }) =>
       [run.id === history.run.id ? null : run.summary, run.error, run.detail].filter(Boolean).join("\n\n")
     ).filter(Boolean).join("\n\n") : undefined;
+    const stage = progress.leaf.at(-1)?.run ?? history.run;
+    const stageFacts = stage.id === run.run ? facts : await load(stage.id).catch(() => []);
+    const row = stageFacts.flatMap(({ changes }) => changes).filter(({ table, row }) => table === "runs" && row?.id === stage.id).at(-1)?.row;
+    const config = stageFacts.flatMap(({ changes }) => changes).find(({ table, row: entry }) =>
+      table === "config" && entry?.version === row?.rules_version)?.row?.value as Rules | undefined;
+    const execution = config && executionConfig(config, stage.agent, config.rules.find(({ name }) => name === stage.rule)?.execution);
     return { eventId: found.event, runId: run.run, status: progress.status, approvals,
       summary: clean(progress.leaf.at(-1)?.run.summary || progress.leaf.at(-1)?.run.error || "", 500),
-      ...(detailed && report && { detail: clean(report, 12_000) }) };
+      ...(detailed && report && { detail: clean(report, 12_000) }),
+      proof: { root: run.run, stage: stage.id, nativeSession: stage.session, assistant: clean(execution?.name || stage.agent, 100),
+        use: execution?.use || "", anchor: found.event, anchorKey: "router-" + link.requestId,
+        complete: !chain.incomplete && !!row, stages: chain.runs.map(({ run }) => run.id) },
+    };
+  }
+
+  async function memoryControl(link: MemoryLink, proof: MemoryTaskProof, kind: TaskActionKind, key: string, instruction: string,
+    signal: AbortSignal, post?: () => Promise<boolean>) {
+    const hub = await loadSource();
+    if (memoryHubIdentity(hub) !== link.hubIdentity) throw new RouterError(409, "中台身份已改变。");
+    const { root, anchor, anchorKey } = proof;
+    const operation = kind === "cancel_task" ? "stop" : kind === "restart_task" ? "fresh" : "resume";
+    const type = operation === "stop" ? STOP_EVENT : operation === "fresh" ? RESTART_EVENT : CONTINUATION_EVENT;
+    let path = "/v1/runs/" + root + "/control";
+    let body: object | undefined;
+    if (post) {
+      const active = operation === "stop" ? null : await guardRevision(hub, await loadRules(), signal);
+      body = operation === "stop" ? { anchor, anchorKey, key, kind: operation } :
+        { anchor, anchorKey, key, kind: operation, from: proof.stage, session: operation === "resume" ? proof.nativeSession : null,
+          revision: active?.rulesRevision, instruction };
+      if (signal.aborted || !(await post())) return null;
+    } else path += "?" + new URLSearchParams({ anchor: String(anchor), anchorKey, key });
+    try {
+      const response = await fetch(hub.url + path, {
+        redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        headers: { authorization: "Bearer " + hub.owner, ...(body && { "content-type": "application/json" }) },
+        ...(body && { method: "POST", body: JSON.stringify(body) }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (!body && response.status === 404) return null;
+        if (body && response.status < 500) throw new RouterError(409, response.status === 404
+          ? "中台不支持此操作或任务身份已变更。请更新中台并核对原任务。"
+          : "中台已拒绝操作。请核对原任务、会话与执行配置。");
+        throw new Error();
+      }
+      const receipt = await response.json() as ControlReceipt;
+      if (receipt.type !== type || !Number.isSafeInteger(receipt.event) || receipt.event < 1 ||
+          (operation === "stop" ? receipt.run !== null : !Number.isSafeInteger(receipt.run) || receipt.run! <= root)) {
+        throw new Error();
+      }
+      return receipt;
+    } catch (error) {
+      if (error instanceof RouterError) throw error;
+      if (body) throw new DispatchUnknown("中台未确认操作结果。请核对原操作。");
+      return null;
+    }
   }
 
   const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void) =>
@@ -587,7 +648,7 @@ export function createRouter(options: {
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memorySubmit, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;
