@@ -1,3 +1,4 @@
+import type { TaskStatus } from "./router-progress.ts";
 import type { Run, RunState } from "./types.ts";
 
 export const ROUTER_MESSAGE_LIMIT = 4000;
@@ -71,6 +72,7 @@ export type RouterChain = {
   runs: { run: Run; approvals: RouterApproval[]; continuations?: number[] }[];
   stopped?: boolean;
   incomplete: boolean;
+  current?: { status: TaskStatus; run: Run; waiting: RouterApproval[] };
 };
 
 // Pair the rule and event, including the version of a generated rule. A rule name alone

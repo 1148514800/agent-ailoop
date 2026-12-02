@@ -1,5 +1,5 @@
 import { consoleIdentityHeader } from "./console-identity.ts";
-import { routerChain, routerHistory } from "./router-history.ts";
+import { currentRouterStage, routerChain, routerHistory } from "./router-history.ts";
 import type { Fact } from "../shared/types.ts";
 import type { FeishuChatStatus } from "../shared/types.ts";
 import { serveBrowserCheck } from "./browser-proof.ts";
@@ -323,6 +323,23 @@ export function createConsole(options: {
               return await response.json() as Fact[];
             } catch { return null; }
           });
+          if (chain.incomplete) {
+            const root = history.run.events[0];
+            const key = root?.subject && "router-" + root.subject.slice(5);
+            const anchor = key && (value as Fact[]).flatMap(({ changes }) => changes)
+              .find(({ table, row }) => table === "events" && row?.key === key && row?.source === root.source)?.row?.id;
+            if (key && typeof anchor === "number") {
+              try {
+                const response = await fetch(hub.url + "/v1/runs/" + target.historyRun + "/task?" +
+                  new URLSearchParams({ anchor: String(anchor), anchorKey: key, reports: "1" }), {
+                  redirect: "error", signal: AbortSignal.any([active, AbortSignal.timeout(2000)]),
+                  headers: { authorization: "Bearer " + hub.owner },
+                });
+                if (response.ok) chain.current = currentRouterStage(history, await response.json());
+                else await response.body?.cancel();
+              } catch { /* The historical view still shows which links could not be read. */ }
+            }
+          }
           return json(res, 200, { history, chain }, hub);
         }
         return json(res, upstream.status, target.why ? (value as Row[]).map((fact) => safeFact(fact, true)) : target.path.startsWith("/v1/state") ? stateForBrowser(value, hub) : value, hub);

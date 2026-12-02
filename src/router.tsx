@@ -269,7 +269,8 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
           {!run && dispatch && <p className="task-state-amber"><CircleAlert size={15} />{dispatch.status === "paused" ? "执行已暂停，等待恢复。" : "没有找到可用的执行方式。"} {simple ? <TextLink to="#settings">检查设置</TextLink> : "事件 #" + dispatch.eventId}</p>}
         </div>
         {page?.error && <><ErrorLine>{page.error}</ErrorLine><Button onClick={() => setRetry((value) => value + 1)}>重新读取任务</Button></>}
-        {task?.chain.incomplete && !page?.error && <Button onClick={() => setRetry((value) => value + 1)}>重新核对执行链路</Button>}
+        {task?.chain.incomplete && task.chain.current && <p>此处仅展示部分历史。可在会话任务卡片中加载更早的结果。</p>}
+        {task?.chain.incomplete && !task.chain.current && !page?.error && <Button onClick={() => setRetry((value) => value + 1)}>重新核对执行链路</Button>}
         {!simple && task && progress && <details className="task-stages">
           <summary>执行过程 · {task.chain.runs.length} 轮</summary>
           <ol>{task.chain.runs.map(({ run: stage, approvals }) => <li key={stage.id}>

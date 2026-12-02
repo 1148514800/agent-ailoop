@@ -3,7 +3,7 @@ import { Conflict, NotFound } from "./errors.ts";
 import { credential, type Environment } from "./credentials.ts";
 import { rows, type Fact, type Row, type View } from "./evolve.ts";
 import { eventRule, ruleOf, type Rule, type Rules } from "./rules.ts";
-import { CONTROL_SOURCE, STOP_EVENT, type Job } from "../protocol/job.ts";
+import { CONTROL_SOURCE, CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT, type Job } from "../protocol/job.ts";
 
 export function configuration(view: View, version?: number): Rules {
   const current = view.get("config", "rules");
@@ -143,6 +143,124 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
     link,
     rule: card.rule,
     ...when,
+  };
+}
+
+// Router issues a unique lane and external event key together. The original link and
+// historical routing are required even when the view is rebuilt from an old log.
+export function taskOrigin(view: View, run: Row) {
+  if (typeof run.lane !== "string" || !/^task-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(run.lane)) return null;
+  const rule = ruleOf(configuration(view, run.rules_version), run.rule);
+  if (!rule || !eventRule(rule)) return null;
+  const key = "router-" + run.lane.slice(5);
+  const [event] = rows(view, "events", { source: rule.when.source, key }, 1);
+  if (
+    !event?.sent ||
+    event.subject !== run.lane ||
+    !event.type.startsWith("router.") ||
+    !routingOf(event).routed.includes(run.rule)
+  )
+    return null;
+  const root = rows(view, "run_events", { event_id: event.id })
+    .map(({ run_id }) => view.get("runs", run_id))
+    .find((candidate) => candidate && candidate.rule === run.rule && candidate.lane === run.lane && !candidate.manual);
+  return root ? { root, event } : null;
+}
+
+export const taskSession = (run: Row) =>
+  run.session ?? (run.state === "cancelled" && run.continuation === "resume" ? run.resume : null);
+
+export const taskStop = (view: View, root: Row) =>
+  rows(
+    view,
+    "events",
+    {
+      subject: root.lane,
+      source: CONTROL_SOURCE,
+      type: STOP_EVENT,
+      link: "run:" + root.id,
+    },
+    1,
+    true,
+  )[0];
+
+export function taskThread(view: View, root: Row) {
+  const thread = { rule: root.rule, lane: root.lane };
+  const active = rows(view, "runs", { ...thread, state: ["queued", "claimed", "unknown"] });
+  const latest = rows(view, "runs", thread, 1, true)[0] ?? root;
+  const approvals = rows(view, "cards", { ...thread, kind: "ask", state: "open" });
+  const decided = rows(view, "cards", { ...thread, kind: "ask", state: "decided" });
+  const waiting = decided.some(
+    ({ answer_event }) =>
+      !answer_event ||
+      !rows(view, "run_events", { event_id: answer_event }).some(({ run_id }) => {
+        const next = view.get("runs", run_id);
+        return !!next && next.rule === root.rule && next.lane === root.lane;
+      }),
+  );
+  const timers = rows(view, "timers", thread);
+  const stop = taskStop(view, root);
+  const [continuation] = rows(
+    view,
+    "events",
+    {
+      subject: root.lane,
+      source: CONTROL_SOURCE,
+      routed: JSON.stringify([root.rule]),
+    },
+    1,
+    true,
+  );
+  const stopped = !!stop && (!continuation || stop.id > continuation.id);
+  return { active, latest, approvals, waiting, timers, stopped };
+}
+
+export function taskProjection(view: View, id: number, anchor: number, key: string, reports: boolean, before?: number) {
+  const root = view.get("runs", id);
+  const origin = root && taskOrigin(view, root);
+  if (!origin || origin.root.id !== id || origin.event.id !== anchor || origin.event.key !== key)
+    throw new Conflict("没有可核对的原始任务");
+  const { event } = origin;
+  const thread = { rule: root.rule, lane: root.lane };
+  const rule = ruleOf(configuration(view, root.rules_version), root.rule)!;
+  if (
+    !rule.cwd ||
+    rows(view, "runs", { ...thread, manual: 1 }, 1).length ||
+    rows(view, "events", { subject: root.lane, sent: 1 }).some(
+      (other) => other.id !== event.id && routingOf(other).routed.includes(root.rule),
+    )
+  )
+    throw new Conflict("任务通道归属无法核对");
+  const { active, latest, approvals, waiting, timers, stopped } = taskThread(view, root);
+  const stage = active.at(-1) ?? latest;
+  const agent = configuration(view, stage.rules_version)?.agents[stage.agent];
+  const statusRow = (run: Row) => ({
+    id: run.id,
+    state: run.state,
+    attempts: run.attempts,
+    summary: run.summary,
+    error: run.error,
+    stopping: !!run.cancel_at,
+  });
+  const page = reports ? view.select("runs", thread, 11, true, before) : [];
+  return {
+    root: id,
+    anchor,
+    key,
+    rule: root.rule,
+    cwd: rule.cwd,
+    source: event.source,
+    subject: event.subject,
+    type: event.type,
+    stage: { ...statusRow(stage), session: taskSession(stage), assistant: agent?.name, use: agent?.use },
+    active: active.map(statusRow),
+    approvals: approvals.map(({ id, title }) => ({ id, title })),
+    waiting: waiting || timers.length > 0,
+    stopped,
+    ...(reports && {
+      history: page.slice(0, 10).map((run) => ({ ...statusRow(run), detail: run.detail })),
+      before: page.length > 10 ? page[9].id : null,
+    }),
   };
 }
 

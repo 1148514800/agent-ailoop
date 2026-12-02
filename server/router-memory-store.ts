@@ -9,11 +9,11 @@ import { RouterError } from "./router.ts";
 
 export type MemorySession = RouterConversation & { directoryIdentity: string | null; policyRevision: number };
 type Session = MemorySession;
-export type StoredTask = { id: string; sessionId: string; origin: string; stopped: number };
+export type StoredTask = { id: string; sessionId: string; origin: string };
 export type StoredAction = RouterTaskAction & {
   hubKey: string; eventId: number | null; policyRevision: number; order: number; approved: number;
 };
-const taskColumns = "id, session_id AS sessionId, origin, stopped";
+const taskColumns = "id, session_id AS sessionId, origin";
 const actionColumns = `sequence AS "order",request_id AS requestId,task_id AS taskId,kind,instruction,status,message,
   run_id AS runId,hub_key AS hubKey,event_id AS eventId,policy_revision AS policyRevision,approved`;
 export type StoredTurn = Omit<RouterTurn, "allowExecution" | "action"> & { sessionId: string; dispatchId: string; digest: string; allowExecution: number;
@@ -113,9 +113,12 @@ export function openRouterMemory(home: string) {
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='会话权限已变更。'
       WHERE status IN ('confirm','queued') AND task_id IN (SELECT id FROM router_tasks WHERE session_id=?)`).run(id);
   }
+  const pendingStop = (id: string) => !!db.prepare(
+    "SELECT 1 FROM router_task_actions WHERE task_id=? AND kind='cancel_task' AND status IN ('queued','posting','unknown')"
+  ).get(id);
   function armStop(id: string, except: string) {
     if (inFlight(id)) throw new RouterError(409, "请先核对尚未确认的任务操作。");
-    db.prepare("UPDATE router_tasks SET stopped=1 WHERE id=?").run(id);
+    if (pendingStop(id)) throw new RouterError(409, "已有停止请求等待处理。");
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='任务已请求停止。'
       WHERE task_id=? AND request_id<>? AND status IN ('queued','confirm')`).run(id, except);
   }
@@ -125,6 +128,8 @@ export function openRouterMemory(home: string) {
     turn,
     task,
     action,
+    pendingStop,
+    inFlight,
     actions(id: string) {
       return db.prepare("SELECT " + actionColumns + " FROM router_task_actions WHERE task_id=? ORDER BY sequence DESC LIMIT 12").all(id) as StoredAction[];
     },
@@ -150,7 +155,7 @@ export function openRouterMemory(home: string) {
         if (!target) throw new RouterError(404, "没有该任务。");
         const owner = session(target.sessionId)!;
         if (!sessionCanAct(owner.id, revision ?? owner.policyRevision)) throw new RouterError(403, "会话须启用智能执行。");
-        if (target.stopped && kind === "follow_up") throw new RouterError(409, "任务已停止，请明确使用继续任务。");
+        if (pendingStop(id)) throw new RouterError(409, "已有停止请求等待处理。");
         if (kind === "cancel_task" && !confirm) armStop(id, request);
         db.prepare(`INSERT INTO router_task_actions(request_id,task_id,kind,instruction,status,hub_key,policy_revision,approved)
           VALUES(?,?,?,?,?,?,?,?)`).run(request, id, kind, instruction, confirm ? "confirm" : "queued", randomUUID(), owner.policyRevision, Number(!confirm));
@@ -174,7 +179,7 @@ export function openRouterMemory(home: string) {
         const previous = action(request)!;
         const target = task(previous.taskId)!;
         if (previous.status !== "queued" || !sessionCanAct(target.sessionId, previous.policyRevision) ||
-            (target.stopped && previous.kind === "follow_up") || inFlight(target.id)) return false;
+            (previous.kind !== "cancel_task" && pendingStop(target.id)) || inFlight(target.id)) return false;
         if (db.prepare(`SELECT 1 FROM router_task_actions WHERE task_id=? AND sequence<? AND
           status IN ('queued','confirm','posting','unknown')`).get(target.id, previous.order)) return false;
         return db.prepare("UPDATE router_task_actions SET status='posting' WHERE request_id=?").run(request).changes === 1;
@@ -186,9 +191,6 @@ export function openRouterMemory(home: string) {
         if (previous.status === "accepted" || previous.status === "discarded") return previous;
         db.prepare("UPDATE router_task_actions SET status=?,message=?,event_id=?,run_id=? WHERE request_id=?")
           .run(status, message, event, run, request);
-        if (status === "accepted" && run !== null && previous.kind !== "follow_up") {
-          db.prepare("UPDATE router_tasks SET stopped=0 WHERE id=?").run(previous.taskId);
-        }
         return action(request)!;
       });
     },

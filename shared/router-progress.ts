@@ -10,15 +10,23 @@ export const taskLabels: Record<TaskStatus, string> = {
   unknown: "状态未知", nothing: "无需处理", paused: "规则已暂停", unmatched: "事件未匹配规则",
 };
 
-export const runStatus = (run: Run) => run.state === "claimed" && run.stopping ? "stopping" :
+export const runStatus = (run: Pick<Run, "state" | "stopping" | "attempts">) => run.state === "claimed" && run.stopping ? "stopping" :
   run.state === "queued" && run.attempts > 0 ? "retry" : run.state;
 
-export function stageStatus(run: Run) {
-  if (run.state === "cancelled" && /^连续 \d+ 次没跑成/.test(run.summary)) return "failed";
+export function stageStatus(run: Pick<Run, "state" | "stopping" | "attempts" | "summary">) {
+  if (run.state === "cancelled" && /^连续 \d+ 次没跑成/.test(run.summary ?? "")) return "failed";
   return runStatus(run);
 }
 
 export function taskProgress(chain: RouterChain) {
+  if (chain.current) {
+    const { status, run, waiting } = chain.current;
+    const finished = ["done", "nothing", "cancelled", "failed"].includes(status);
+    const tone = status === "done" || status === "nothing" ? "green" : status === "failed" ? "red" :
+      status === "claimed" ? "blue" : ["cancelled", "queued"].includes(status) ? "neutral" : "amber";
+    const label = status === "cancelled" ? "已取消" : taskLabels[status];
+    return { status, label, tone, finished, leaf: [{ run, approvals: waiting }], waiting };
+  }
   const states = chain.runs.map(({ run }) => stageStatus(run));
   const cards = chain.runs.flatMap(({ approvals }) => approvals);
   const waiting = cards.filter(({ state }) => state === "open");
@@ -47,4 +55,24 @@ export function taskProgress(chain: RouterChain) {
   if (terminal.length && terminal.every((state) => state === "done" || state === "nothing"))
     return terminal.every((state) => state === "nothing") ? result("nothing", "无需处理", "green", true) : result("done", "已完成", "green", true);
   return result("unknown", "状态未知", "amber");
+}
+
+// Hub supplies the live rows and effective stage independently of paged history.
+export function projectedProgress(task: {
+  active: Pick<Run, "state" | "stopping" | "attempts">[];
+  stage: Pick<Run, "state" | "stopping" | "attempts" | "summary">;
+  approvals: unknown[]; waiting: boolean; stopped: boolean;
+}): TaskStatus {
+  const { active, stage, approvals, waiting, stopped } = task;
+  if (active.some(({ state }) => state === "unknown")) return "unknown";
+  const states = active.map(runStatus);
+  if (states.includes("stopping")) return "stopping";
+  if (approvals.length) return "approval";
+  if (states.includes("claimed")) return "claimed";
+  if (states.includes("retry")) return "retry";
+  if (states.includes("queued")) return "queued";
+  if (stopped) return "cancelled";
+  if (stage.state === "cancelled" && stage.summary?.startsWith("需人工核对：")) return "review";
+  if (waiting) return "continuing";
+  return stageStatus(stage);
 }

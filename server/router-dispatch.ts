@@ -6,12 +6,13 @@ import { basename, isAbsolute, join } from "node:path";
 import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
 import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
-import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
+import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
 import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult, TaskRequirements } from "../shared/router.ts";
 import type { Fact, RunState, State } from "../shared/types.ts";
+import type { taskProjection } from "../agent-autoloop/kernel/query.ts";
 import type { Hub } from "./hub.ts";
 import { routerHistory, routerChain } from "./router-history.ts";
-import { taskProgress } from "../shared/router-progress.ts";
+import { projectedProgress, taskProgress } from "../shared/router-progress.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
@@ -46,7 +47,7 @@ type ControlReceipt = { event: number; run: number | null; type: string };
 export class DispatchUnknown extends RouterError {
   constructor(message = "中台未确认事件是否记录。请核对原请求。") { super(502, message); }
 }
-type EventSubmission = { body: object; source: string; revision: string };
+type EventSubmission = { body: object; source: string; revision: string; managed: boolean };
 type EventOutcome = {
   event: number; paused: string[]; routed: string[];
   runs: { run: number; rule: string; state: RunState; attempts: number; summary: string | null; error: string | null }[];
@@ -59,6 +60,7 @@ async function hubRequest<T>(hub: Hub, path: string, key: string, signal: AbortS
       headers: { authorization: "Bearer " + key, ...(submission && {
         "content-type": "application/json", "x-autoloop-source": submission.source,
         "x-autoloop-rules-revision": submission.revision,
+        "x-autoloop-managed-task": submission.managed ? "1" : "0",
       }) },
       ...(submission && { method: "POST", body: JSON.stringify(submission.body) }),
     });
@@ -392,7 +394,7 @@ export function createRouter(options: {
             if (signal.aborted) throw new RouterError(408, "派发前已取消。");
             remote?.posting?.();
             const accepted = await hubRequest<{ event: number }>(hub, "/v1/events", source.key, signal, {
-              source: source.name, revision,
+              source: source.name, revision, managed: !!remote?.decision,
               body: { id: "router-" + id, type, subject: "task-" + id, summary: probe ? probe.summary : selectedPlan ? selectedPlan.plan.name + " · " + requirements?.type : "AI Router 提交的任务", detail: message },
             });
             acceptedByHub = true;
@@ -549,7 +551,7 @@ export function createRouter(options: {
     return identity;
   }
 
-  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
+  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean, before?: number): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
     const hub = await loadSource();
     if (memoryHubIdentity(hub) !== link.hubIdentity) return null;
     const saved = await routerRecords(join(dataHome(), "router-requests"), link.requestId).request();
@@ -567,6 +569,38 @@ export function createRouter(options: {
       return { eventId: found.event, runId: null, status: outcome.paused.includes(saved.rule) ? "paused" : "unmatched", summary: "", approvals: [] };
     }
     if (link.runId !== null && link.runId !== run.run) return null;
+    const anchorKey = "router-" + link.requestId;
+    const params = new URLSearchParams({ anchor: String(found.event), anchorKey });
+    if (detailed) params.set("reports", "1");
+    if (before !== undefined) params.set("before", String(before));
+    const upstream = await fetch(hub.url + "/v1/runs/" + run.run + "/task?" + params, {
+      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+      headers: { authorization: "Bearer " + hub.owner },
+    });
+    if (upstream.ok) {
+      const current = await upstream.json() as ReturnType<typeof taskProjection>;
+      const project = routerProjectOf(current.rule, [{ type: current.type, subject: current.subject }]);
+      if (!project || current.source !== hub.source.name || current.root !== run.run || current.anchor !== found.event ||
+          current.key !== anchorKey || current.rule !== saved.rule || projectScopeOf(project, current.cwd) !== link.projectScope) return null;
+      const privateValues = await safeSecrets(hub);
+      const clean = (value: string, max: number) => [...redactText(value, privateValues)].slice(0, max).join("");
+      const { stage } = current;
+      const report = current.history?.slice().reverse().map((item) =>
+        [item.id === run.run ? null : item.summary, item.error, item.detail].filter(Boolean).join("\n\n"))
+        .filter(Boolean).join("\n\n");
+      return { eventId: found.event, runId: run.run, status: projectedProgress(current),
+        summary: clean(stage.summary || stage.error || "", 500),
+        approvals: current.approvals.slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) })),
+        ...(report && { detail: clean(report, 180_000) }),
+        ...(detailed && { historyBefore: current.before ?? null }),
+        proof: { root: run.run, stage: stage.id, nativeSession: stage.session ?? null,
+          assistant: clean(stage.assistant || "", 100), use: stage.use || "", anchor: found.event, anchorKey,
+          complete: !!stage.use, stages: [stage.id] } };
+    }
+    await upstream.body?.cancel();
+    if (upstream.status !== 404) return null;
+    // Older Hubs can still display a bounded historical report. Upgrading the Hub is
+    // required before the Console can authorize a task action from this snapshot.
     const load = (id: number) => hubRequest<Fact[]>(hub, "/v1/runs/" + id + "/why", hub.owner, signal);
     const facts = await load(run.run);
     const history = routerHistory(run.run, facts);
@@ -591,9 +625,10 @@ export function createRouter(options: {
     return { eventId: found.event, runId: run.run, status: progress.status, approvals,
       summary: clean(progress.leaf.at(-1)?.run.summary || progress.leaf.at(-1)?.run.error || "", 500),
       ...(detailed && report && { detail: clean(report, 12_000) }),
+      ...(chain.incomplete && { historyIncomplete: true }),
       proof: { root: run.run, stage: stage.id, nativeSession: stage.session, assistant: clean(execution?.name || stage.agent, 100),
         use: execution?.use || "", anchor: found.event, anchorKey: "router-" + link.requestId,
-        complete: !chain.incomplete && !!row, stages: chain.runs.map(({ run }) => run.id) },
+        complete: false, stages: chain.runs.map(({ run }) => run.id) },
     };
   }
 
@@ -602,14 +637,14 @@ export function createRouter(options: {
     const hub = await loadSource();
     if (memoryHubIdentity(hub) !== link.hubIdentity) throw new RouterError(409, "中台身份已改变。");
     const { root, anchor, anchorKey } = proof;
-    const operation = kind === "cancel_task" ? "stop" : kind === "restart_task" ? "fresh" : "resume";
+    const operation = kind === "cancel_task" ? "stop" : kind === "restart_task" ? "fresh" : kind === "follow_up" ? "supplement" : "resume";
     const type = operation === "stop" ? STOP_EVENT : operation === "fresh" ? RESTART_EVENT : CONTINUATION_EVENT;
     let path = "/v1/runs/" + root + "/control";
     let body: object | undefined;
     if (post) {
       const active = operation === "stop" ? null : await guardRevision(hub, await loadRules(), signal);
       body = operation === "stop" ? { anchor, anchorKey, key, kind: operation } :
-        { anchor, anchorKey, key, kind: operation, from: proof.stage, session: operation === "resume" ? proof.nativeSession : null,
+        { anchor, anchorKey, key, kind: operation, from: proof.stage, session: operation === "fresh" ? null : proof.nativeSession,
           revision: active?.rulesRevision, instruction };
       if (signal.aborted || !(await post())) return null;
     } else path += "?" + new URLSearchParams({ anchor: String(anchor), anchorKey, key });

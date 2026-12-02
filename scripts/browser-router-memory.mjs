@@ -227,7 +227,23 @@ try {
   assert.equal((await (await request(execution.url, lostPayload)).json()).runId, lostResult.runId);
   const third = (await hub.claimRouter()).job;
   assert.equal(third.run, lostResult.runId);
-  await hub.finish(third, { outcome: "done", summary: "响应丢失验收完成" });
+  await hub.finish(third, { outcome: "done", summary: "响应丢失验收完成", session: "fixture-paged-native",
+    detail: "最早一页的验收报告" });
+  const historyAction = execution.url.replace(/messages$/, "tasks/" + lostPayload.requestId + "/actions");
+  for (let index = 1; index <= 10; index++) {
+    const response = await request(historyAction, { requestId: randomUUID(), kind: "resume_task", instruction: "补充第 " + index + " 轮报告" });
+    assert.ok(response.ok(), await response.text());
+    const action = await response.json();
+    const job = (await hub.claimRouter(true)).job;
+    assert.equal(job.run, action.runId);
+    await hub.finish(job, { outcome: "done", session: job.session, detail: "分页续办结果 " + index });
+  }
+  await lostCard.getByRole("button", { name: "展开详细结果" }).click();
+  await lostCard.getByText("分页续办结果 10", { exact: true }).waitFor();
+  assert.equal(await lostCard.getByText("最早一页的验收报告", { exact: true }).count(), 0);
+  await lostCard.getByRole("button", { name: "加载更早的结果" }).click();
+  await lostCard.getByText("最早一页的验收报告", { exact: true }).waitFor();
+  await lostCard.getByRole("status").getByText("已完成", { exact: true }).waitFor();
 
   const proposal = await send("发起依赖上文的任务", true);
   assert.equal(proposal.turn.status, "ready");

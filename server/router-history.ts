@@ -4,6 +4,8 @@ import type { Fact, FactRow, Run } from "../shared/types.ts";
 import type { Rules } from "../agent-autoloop/kernel/rules.ts";
 import { executionConfig } from "./router-profiles.ts";
 import { CONTROL_SOURCE, CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
+import type { taskProjection } from "../agent-autoloop/kernel/query.ts";
+import { projectedProgress } from "../shared/router-progress.ts";
 import { projectScopeOf } from "./router-rule-config.ts";
 
 const text = (value: unknown) => typeof value === "string" ? value : "";
@@ -154,4 +156,16 @@ export async function routerChain(root: RouterHistory, rootFacts: Fact[], read: 
       }
     }));
   }
+}
+
+export function currentRouterStage(history: RouterHistory, snapshot: ReturnType<typeof taskProjection>): NonNullable<RouterChain["current"]> | undefined {
+  const projectId = routerProjectOf(snapshot.rule, [{ type: snapshot.type, subject: snapshot.subject }]);
+  if (!projectId || snapshot.root !== history.run.id || snapshot.rule !== history.run.rule ||
+      projectScopeOf(projectId, snapshot.cwd) !== history.projectScope) return;
+  const { stage } = snapshot;
+  const report = snapshot.history?.find(({ id }) => id === stage.id);
+  const run = runFromRow(stage.id, { ...stage, rule: snapshot.rule, agent: stage.assistant,
+    cancel_at: stage.stopping, detail: report?.detail });
+  return { status: projectedProgress(snapshot), run, waiting: snapshot.approvals.map(({ id, title }) =>
+    ({ id, title, state: "open", answerEvent: null, runs: [] })) };
 }
