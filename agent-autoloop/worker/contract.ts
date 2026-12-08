@@ -8,7 +8,7 @@ import { parseResult, RESULT_DETAIL, type Result } from "../protocol/validate.ts
 
 const FAILED = ["没跑成", "FAILED"];
 const NOTHING = ["没事可做", "NOTHING"];
-const RECEIPT_FIELDS = ["ask", "notice", "resolve", "later", "events"];
+const RECEIPT_FIELDS = ["ask", "notice", "resolve", "later", "events", "subscribe"];
 // A fence closes only on a line of its own. A JSON string can't hold a raw newline, so a ``` inside one, as in an issue
 // body carried in an event's detail, is never the end of the block.
 const BLOCK = /(?<=^|\n)[ \t]*```agent-autoloop[ \t]*\r?\n((?:[^\n]*\n)*?)[ \t]*```[ \t]*(?=\r?\n|$)/g;
@@ -70,6 +70,12 @@ export function promptFor(job: Job, contextFile: string) {
       "用 ask 说明需要本人做什么、恢复后怎么继续；about 写清只接着做剩余步骤，不重做已完成的业务。不把未验收说成已通过。",
     "- 同一阻塞已有 open 卡片时不重复提问；不用 later 定时重试，waiting 里同一阻塞已有的复查用 later 的 cancel 取消。",
     "- 等自己的改动检查、合并或发布不算没跑成；等不到结果就用 later 约好下次核实。",
+    ...(job.subscriptionRequests
+      ? [
+          '- 用户要求等待已配置的 CI 事件 时，可在回执写 "subscribe":[{"type":"workflow_run.completed","repo":"owner/repo","sha":"已核实的完整提交 SHA","expires_in_hours":24}]。',
+          "- 可按实际编号增加 workflow_id、run_id、attempt。只提议当前任务的 CI，结束本轮。由控制台核对授权并决定是否建立订阅。",
+        ]
+      : []),
     "",
     "最后一条消息的第一行写结论（一般只进记录；规则要求每轮都通知时会发给人）：",
     "- 可以自动重试的临时失败：写“没跑成：”加一句大白话原因，过几分钟会重派。要人决定或恢复的事不写“没跑成”。",

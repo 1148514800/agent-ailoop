@@ -3,13 +3,16 @@ export type GithubCIEvent = {
   type: "workflow_run.completed";
   repo: string;
   sha: string;
+  workflow?: number;
   run: number;
   attempt: number;
   conclusion: string;
   occurred: number;
 };
 
-export type TaskSubscription = {
+export type CISelector = { workflow?: number; run?: number; attempt?: number; historyHours?: number };
+
+export type TaskSubscription = CISelector & {
   id: string; repo: string; sha: string; expires: number;
   status: "active" | "revoked" | "consumed" | "expired";
 };

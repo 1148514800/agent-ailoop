@@ -11,6 +11,7 @@ import { ProjectDialogs, ProjectSidebar, useRouterWorkspace } from "./router-wor
 import type { RouterProject, RouterResult } from "../shared/router.ts";
 import { api, ApiError, fmtDate, messageOf } from "./data.ts";
 import { useLive } from "./live.ts";
+import { EventSourceSettings } from "./event-source-settings.tsx";
 import { Agents, Rules, Settings } from "./manage.tsx";
 import { EventFeed, RunDetail, Runs } from "./runs.tsx";
 import type { Act } from "./runs.tsx";
@@ -227,10 +228,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
         {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
-          pid === "settings" ? (simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addProject} theme={theme}
+          pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addProject} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel></div></>) : state ? <>
+            </Panel></div></>}<EventSourceSettings csrf={csrf} projects={work.projects} /></> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}

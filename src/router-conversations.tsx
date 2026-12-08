@@ -110,17 +110,19 @@ function TaskCard({ turn, root, csrf, revision, policy, related }: {
   useEffect(() => {
     const stop = new AbortController();
     const url = root + "/tasks/" + turn.requestId + (detail ? "?detail=1" : "");
-    void api<RouterTaskMemory | null>(url, { csrf, signal: stop.signal }).then(setTask, () => {
+    void api<RouterTaskMemory | null>(url, { csrf, signal: stop.signal }).then((value) => {
+      if (!stop.signal.aborted) setTask(value);
+    }, () => {
       if (!stop.signal.aborted) setTask(null);
     });
     return () => stop.abort();
   }, [csrf, root, turn.requestId, detail, revision, controlRevision, policy]);
   const pending = task?.control?.actions.some(({ status }) => ["queued", "posting", "unknown"].includes(status));
   useEffect(() => {
-    if (!pending) return;
+    if (!pending && task !== null) return;
     const timer = window.setInterval(() => refresh((old) => old + 1), 3500);
     return () => clearInterval(timer);
-  }, [pending]);
+  }, [pending, task === null]);
   const access = task?.control;
 
   async function update(path: string, body: object, sent = false) {

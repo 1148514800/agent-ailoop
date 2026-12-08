@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { privateDirectory } from "../agent-autoloop/host/files.ts";
 import type { RouterConversation, RouterTurn } from "../shared/router-memory.ts";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind, TaskActionStatus } from "../shared/router-controls.ts";
-import { eventSchema, eventStore } from "./router-event-store.ts";
+import { eventSchema, eventStore, eventUpgrade } from "./router-event-store.ts";
 import { RouterError } from "./router.ts";
 
 export type MemorySession = RouterConversation & { directoryIdentity: string | null; policyRevision: number };
@@ -54,8 +54,9 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 3) return;
-      if (version === 2) { db.exec(eventSchema); return; }
+      if (version === 4) return;
+      if (version === 3) { db.exec(eventUpgrade); return; }
+      if (version === 2) { db.exec(eventSchema + eventUpgrade); return; }
       if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
@@ -93,7 +94,7 @@ export function openRouterMemory(home: string) {
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
       `);
-      db.exec(eventSchema);
+      db.exec(eventSchema + eventUpgrade);
     });
   } catch (error) {
     db.close();
@@ -229,7 +230,7 @@ export function openRouterMemory(home: string) {
     setPolicy(id: string, policy: ExecutionPolicy) {
       transaction(() => {
         if (policy === "smart" && session(id)?.archived !== null) throw new RouterError(409, "请先恢复会话。");
-        db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1 WHERE id=? AND policy<>?").run(policy, id, policy);
+        db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1,events_after=? WHERE id=? AND policy<>?").run(policy, Date.now(), id, policy);
         if (policy === "chat") discardSession(id);
       });
     },

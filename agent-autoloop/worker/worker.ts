@@ -346,6 +346,10 @@ export function createWorker({
   }
 
   function endWith(entry: Entry, result: Result) {
+    if (result.subscribe && !entry.job.subscriptionRequests) {
+      const { subscribe: _requested, ...compatible } = result;
+      result = compatible;
+    }
     if (entry.retryManually && result.outcome === "failed" && entry.why !== "cancel") {
       const { session, usage } = result;
       result = {

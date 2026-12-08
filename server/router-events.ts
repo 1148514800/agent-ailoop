@@ -1,4 +1,6 @@
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
+import { validSubscriptionRequest } from "../agent-autoloop/protocol/validate.ts";
 import { githubSigned } from "../agent-autoloop/plugins/github/signature.ts";
 import type { GithubCIEvent } from "../shared/router-events.ts";
 import type { openRouterMemory, MemorySession } from "./router-memory-store.ts";
@@ -6,11 +8,24 @@ import type { createTaskControl } from "./router-task-control.ts";
 import { modelText, RouterError, type RouterModelConfig } from "./router.ts";
 
 type Store = ReturnType<typeof openRouterMemory>;
-type Route = { project: string; secret: string; slow: boolean };
+type Route = { project: string; secret: string; slow: boolean; auto?: boolean; revision?: string; changed?: number };
 const repoName = /^[a-z0-9_.-]{1,100}\/[a-z0-9_.-]{1,100}$/;
 const shaName = /^[0-9a-f]{40}$/;
 const conclusions = new Set(["success", "failure", "cancelled", "skipped", "neutral", "timed_out", "action_required", "stale", "startup_failure"]);
 const day = 86_400_000;
+const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
+const sourceRevision = (route: Route) => route.revision ??
+  createHash("sha256").update(JSON.stringify([route.project, route.secret, route.slow, route.auto === true])).digest("hex");
+
+function selector(body: Record<string, unknown>) {
+  const { workflow, run, attempt, historyHours } = body;
+  if ([workflow, run, attempt].some((value) => value !== undefined && !positive(value)) ||
+      (historyHours !== undefined && (!Number.isInteger(historyHours) || Number(historyHours) < 0 || Number(historyHours) > 24))) {
+    throw new RouterError(400, "工作流、Run、尝试编号或补匹配窗口无效。");
+  }
+  return { workflow: workflow as number | undefined, run: run as number | undefined,
+    attempt: attempt as number | undefined, historyHours: historyHours as number | undefined };
+}
 
 export function parseEventRoutes(raw: string | undefined): ReadonlyMap<string, Route> {
   const routes = new Map<string, Route>();
@@ -22,8 +37,8 @@ export function parseEventRoutes(raw: string | undefined): ReadonlyMap<string, R
   for (const [repo, route] of Object.entries(input)) {
     if (!repoName.test(repo) || !route || typeof route.project !== "string" || !/^[a-z0-9][a-z0-9-]{0,60}$/.test(route.project) ||
         typeof route.secret !== "string" || route.secret.length < 32 ||
-        (route.slow !== undefined && typeof route.slow !== "boolean")) throw new Error("事件来源配置字段无效。");
-    routes.set(repo, { ...route, slow: route.slow === true });
+        ([route.slow, route.auto].some((flag) => flag !== undefined && typeof flag !== "boolean"))) throw new Error("事件来源配置字段无效。");
+    routes.set(repo, { project: route.project, secret: route.secret, slow: route.slow === true, auto: route.auto === true });
   }
   return routes;
 }
@@ -43,13 +58,13 @@ export function githubCI(routes: ReadonlyMap<string, Route>, headers: IncomingHt
   const occurred = Date.parse(run?.updated_at);
   if (!Number.isSafeInteger(run?.id) || run.id < 1 || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1 ||
       typeof run.head_sha !== "string" || !shaName.test(run.head_sha) || run.status !== "completed" ||
-      !conclusions.has(run.conclusion) || !Number.isFinite(occurred)) throw new RouterError(400, "CI 完成事件字段无效。");
+      (run.workflow_id !== undefined && !positive(run.workflow_id)) || !conclusions.has(run.conclusion) || !Number.isFinite(occurred)) throw new RouterError(400, "CI 完成事件字段无效。");
   const headRepo = run.head_repository?.full_name;
   const filtered = typeof headRepo !== "string" || headRepo.toLowerCase() !== repo ? "提交来源仓库不在授权范围内。" :
     occurred < now - day || occurred > now + 60_000 ? "事件已过期或时间无效。" : undefined;
   const event: GithubCIEvent = {
     id: repo + ":" + run.id + ":" + run.run_attempt, type: "workflow_run.completed", repo,
-    sha: run.head_sha, run: run.id, attempt: run.run_attempt, conclusion: run.conclusion, occurred,
+    sha: run.head_sha, ...(positive(run.workflow_id) && { workflow: run.workflow_id }), run: run.id, attempt: run.run_attempt, conclusion: run.conclusion, occurred,
   };
   return { event, route, filtered };
 }
@@ -87,16 +102,104 @@ export function createRouterEvents(options: {
   model?: typeof classifyEvent;
 }) {
   const { db, control, routes } = options;
+  let envGenerations: ReturnType<Store["events"]["syncEnvironment"]> | undefined;
+  const environment = (repo: string, route: Route): Route => {
+    envGenerations ??= db().events.syncEnvironment(new Map([...routes].map(([name, item]) => [name, sourceRevision(item)])));
+    return { ...route, ...envGenerations.get(repo) };
+  };
+  const configured = () => {
+    if (!envGenerations && !routes.size) envGenerations = db().events.syncEnvironment(new Map());
+    const result = new Map<string, Route>();
+    for (const row of db().events.sources()) {
+      if (row.enabled) result.set(row.repo, { project: row.project, secret: row.secret, slow: !!row.slow,
+        auto: !!row.auto, revision: row.revision, changed: row.changed });
+    }
+    for (const [repo, route] of routes) result.set(repo, environment(repo, route));
+    return result;
+  };
+  const validSource = (item: NonNullable<ReturnType<Store["events"]["get"]>>) => {
+    const route = configured().get(db().events.packed(item).repo);
+    return !!route && route.project === item.project && sourceRevision(route) === item.sourceRevision;
+  };
+  const proposalPages = new Map<string, number>();
+  const syncProposals = async (record: MemorySession, task: ReturnType<Store["task"]> & {}, signal: AbortSignal) => {
+    const database = db();
+    if (database.pendingStop(task.id) || database.inFlight(task.id)) return;
+    const { snapshot, origin } = await control.state(record, task, signal, false, proposalPages.get(task.id));
+    if (snapshot?.proof?.subscriptionBefore) proposalPages.set(task.id, snapshot.proof.subscriptionBefore);
+    else if (snapshot) proposalPages.delete(task.id);
+    if (!snapshot?.proof?.subscriptionRequests?.length || !control.format(record, task, origin, snapshot).canFollowUp) return;
+    await options.project(record);
+    const current = configured();
+    for (const { run, created, finished, requests } of snapshot.proof.subscriptionRequests.slice(0, 64)) {
+      requests.slice(0, 5).forEach((request, position) => {
+        if (!validSubscriptionRequest(request)) return;
+        const route = current.get(request.repo);
+        if (!route || route.project !== record.projectId || created < (route.changed ?? 0)) return;
+        database.events.proposeSubscription(task.id, run, position, created, finished, request, record.policyRevision,
+          sourceRevision(route), route.auto === true);
+      });
+    }
+  };
+  let taskCursor = 0;
   return {
+    initialize() { if (routes.size) configured(); },
+    settings(body?: Record<string, unknown>) {
+      const store = db().events;
+      const saved = store.sources();
+      if (!body) return [
+        ...[...routes].map(([repo, route]) => ({
+          repo, project: route.project, slow: route.slow, auto: route.auto === true, enabled: true,
+          managed: true, received: store.latestForSource(repo, sourceRevision(environment(repo, route)))?.received ?? null,
+          problem: store.latestForSource(repo, sourceRevision(environment(repo, route)))?.reason ?? null,
+        })),
+        ...saved.filter(({ repo }) => !routes.has(repo)).map(({ repo, project, enabled, slow, auto, revision, received, problem }) =>
+          ({ repo, project, enabled: !!enabled, slow: !!slow, auto: !!auto, revision, received, problem, managed: false })),
+      ];
+      if (typeof body.repo !== "string" || !repoName.test(body.repo)) throw new RouterError(400, "请输入小写的 owner/repo。");
+      const repo = body.repo;
+      const old = saved.find((row) => row.repo === repo);
+      if (body.test === true) {
+        const route = configured().get(repo);
+        if (!route) throw new RouterError(409, "请先启用事件来源。");
+        const bytes = Buffer.from(JSON.stringify({ action: "completed", repository: { full_name: repo },
+          workflow_run: { id: 1, workflow_id: 1, run_attempt: 1, updated_at: new Date().toISOString(),
+            head_sha: "0".repeat(40), status: "completed", conclusion: "success", head_repository: { full_name: repo } } }));
+        const check = githubCI(new Map([[repo, route]]), { "x-github-event": "workflow_run", "x-github-delivery": randomUUID(),
+          "x-hub-signature-256": "sha256=" + createHmac("sha256", route.secret).update(bytes).digest("hex") }, bytes);
+        return { ok: !!check.event && !check.filtered };
+      }
+      if (routes.has(repo)) throw new RouterError(409, "此来源由环境变量管理。");
+      if (typeof body.project !== "string" || !/^[a-z0-9][a-z0-9-]{0,60}$/.test(body.project) ||
+          typeof body.enabled !== "boolean" || typeof body.slow !== "boolean" || typeof body.auto !== "boolean" ||
+          !(body.expected === null || typeof body.expected === "string")) throw new RouterError(400, "来源配置有缺失或无效字段。");
+      const secret = body.secret === undefined ? old?.secret : body.secret;
+      if (typeof secret !== "string" || secret.length < 32 || secret.length > 256 || /[\r\n]/.test(secret))
+        throw new RouterError(400, "签名密钥需要 32 到 256 个字符。");
+      store.saveSource({ repo, project: body.project, secret, enabled: Number(body.enabled), slow: Number(body.slow),
+        auto: Number(body.auto), revision: randomUUID(), changed: Date.now() }, body.expected);
+      control.start();
+      return { ok: true };
+    },
     permits(request: string) {
       const store = db().events;
       const item = store.actionEvent(request);
-      return !item || routes.get(store.packed(item).repo)?.project === item.project;
+      return !item || validSource(item);
     },
     receive(headers: IncomingHttpHeaders, bytes: Buffer) {
-      const { event, route, filtered, reason } = githubCI(routes, headers, bytes);
+      let intake;
+      try { intake = githubCI(configured(), headers, bytes); }
+      catch (error) {
+        try {
+          const name = JSON.parse(bytes.toString()).repository?.full_name;
+          if (typeof name === "string" && error instanceof RouterError) db().events.noteSource(name.toLowerCase(), error.message);
+        } catch { /* An unparseable body has no source to identify. */ }
+        throw error;
+      }
+      const { event, route, filtered, reason } = intake;
       if (!event || !route) return { status: "ignored", reason };
-      const result = db().events.record(event, route.project, route.slow, filtered);
+      const result = db().events.record(event, route.project, route.slow, filtered, sourceRevision(route));
+      db().events.noteSource(event.repo, filtered ?? null);
       control.start();
       // Do not disclose subscriptions or their state to a source.
       return { received: true, duplicate: result.duplicate };
@@ -106,38 +209,72 @@ export function createRouterEvents(options: {
       if (!record.projectId) throw new RouterError(409, "任务没有绑定项目。");
       const store = db().events;
       if (!body) {
-        const available = [...routes].filter(([, route]) => route.project === record.projectId).map(([repo]) => repo);
-        return { ...store.list(taskId, record.projectId), available };
+        const available = [...configured()].filter(([, route]) => route.project === record.projectId).map(([repo]) => repo);
+        const snapshot = store.list(taskId, record.projectId);
+        const proposals = snapshot.proposals.map(({ sourceRevision: revision, ...row }) => {
+          const route = configured().get(row.request.repo);
+          return { ...row, status: row.status === "pending" && (!route || sourceRevision(route) !== revision) ? "revoked" : row.status };
+        });
+        return { ...snapshot, available, proposals };
       }
       const fields = Object.keys(body).sort().join(",");
+      if (fields === "approve,position,proposal" && positive(body.proposal) && Number.isInteger(body.position) &&
+          Number(body.position) >= 0 && Number(body.position) < 5 && typeof body.approve === "boolean") {
+        const row = store.proposal(taskId, body.proposal, Number(body.position));
+        if (!row) throw new RouterError(404, "没有此订阅提议。");
+        if (body.approve) {
+          await options.project(record);
+          const { snapshot, origin } = await control.state(record, task, signal, false);
+          if (!snapshot || !control.format(record, task, origin, snapshot).canFollowUp) {
+            throw new RouterError(409, "当前任务无法授权后续事件。");
+          }
+        }
+        const route = configured().get(row.request.repo);
+        if (body.approve && (!route || route.project !== record.projectId)) throw new RouterError(409, "事件来源未授权。");
+        store.confirmProposal(taskId, body.proposal, Number(body.position), body.approve, route ? sourceRevision(route) : "");
+        control.start();
+        return { ok: true };
+      }
+      if (fields === "stopWaiting" && body.stopWaiting === true) return store.stopWaiting(taskId) ?? { ok: true };
       if (fields === "revoke" && typeof body.revoke === "string") return store.remove(taskId, body.revoke) ?? { ok: true };
       if (fields === "approve,event" && typeof body.event === "string" && typeof body.approve === "boolean") {
         await options.project(record);
         const item = store.get(body.event);
-        if (!item || routes.get(store.packed(item).repo)?.project !== record.projectId) throw new RouterError(409, "事件来源未授权。");
+        if (!item || !validSource(item) || item.project !== record.projectId) throw new RouterError(409, "事件来源未授权。");
         return store.confirm(body.event, taskId, body.approve) ?? { ok: true };
       }
-      if (fields !== "hours,repo,sha" || typeof body.repo !== "string" || typeof body.sha !== "string" ||
+      if (Object.keys(body).some((key) => !["hours", "repo", "sha", "workflow", "run", "attempt", "historyHours"].includes(key)) ||
+          typeof body.repo !== "string" || typeof body.sha !== "string" ||
           !shaName.test(body.sha) || !Number.isInteger(body.hours) || Number(body.hours) < 1 || Number(body.hours) > 168 ||
-          routes.get(body.repo)?.project !== record.projectId) throw new RouterError(400, "请填写已授权仓库、完整提交 SHA 和 1 到 168 小时有效期。");
+          configured().get(body.repo)?.project !== record.projectId) throw new RouterError(400, "请填写已授权仓库、完整提交 SHA 和 1 到 168 小时有效期。");
       await options.project(record);
       const { snapshot } = await control.state(record, task, signal, false);
       if (!snapshot || !control.format(record, task, db().turn(task.origin)!, snapshot).canFollowUp) {
         throw new RouterError(409, "当前任务无法授权后续事件。");
       }
-      return store.create(taskId, body.repo, body.sha, Date.now() + Number(body.hours) * 3_600_000, record.policyRevision);
+      const route = configured().get(body.repo);
+      if (!route || route.project !== record.projectId) throw new RouterError(409, "事件来源授权已变更。");
+      const created = store.create(taskId, body.repo, body.sha, Date.now() + Number(body.hours) * 3_600_000,
+        record.policyRevision, selector(body), sourceRevision(route));
+      control.start();
+      return created;
     },
     async advance(signal: AbortSignal) {
       const database = db();
       const store = database.events;
+      if (configured().size) {
+        const candidates = store.candidates(taskCursor);
+        taskCursor = candidates.at(-1)?.sequence ?? 0;
+        await Promise.allSettled(candidates.map((task) => syncProposals(database.session(task.sessionId)!, task, signal)));
+      }
       let classified = false;
       for (const item of store.pending()) {
         if (signal.aborted) return;
         if (item.status === "unclassified" && classified) continue;
         store.defer(item.id);
         const event = store.packed(item);
-        const route = routes.get(event.repo);
-        if (!route || route.project !== item.project) {
+        const route = configured().get(event.repo);
+        if (!route || !validSource(item)) {
           store.update(item.id, "discarded", "事件来源授权已撤销。");
           continue;
         }

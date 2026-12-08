@@ -201,3 +201,29 @@ test("a v0.5.1 queued approval is pinned or refused on the first upgraded claim"
   assert.equal(job.continuation, "resume");
   assert.equal(job.session, "native");
 });
+
+test("a scoped successful receipt preserves subscription requests across replay without routing them", () => {
+  const { w, first, current, finish } = fixture();
+  assert.equal(first.subscriptionRequests, true);
+  const result = {
+    subscribe: [
+      {
+        type: "workflow_run.completed",
+        repo: "fixture/repo",
+        sha: "a".repeat(40),
+        workflow_id: 20,
+        expires_in_hours: 24,
+      },
+    ],
+  };
+  assert.throws(() => finish(first, { subscribe: [{ ...result.subscribe[0], task: "different" }] }));
+  finish(first, result);
+  assert.equal(finish(first, result).duplicate, true);
+  w.restart();
+  const requests = current().subscriptionRequests;
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].run, first.run);
+  assert.deepEqual(requests[0].requests, result.subscribe);
+  assert.equal(current().stage.session, "native");
+  assert.equal(current().active.length, 0);
+});

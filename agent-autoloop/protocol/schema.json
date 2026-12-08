@@ -286,6 +286,24 @@
           },
           "maxItems": 10
         },
+        "subscribe": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": ["type", "repo", "sha", "expires_in_hours"],
+            "additionalProperties": false,
+            "properties": {
+              "type": { "const": "workflow_run.completed" },
+              "repo": { "type": "string", "pattern": "^[a-z0-9_.-]{1,100}/[a-z0-9_.-]{1,100}$" },
+              "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+              "workflow_id": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "run_id": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "attempt": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "expires_in_hours": { "type": "integer", "minimum": 1, "maximum": 168 }
+            }
+          }
+        },
         "events": {
           "type": "array",
           "items": {

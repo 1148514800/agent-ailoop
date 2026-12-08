@@ -229,7 +229,15 @@ export function sameExecution(view: View, run: Row) {
   );
 }
 
-export function taskProjection(view: View, id: number, anchor: number, key: string, reports: boolean, before?: number) {
+export function taskProjection(
+  view: View,
+  id: number,
+  anchor: number,
+  key: string,
+  reports: boolean,
+  before?: number,
+  proposalsBefore?: number,
+) {
   const root = view.get("runs", id);
   const origin = root && taskOrigin(view, root);
   if (!origin || origin.root.id !== id || origin.event.id !== anchor || origin.event.key !== key)
@@ -257,6 +265,7 @@ export function taskProjection(view: View, id: number, anchor: number, key: stri
     stopping: !!run.cancel_at,
   });
   const page = reports ? view.select("runs", thread, 11, true, before) : [];
+  const proposalPage = view.select("runs", { ...thread, subscriptions: { not: null } }, 65, true, proposalsBefore);
   return {
     root: id,
     anchor,
@@ -272,6 +281,13 @@ export function taskProjection(view: View, id: number, anchor: number, key: stri
     approvals: approvals.map(({ id, title }) => ({ id, title })),
     waiting: waiting || timers.length > 0,
     stopped,
+    subscriptionRequests: proposalPage.slice(0, 64).map((run) => ({
+      run: run.id,
+      created: Date.parse(run.created_at),
+      finished: Date.parse(run.finished_at),
+      requests: JSON.parse(run.subscriptions) as import("../protocol/validate.ts").SubscriptionRequest[],
+    })),
+    subscriptionBefore: proposalPage.length > 64 ? proposalPage[63].id : null,
     ...(reports && {
       history: page.slice(0, 10).map((run) => ({ ...statusRow(run), detail: run.detail })),
       before: page.length > 10 ? page[9].id : null,
@@ -330,6 +346,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     agent: { ...agent, id: run.agent, ...(execution?.providerRef && { providerRef: execution.providerRef }) },
     session: run.session ?? run.resume,
     ...(run.continuation && { continuation: run.continuation }),
+    ...(taskOrigin(view, run) && { subscriptionRequests: true as const }),
     askFirst: rules.askFirst,
     context: {
       events: events.map(({ key: id, source, type, subject, summary, detail, link, received_at: receivedAt, hops }) => {
