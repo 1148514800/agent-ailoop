@@ -134,7 +134,9 @@ test("semantic proposals whitelist candidate refs and consume a persistent model
   store.events.confirm(id, task, true);
   const action = store.events.get(id)!.action!;
   store.saveAction(task, action, "follow_up", "CI marker", false);
-  assert.equal(store.events.list(task, "demo").subscriptions[0].status, "active");
+  assert.equal(store.events.list(task, "demo").subscriptions[0].status, "consumed");
+  assert.equal(store.events.record(signal(26), "demo", true).status, "ignored");
+  assert.equal(store.events.permitAction(action, task), true);
   store.events.remove(task, String(subscription.id));
   assert.equal(store.action(action)?.status, "discarded");
   assert.equal(store.events.permitAction(action, task), false);

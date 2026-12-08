@@ -76,7 +76,7 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
   const eligible = (row: StoredEvent) => !!row.task && own(row.task, revisionsOf(row)[row.task]) &&
     row.status !== "discarded" && Date.now() - row.received <= 86_400_000 && !!row.subscription &&
     !!db.prepare("SELECT 1 FROM router_subscriptions WHERE id=? AND status=? AND expires>?")
-      .get(row.subscription, row.path === "fast" ? "consumed" : "active", Date.now());
+      .get(row.subscription, "consumed", Date.now());
   return {
     get, packed, revisionsOf, own, update, revoke, eligible,
     permitAction(request: string, task: string) {
@@ -175,11 +175,8 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
         const subs = matched(event.repo, row.project, Date.now(), row.path === "fast" ? event.sha : undefined);
         const sub = offered(row, subs).find((item) => item.task === task);
         if (!sub) throw new RouterError(409, "任务的事件订阅已失效。");
-        if (row.path === "fast") assign(id, sub);
-        else {
-          db.prepare("UPDATE router_events SET task=?,subscription=?,action=?,status='waiting',reason='用户已确认关联。' WHERE id=?")
-            .run(task, sub.id, randomUUID(), id);
-        }
+        assign(id, sub);
+        if (row.path === "slow") update(id, "waiting", "用户已确认关联。");
       });
     },
     list(task: string, project: string) {
