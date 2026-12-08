@@ -35,7 +35,7 @@ function json(res: ServerResponse, status: number, value: unknown, hub?: Hub) {
   res.end(hub ? redact(value, hub) : JSON.stringify(value));
 }
 
-async function readObject(req: IncomingMessage): Promise<Row> {
+async function readBody(req: IncomingMessage, max: number) {
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new RequestError(415, "请求必须使用 JSON。");
   }
@@ -43,11 +43,16 @@ async function readObject(req: IncomingMessage): Promise<Row> {
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 16_384) throw new RequestError(413, "请求内容过长。");
+    if (size > max) throw new RequestError(413, "请求内容过长。");
     chunks.push(chunk);
   }
+  return Buffer.concat(chunks);
+}
+
+async function readObject(req: IncomingMessage): Promise<Row> {
+  const body = await readBody(req, 16_384);
   try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString());
+    const parsed = JSON.parse(body.toString());
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
   } catch { /* Invalid JSON also gets the object error. */ }
   throw new RequestError(400, "请求必须是一个 JSON 对象。");
@@ -162,6 +167,14 @@ export function createConsole(options: {
       if (!url.pathname.startsWith("/api/")) {
         if ((req.method === "GET" || req.method === "HEAD") && options.frontend) return await options.frontend(req, res);
         throw new RequestError(404, "没有这个地址。");
+      }
+      if (url.pathname === "/api/router/events/github" && req.method === "POST" && !url.search) {
+        if (req.headers.origin || req.headers["sec-fetch-site"] ||
+            !["127.0.0.1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) {
+          throw new RequestError(403, "事件入口仅接受本机签名转发。");
+        }
+        if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
+        return json(res, 202, options.routerMemory.receiveEvent(req.headers, await readBody(req, 256 * 1024)));
       }
       if ((req.headers.origin && req.headers.origin !== origin) ||
           (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin") ||

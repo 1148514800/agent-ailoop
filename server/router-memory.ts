@@ -1,3 +1,4 @@
+import { createRouterEvents, parseEventRoutes } from "./router-events.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -14,11 +15,12 @@ import { DispatchUnknown, type RouterHandler } from "./router-dispatch.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import { classify, RouterError } from "./router.ts";
 import type { RouterModelConfig } from "./router.ts";
+import { isPlanChoice } from "./execution-plans.ts";
 import { validProject } from "./router-rule-config.ts";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX = Number.MAX_SAFE_INTEGER;
-type Prepared = { execution: ExecuteDecision; proposal?: string; policyRevision?: number };
+type Prepared = { execution: ExecuteDecision; executionProfile?: string; proposal?: string; policyRevision?: number };
 const requestId = (value: unknown) => {
   if (typeof value !== "string" || !UUID.test(value)) throw new RouterError(400, "请求编号无效。");
   return value;
@@ -33,6 +35,8 @@ const publicTurn = ({ sequence, requestId, content, answer, status, created, eve
 export function createRouterMemory(options: {
   home: string; router: RouterHandler; config(): Promise<RouterModelConfig>;
   loadHub(): Promise<Hub>; modelKeys(): Promise<(string | undefined)[]>; model?: typeof classify;
+  eventRoutes?: ReturnType<typeof parseEventRoutes>;
+  eventModel?: Parameters<typeof createRouterEvents>[0]["model"];
 }) {
   let store: ReturnType<typeof openRouterMemory> | undefined;
   let closing = false;
@@ -59,14 +63,20 @@ export function createRouterMemory(options: {
     }
     return { projectId: record.projectId, projectScope: record.projectScope };
   };
-  const control = createTaskControl({ database: db, router: options.router, project, clean: async (value) => cleanMemory(value, await secrets()) });
+  const control = createTaskControl({ database: db, router: options.router, project,
+    clean: async (value) => cleanMemory(value, await secrets()), beforePoll: (signal) => events.advance(signal),
+    permits: (request) => events.permits(request) });
+  const events = createRouterEvents({ db, control, project, config: options.config,
+    routes: options.eventRoutes ?? parseEventRoutes(process.env.AUTOLOOP_EVENT_ROUTES), model: options.eventModel,
+    clean: async (value) => cleanMemory(value, await secrets()) });
   const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean, before?: number) => {
     const link = memoryLink(record, row);
     return link ? options.router.memoryTask(link, signal, detailed, before).catch(() => null) : Promise.resolve(null);
   };
   const renderTurn = (entry: StoredTurn): RouterTurn => {
     const action = db().action(entry.requestId);
-    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }) };
+    const relation = db().events.related(entry.requestId);
+    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }), ...relation };
   };
   const answerTask = async (record: ReturnType<typeof session>, row: StoredTurn | undefined, signal: AbortSignal) => {
     const result = row && await task(record, row, signal, true);
@@ -111,7 +121,7 @@ export function createRouterMemory(options: {
         };
         await authorize();
         const result = await options.router.memorySubmit(
-          { ...await project(record), requestId: row.dispatchId, message: prepared.proposal ?? row.content, executionProfile: "auto" },
+          { ...await project(record), requestId: row.dispatchId, message: prepared.proposal ?? row.content, executionProfile: prepared.executionProfile ?? "auto" },
           signal, prepared.execution, row.hubIdentity!, async () => { await authorize(); }, () => {
             const live = database.session(record.id);
             if (live?.policyRevision !== prepared.policyRevision || live?.policy !== "smart" || live.archived !== null) {
@@ -142,7 +152,7 @@ export function createRouterMemory(options: {
   }
 
   async function message(record: ReturnType<typeof session>, body: Record<string, unknown>, signal: AbortSignal) {
-    requireFields(body, "requestId", "content", "allowExecution");
+    requireFields(body, "requestId", "content", "allowExecution", "executionProfile");
     const id = requestId(body.requestId);
     if (typeof body.content !== "string" || !body.content.trim() || !body.content.isWellFormed() ||
         [...body.content].length > ROUTER_MESSAGE_LIMIT || (body.allowExecution !== undefined && typeof body.allowExecution !== "boolean")) {
@@ -153,11 +163,24 @@ export function createRouterMemory(options: {
     const privateValues = await secrets();
     const content = cleanMemory(original, privateValues);
     if (content !== original) throw new RouterError(400, "消息包含可能的凭据，请移除后重试。");
-    const previous = db().turn(id);
-    const digest = previous?.sessionId === record.id && previous.content === content
-      ? previous.digest : createHash("sha256").update(content).digest("hex");
     const database = db();
+    const related = /^请发起独立新任务，关联任务 (T[1-9]\d*)。新的执行目标：([\s\S]*)$/u.exec(content);
+    const originalTask = related && explicitTask(record, related[1], MAX);
+    if (related && (!originalTask?.runId || !related[2].trim())) {
+      throw new RouterError(400, "请核对本会话关联的原任务并填写新的执行目标。");
+    }
+    const profile = body.executionProfile;
+    if (profile !== undefined && (!related || !(profile === "auto" || profile === "default" || isPlanChoice(profile)))) {
+      throw new RouterError(400, "关联任务的执行方案无效。");
+    }
+    const selectedProfile = typeof profile === "string" ? profile : "auto";
+    const previous = database.turn(id);
+    const previousRelation = previous && database.events.related(id);
+    const digest = previous?.sessionId === record.id && previous.content === content &&
+        (previousRelation?.executionProfile ?? "auto") === selectedProfile
+      ? previous.digest : createHash("sha256").update(related ? JSON.stringify([content, selectedProfile]) : content).digest("hex");
     let { entry, claimed } = database.begin(record.id, id, digest, content, allowed);
+    if (originalTask) database.events.relate(id, originalTask.requestId, selectedProfile);
     if (claimed) {
       try {
         const recoveredAction = database.action(id);
@@ -227,7 +250,7 @@ export function createRouterMemory(options: {
             throw new RouterError(400, "任务描述包含可能的凭据，请改写为单条明确任务。");
           }
           const proposal = description && description !== content ? description : undefined;
-          stored = { execution, proposal, policyRevision: record.policyRevision };
+          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: selectedProfile };
           if (proposal) answer = "请确认是否派发以下任务描述：\n\n" + proposal;
         }
         entry = database.decide(id, entry.lease, stored ? "ready" : "done", answer, stored && JSON.stringify(stored), identity);
@@ -304,6 +327,9 @@ export function createRouterMemory(options: {
       if (body.approve !== undefined && typeof body.approve !== "boolean") throw new RouterError(400, "确认参数无效。");
       return control.review(record, requestId(parts[2]), body.approve, signal);
     }
+    if (parts.length === 4 && parts[1] === "tasks" && parts[3] === "subscriptions") {
+      return events.manage(record, requestId(parts[2]), method === "POST" ? body : undefined, signal);
+    }
     if (parts.length === 3 && parts[1] === "tasks") {
       const row = db().turn(requestId(parts[2]));
       if (!row || row.sessionId !== record.id) throw new RouterError(404, "该任务不属于当前会话。");
@@ -331,6 +357,7 @@ export function createRouterMemory(options: {
   }
 
   return {
+    receiveEvent: events.receive,
     start() {
       if (existsSync(join(options.home, "router-memory", "router-memory.sqlite"))) control.start();
     },

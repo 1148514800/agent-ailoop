@@ -150,7 +150,7 @@ function conversationDecision(content: string, context: RouterContext): Conversa
   return decisionOf(content, ["default"], true);
 }
 
-async function modelText(response: Response) {
+export async function modelText(response: Response) {
   const reader = response.body?.getReader();
   if (!reader) throw new RouterModelError(502, BAD_OUTPUT, "protocol");
   const decoder = new TextDecoder();

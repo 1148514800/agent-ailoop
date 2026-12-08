@@ -606,3 +606,9 @@ Owner 可以通过 `GET /v1/runs/:root/task?anchor=:event&anchorKey=:key` 查询
 来源按版本提交事件时可加 `X-Autoloop-Managed-Task: 1` 标记持续任务，`0` 标记独立任务。老版本已记录的唯一 Router 事项通道按兼容规则识别。持续任务的审批、定时复查和人工续办可派发带 `continuation: resume` 的 Job。Hub 固定原规则、执行配置和会话，只派给声明 `continuations=1` 的 Worker，并在领取时重新核对。无法核对原会话的旧复查会进入人工核对。现有通用事件和非持续任务仍按原协议执行。
 
 `POST /v1/runs/:root/control` 的 `supplement` 与 `resume` 共用严格续接，但补充不能重启 Hub 已接收停止的任务。用户主动续办或确认重新开始后可创建新执行阶段。停止仅作用于仍有活动轮次、审批或复查的任务。若 Hub 先收到完成回执，后来的停止会返回冲突；若先收到停止，随后到达的完成报告仍保留。旧客户端仍可读取由原操作键保存的回执。
+
+### 由 CI 事件续办已有任务
+
+控制台的签名 CI 入口和订阅记录属于协调层。Hub 接到的仍是既有 `/v1/runs/:root/control` 的 `supplement`，GitHub 签名或来源身份不授予 Hub Owner、Source、Worker 权限。原事件的仓库、提交、尝试次数和结论随补充内容传入，既有规则、审批与严格原生续接继续生效。Worker 正常回执继续使用 `/v1/runs/:id/result`。
+
+Owner 任务投影现在同时返回 `executionMatches`，用于区分丢失原生会话与当前执行配置发生变化。该提示不改变 Hub 提交和领取时的执行检查。

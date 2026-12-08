@@ -1,16 +1,13 @@
 // GitHub webhooks, checked against the repository's secret and turned into events: `issues.opened`,
 // `pull_request.labeled`, `issue_comment.created` and so on, the object's number as the subject. In rules.json:
 //   "sources": { "github": { "name": "GitHub", "adapter": "github" } }, and AGENT_AUTOLOOP_SECRET_GITHUB in secrets.env.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { githubSigned } from "./signature.ts";
 import { fit } from "../../worker/contract.ts";
 
 type Input = { headers: Record<string, string | string[] | undefined>; body: string; secret: string };
 
 export default function github({ headers, body, secret }: Input) {
-  const sign = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
-  const given = String(headers["x-hub-signature-256"] ?? "");
-  const signed = secret && given.length === sign.length && timingSafeEqual(Buffer.from(given), Buffer.from(sign));
-  if (!signed) throw new Error("signature");
+  if (!githubSigned(body, secret, String(headers["x-hub-signature-256"] ?? ""))) throw new Error("signature");
   const kind = String(headers["x-github-event"] ?? "");
   if (kind === "ping") return [];
   const payload = JSON.parse(body);

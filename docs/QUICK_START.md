@@ -30,3 +30,17 @@ Windows 和 macOS 用户可双击仓库根目录的启动脚本。浏览器打�
 首次引导可以随时退出。从「设置」点击「打开首次使用引导」即可继续。状态显示「已配置，待验证」时，查看 AI 连接是否完成测试，以及当前项目的执行助手是否上线。控制台刷新状态时只读取本地状态。
 
 使用 Antigravity 时，先在终端运行 `agy` 完成官方登录。扫描到 CLI 后，阅读网页说明并选择「完全访问本机」，再将它绑定到项目。进入高级模式的「高级选项 → 执行方案」可继承 CLI 默认模型，或从 `agy models` 的本机列表中选型。只读及工作区限写暂不开放。 [Antigravity 验收报告](V0.4.9_REPORT.md)
+
+## 等待 GitHub CI 结果
+
+1. 在控制台进程启动环境配置 `AUTOLOOP_EVENT_ROUTES`。每个小写 `owner/repo` 映射到一个控制台项目 ID。每仓库使用现有、至少 32 字符的签名密钥。可选的 `slow: true` 允许语义分类并要求用户确认。配置示例中的 secret 为占位符。只把实际密钥注入控制台进程。
+
+   ```json
+   {"owner/repo":{"project":"your-project","secret":"replace_with_your_existing_webhook_secret","slow":false}}
+   ```
+
+2. 在项目的持续会话中启用智能执行。打开任务卡片的「事件订阅」，选仓库，输入完整 40 字符提交 SHA 和有效期，创建一次性订阅。
+3. 由已授权的本机转发方将 GitHub `workflow_run` 的原始 JSON 字节 POST 到 `http://127.0.0.1:4175/api/router/events/github`，保留 `X-GitHub-Event`、`X-GitHub-Delivery`、`X-Hub-Signature-256` 和 `Content-Type: application/json`。本机接口仅识别已完成的 CI，同一签名正文不能重编码。外部 GitHub 服务无法直接回调本机回环地址。
+4. 在卡片查看匹配原因、是否调用模型、交付状态和续办 Run。多个任务命中时，在选中的任务卡片确认交付。已排队的事件可通过撤销订阅撤回。已向 Hub 提交的工作沿用原有停止按钮处理。
+
+每次订阅只匹配一次。若同一提交有多个工作流，最先匹配的完成事件消费订阅。配置变化需要用当前执行方案创建关联新任务时，可从任务卡片点「准备关联新任务」，选择方案并补全新目标。

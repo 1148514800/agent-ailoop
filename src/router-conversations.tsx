@@ -4,11 +4,12 @@ import type { RouterProject } from "../shared/router.ts";
 import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
 import { api, messageOf } from "./data.ts";
 import { taskLabels } from "../shared/router-progress.ts";
+import { TaskSubscriptions } from "./task-subscriptions.tsx";
 import { TaskMarkdown } from "./task-markdown.tsx";
 
 const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
-type Draft = { requestId: string; content: string };
+type Draft = { requestId: string; content: string; executionProfile?: string };
 
 export function useConversations(csrf: string, enabled: boolean) {
   const [items, setItems] = useState<RouterConversation[]>([]);
@@ -77,8 +78,8 @@ function ActionSummary({ entry, review, canApprove }: {
   </div>;
 }
 
-function TaskCard({ turn, root, csrf, revision, policy }: {
-  turn: RouterTurn; root: string; csrf: string; revision: number; policy: ExecutionPolicy;
+function TaskCard({ turn, root, csrf, revision, policy, related }: {
+  turn: RouterTurn; root: string; csrf: string; revision: number; policy: ExecutionPolicy; related(ref: string): void;
 }) {
   const [task, setTask] = useState<RouterTaskMemory | null>();
   const [detail, setDetail] = useState(false);
@@ -150,6 +151,9 @@ function TaskCard({ turn, root, csrf, revision, policy }: {
     {detail && older.map((report, index) => <TaskMarkdown key={index} value={report} />)}
     {detail && historyError && <p role="alert">{historyError}</p>}
     {detail && cursor && <button type="button" disabled={loadingHistory} onClick={() => void loadOlder()}>加载更早的结果</button>}
+    {access?.executionChanged && <p>原执行配置已改变。请用当前项目的执行方案创建关联的新任务。
+      {policy === "smart" && <button type="button" onClick={() => related(access.ref)}>准备关联新任务</button>}</p>}
+    {access && <TaskSubscriptions rootRun={task?.runId ?? null} currentStage={access.stage} currentStatus={task ? taskLabels[task.status] : undefined} route={root + "/tasks/" + access.id + "/subscriptions"} csrf={csrf} canSubscribe={access.canFollowUp} />}
     {access && policy === "smart" && !control && <div className="conversation-control-buttons">
       {taskActionKindsFor(access).map((kind) => <button type="button" key={kind} onClick={() => {
         setControl(kind); setInstruction(""); setRequest(crypto.randomUUID()); setError("");
@@ -189,6 +193,7 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
   const [page, setPage] = useState<RouterConversationPage | null>(null);
   const [target, setTarget] = useState(projects.some(({ id, scope, error }) => id === selected && scope && !error) ? selected : "");
   const [message, setMessage] = useState("");
+  const [linkedPlan, setLinkedPlan] = useState("auto");
   const [policy, setPolicy] = useState<ExecutionPolicy>("chat");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -218,7 +223,8 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
   }
 
   function send(again?: Draft) {
-    const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim() };
+    const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
+      ...(message.startsWith("请发起独立新任务，关联任务 ") && { executionProfile: linkedPlan }) };
     if (!next.content) return;
     setDraft(next);
     void action(async () => {
@@ -287,9 +293,11 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
       {!page?.turns.length && !id && <p className="muted">在这里继续对话，或为项目发起任务并查询结果。</p>}
       {page?.turns.map((turn) => <article key={turn.requestId} className="conversation-turn">
         <div className="conversation-user"><small>你</small><p>{turn.content}</p></div>
+        {turn.relatedRef && <small>关联原任务 {turn.relatedRef}</small>}
         {turn.answer && <div className="conversation-answer"><small>Router</small><TaskMarkdown value={turn.answer} /></div>}
         {turn.eventId !== null && <TaskCard turn={turn} root={root} csrf={csrf} revision={revision + recheck}
-          policy={conversation?.archived === null ? conversation.policy : "chat"} />}
+          policy={conversation?.archived === null ? conversation.policy : "chat"}
+          related={(ref) => { setLinkedPlan("auto"); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
         {turn.action && <ActionSummary entry={turn.action} canApprove={conversation?.policy === "smart" && conversation.archived === null}
           review={(approve) => void action(async () => {
             await api(root + "/actions/" + turn.action!.requestId, { csrf, body: { approve } });
@@ -302,10 +310,17 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
             setRecheck((value) => value + 1);
           })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : turn.status === "blocked" || turn.status === "cancelled" ? "重试原派发" : "核对原任务"}</button>}
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
-          onClick={() => send({ requestId: turn.requestId, content: turn.content })}>重试原消息</button>}
+          onClick={() => send({ requestId: turn.requestId, content: turn.content, executionProfile: turn.executionProfile })}>重试原消息</button>}
       </article>)}
     </div>
     {(!id || conversation?.archived === null) && <form className="conversation-compose" onSubmit={(event) => { event.preventDefault(); send(); }}>
+      {message.startsWith("请发起独立新任务，关联任务 ") && <label>新任务执行方案
+        <select disabled={busy || !!draft} value={linkedPlan} onChange={(event) => setLinkedPlan(event.target.value)}>
+          <option value="auto">按新任务匹配</option>
+          <option value="default">项目当前默认</option>
+          {currentProject?.plans?.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={"plan:" + id}>{name}</option>)}
+        </select>
+      </label>}
       <textarea aria-label="会话消息" placeholder="输入下一条消息…" maxLength={4000} value={message} disabled={busy || !!draft}
         onChange={(event) => setMessage(event.target.value)} />
 

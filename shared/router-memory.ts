@@ -12,6 +12,8 @@ export type RouterTurnStatus = "thinking" | "ready" | "checking" | "unknown" | "
 export type RouterTurn = {
   sequence: number; requestId: string; content: string; allowExecution: boolean; answer: string | null;
   action?: RouterTaskAction;
+  relatedRef?: string;
+  executionProfile?: string;
   status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;
 };
 
