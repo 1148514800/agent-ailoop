@@ -357,16 +357,20 @@ async function route(call: Call): Promise<Response> {
     const key = searchParams.get("anchorKey") ?? "";
     const reports = searchParams.get("reports") === "1";
     const before = searchParams.has("before") ? Number(searchParams.get("before")) : undefined;
+    const proposalsBefore = searchParams.has("proposalsBefore")
+      ? Number(searchParams.get("proposalsBefore"))
+      : undefined;
     if (
       !Number.isSafeInteger(anchor) ||
       anchor < 1 ||
       !key ||
       key.length > 200 ||
-      (before !== undefined && (!reports || !Number.isSafeInteger(before) || before < 1))
+      (before !== undefined && (!reports || !Number.isSafeInteger(before) || before < 1)) ||
+      (proposalsBefore !== undefined && (!Number.isSafeInteger(proposalsBefore) || proposalsBefore < 1))
     ) {
       throw new InputError("任务查询参数无效");
     }
-    return json(taskProjection(call.view, runId, anchor, key, reports, before));
+    return json(taskProjection(call.view, runId, anchor, key, reports, before, proposalsBefore));
   }
   if (action === "control") {
     requireKey(call, "owner");

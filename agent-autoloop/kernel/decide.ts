@@ -667,6 +667,10 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     error: null,
     cancel_at: null,
     ...(result.detail && { detail: result.detail }),
+    ...(result.subscribe?.length &&
+      !run.cancel_at &&
+      !!(result.session || taskSession(run)) &&
+      taskOrigin(draft.view, run) && { subscriptions: JSON.stringify(result.subscribe) }),
   });
   closeOpen(draft, (key) => key === `run:${id}:failing`, "后来跑成了");
   closeOpen(draft, (key) => key === `run:${id}:unknown`, "结果回来了");

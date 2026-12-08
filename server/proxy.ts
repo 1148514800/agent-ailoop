@@ -234,6 +234,21 @@ export function createConsole(options: {
         if (!res.destroyed) json(res, 200, result);
         return;
       }
+      if (url.pathname === "/api/router/event-sources" && !url.search && (req.method === "GET" || req.method === "POST")) {
+        if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
+        if (!["127.0.0.1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) {
+          throw new RequestError(403, "事件来源只能从本机控制台管理。");
+        }
+        const body = req.method === "POST" ? await readObject(req) : undefined;
+        if (body && body.test !== true) {
+          const projects = await options.router?.projects(session.stop.signal);
+          if (!projects?.projects.some(({ id, scope, error }) => id === body.project && scope && !error)) {
+            throw new RouterError(400, "请选择已有的有效项目。");
+          }
+        }
+        res.setHeader("cache-control", "no-store");
+        return json(res, 200, options.routerMemory.eventSettings(body));
+      }
       const settingsPath = "/api/router/config";
       const readSettings = req.method === "GET" && url.pathname === settingsPath;
       const settingsAction = req.method !== "POST" ? undefined :

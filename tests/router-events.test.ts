@@ -134,10 +134,12 @@ test("semantic proposals whitelist candidate refs and consume a persistent model
   store.events.confirm(id, task, true);
   const action = store.events.get(id)!.action!;
   store.saveAction(task, action, "follow_up", "CI marker", false);
-  assert.equal(store.events.list(task, "demo").subscriptions[0].status, "consumed");
-  assert.equal(store.events.record(signal(26), "demo", true).status, "ignored");
+  assert.equal(store.events.list(task, "demo").subscriptions[0].status, "active");
+  assert.equal(store.events.record(signal(26), "demo", true).status, "waiting");
   assert.equal(store.events.permitAction(action, task), true);
   store.events.remove(task, String(subscription.id));
+  assert.equal(store.events.permitAction(action, task), true);
+  store.setPolicy(store.task(task)!.sessionId, "chat");
   assert.equal(store.action(action)?.status, "discarded");
   assert.equal(store.events.permitAction(action, task), false);
   assert.equal(store.events.get(signal(24).id)?.status, "ignored");
@@ -155,11 +157,9 @@ test("slow routing requires approval and a failed model leaves no task action", 
     const route = parseEventRoutes(JSON.stringify({ [repo]: { project: "demo", secret, slow: true } }));
     const failing = signal(30, { sha: "f".repeat(40) });
     const proposed = signal(31, { sha: "c".repeat(40) });
-    store.events.record(failing, "demo", true);
-    store.events.record(proposed, "demo", true);
     let calls = 0;
     const events = createRouterEvents({ db: () => store, routes: route,
-      control: {} as ReturnType<typeof import("../server/router-task-control.ts").createTaskControl>,
+      control: { start() {} } as ReturnType<typeof import("../server/router-task-control.ts").createTaskControl>,
       project: async () => {}, clean: async (value) => value,
       config: async () => ({ endpoint: new URL("http://localhost:1"), key: "fixture", model: "fixture" }),
       model: async (_, event, candidates) => {
@@ -169,6 +169,8 @@ test("slow routing requires approval and a failed model leaves no task action", 
       },
     });
     const abort = new AbortController();
+    receiveFixture(events, failing);
+    receiveFixture(events, proposed);
     await events.advance(abort.signal);
     assert.equal(store.events.get(failing.id)?.status, "model_error");
     await events.advance(abort.signal);
@@ -178,4 +180,83 @@ test("slow routing requires approval and a failed model leaves no task action", 
     assert.equal(calls, 2);
     assert.equal(store.actions(task).length, 0);
   } finally { store.close(); }
+});
+
+test("recent unassigned CI matches once after registration with exact workflow and attempt selectors", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "ailoop-event-history-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let store = openRouterMemory(home);
+  const { task, revision } = makeTask(store);
+  const early = signal(61, { workflow: 12, attempt: 2 });
+  store.events.record(early, "demo", false, undefined, "fixture-source");
+  store.events.record(signal(62, { workflow: 13, attempt: 2 }), "demo", false);
+  store.events.record(signal(63, { workflow: 12, attempt: 2 }), "demo", false, "未授权分支");
+  store.events.record(signal(64, { workflow: 12, attempt: 2, occurred: Date.now() - 86_400_001 }), "demo", false);
+  store.close();
+  store = openRouterMemory(home);
+  try {
+    const selector = { workflow: 12, attempt: 2, historyHours: 24 };
+    const first = store.events.create(task, repo, sha, Date.now() + 60000, revision, selector, "fixture-source");
+    assert.equal(first.status, "consumed");
+    assert.equal(store.events.create(task, repo, sha, Date.now() + 60000, revision, selector, "fixture-source").id, first.id);
+    assert.equal(store.events.get(early.id)?.task, task);
+    assert.equal(store.events.record(early, "demo", false).duplicate, true);
+    for (const run of [62, 63, 64]) assert.equal(store.events.get(signal(run).id)?.action, null);
+  } finally { store.close(); }
+});
+
+function receiveFixture(events: ReturnType<typeof import("../server/router-events.ts").createRouterEvents>, event: GithubCIEvent) {
+  const bytes = Buffer.from(JSON.stringify({ action: "completed", repository: { full_name: event.repo },
+    workflow_run: { id: event.run, workflow_id: event.workflow, run_attempt: event.attempt, head_sha: event.sha,
+      status: "completed", conclusion: event.conclusion, updated_at: new Date(event.occurred).toISOString(),
+      head_repository: { full_name: event.repo } } }));
+  return events.receive({ "x-github-event": "workflow_run", "x-github-delivery": randomUUID(),
+    "x-hub-signature-256": "sha256=" + createHmac("sha256", secret).update(bytes).digest("hex") }, bytes);
+}
+
+test("trusted task receipts require project scope and human approval when auto is off", async () => {
+  const { createRouterEvents } = await import("../server/router-events.ts");
+  const home = await mkdtemp(join(tmpdir(), "ailoop-event-proposal-"));
+  let store = openRouterMemory(home);
+  try {
+    const { task, record } = makeTask(store);
+    const session = () => store.session(record.id)!;
+    const permitted = { type: "workflow_run.completed", repo, sha, workflow_id: 8, expires_in_hours: 1 };
+    const receipt = { run: 1, created: Date.now(), finished: Date.now(), requests: [
+      permitted, { ...permitted, repo: "fixture/foreign" }, { ...permitted, project: "injected" },
+    ] };
+    const control = {
+      owns: () => store.task(task)!,
+      state: async () => ({ snapshot: { proof: { subscriptionRequests: [receipt] } } }),
+      format: () => ({ canFollowUp: true }),
+      start() {},
+    } as unknown as Parameters<typeof createRouterEvents>[0]["control"];
+    const events = createRouterEvents({ db: () => store, routes: parseEventRoutes(JSON.stringify({
+      "fixture/foreign": { project: "other", secret },
+    })), control, project: async () => {}, clean: async (value) => value, config: async () => { throw Error("unexpected model"); } });
+    assert.deepEqual(events.settings({ repo, project: "demo", secret, expected: null, auto: false, enabled: true, slow: false }), { ok: true });
+    receipt.created = Date.now() + 1;
+    const sources = events.settings();
+    assert.ok(Array.isArray(sources));
+    const source = sources.find((item) => item.repo === repo);
+    assert.ok(source && "revision" in source);
+    assert.doesNotMatch(JSON.stringify(sources), new RegExp(secret));
+    await events.advance(new AbortController().signal);
+    store.close();
+    store = openRouterMemory(home);
+    await events.advance(new AbortController().signal);
+    assert.equal(store.events.list(task, "demo").proposals.length, 1);
+    assert.equal(store.events.list(task, "demo").subscriptions.length, 0);
+    assert.deepEqual(await events.manage(session(), task, { proposal: 1, position: 0, approve: true }, new AbortController().signal), { ok: true });
+    assert.equal(store.events.list(task, "demo").subscriptions.length, 1);
+    receiveFixture(events, signal(80, { workflow: 8 }));
+    const operation = store.events.get(signal(80).id)!.action!;
+    assert.equal(events.permits(operation), true);
+    events.settings({ repo, project: "demo", expected: source.revision, auto: false, enabled: false, slow: false });
+    assert.equal(events.permits(operation), false);
+    assert.throws(() => receiveFixture(events, signal(81, { workflow: 8 })), /未授权/);
+  } finally {
+    store.close();
+    await rm(home, { recursive: true, force: true });
+  }
 });

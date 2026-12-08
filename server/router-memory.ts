@@ -133,6 +133,7 @@ export function createRouterMemory(options: {
         );
         if (result.action !== "execute") throw new Error("Unexpected Router decision");
         accepted = true;
+        control.start();
         return database.complete(row.requestId, result.eventId, result.run?.id ?? null, null);
       } catch (error) {
         if (!(error instanceof DispatchUnknown) && !accepted && (!posted || error instanceof RouterError)) {
@@ -146,6 +147,7 @@ export function createRouterMemory(options: {
     const current = database.turn(row.requestId)!;
     if (current.status !== "checking" && current.status !== "unknown") return current;
     const confirmed = await task(record, current, signal, false);
+    if (confirmed) control.start();
     return confirmed
       ? database.complete(row.requestId, confirmed.eventId, confirmed.runId, null)
       : database.complete(row.requestId, null, null, "中台尚未确认提交结果。可再次核对原请求。");
@@ -358,7 +360,9 @@ export function createRouterMemory(options: {
 
   return {
     receiveEvent: events.receive,
+    eventSettings: events.settings,
     start() {
+      events.initialize();
       if (existsSync(join(options.home, "router-memory", "router-memory.sqlite"))) control.start();
     },
     route(...args: Parameters<typeof handle>) {

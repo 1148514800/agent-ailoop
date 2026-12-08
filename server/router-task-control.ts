@@ -50,11 +50,11 @@ export function createTaskControl(options: {
   let active: Promise<void> | undefined;
   const stop = new AbortController();
 
-  async function state(record: MemorySession, target: StoredTask, signal: AbortSignal, detailed: boolean) {
+  async function state(record: MemorySession, target: StoredTask, signal: AbortSignal, detailed: boolean, proposalsBefore?: number) {
     const store = options.database();
     const origin = store.turn(target.origin)!;
     const link = memoryLink(record, origin);
-    const snapshot = link && await options.router.memoryTask(link, signal, detailed).catch(() => null);
+    const snapshot = link && await options.router.memoryTask(link, signal, detailed, undefined, proposalsBefore).catch(() => null);
     return { link, snapshot, origin };
   }
 
@@ -133,7 +133,7 @@ export function createTaskControl(options: {
       ].join("\n\n") : action.instruction || "请在原任务基础上继续，先核对目前的成果和剩余工作。";
       const receipt = await options.router.memoryControl(link, proof, action.kind, action.hubKey, await options.clean(instruction), signal, async () => {
         await options.project(record);
-        posted = !signal.aborted && db.startAction(action.requestId);
+        posted = !signal.aborted && (!options.permits || options.permits(action.requestId)) && db.startAction(action.requestId);
         return posted;
       });
       return receipt ? accepted(receipt) : db.action(action.requestId)!;

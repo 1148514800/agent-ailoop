@@ -23,6 +23,7 @@ export type Job = {
     timeout?: number;
   };
   session: string | null;
+  subscriptionRequests?: true;
   continuation?: "resume" | "fresh";
   askFirst: string[];
   context: {

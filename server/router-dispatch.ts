@@ -40,7 +40,7 @@ type HubSource = Hub & { source: NonNullable<Hub["source"]> };
 export type MemoryLink = { requestId: string; hubIdentity: string; projectScope: string; eventId: number | null; runId: number | null };
 export type MemoryTaskProof = {
   root: number; stage: number; nativeSession: string | null; assistant: string; use: string;
-  anchor: number; anchorKey: string; complete: boolean; executionMatches?: boolean; stages: number[];
+  anchor: number; anchorKey: string; complete: boolean; executionMatches?: boolean; subscriptionRequests?: ReturnType<typeof taskProjection>["subscriptionRequests"]; subscriptionBefore?: number | null; stages: number[];
 };
 type ControlReceipt = { event: number; run: number | null; type: string };
 
@@ -551,7 +551,7 @@ export function createRouter(options: {
     return identity;
   }
 
-  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean, before?: number): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
+  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean, before?: number, proposalsBefore?: number): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
     const hub = await loadSource();
     if (memoryHubIdentity(hub) !== link.hubIdentity) return null;
     const saved = await routerRecords(join(dataHome(), "router-requests"), link.requestId).request();
@@ -573,6 +573,7 @@ export function createRouter(options: {
     const params = new URLSearchParams({ anchor: String(found.event), anchorKey });
     if (detailed) params.set("reports", "1");
     if (before !== undefined) params.set("before", String(before));
+    if (proposalsBefore !== undefined) params.set("proposalsBefore", String(proposalsBefore));
     const upstream = await fetch(hub.url + "/v1/runs/" + run.run + "/task?" + params, {
       redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
       headers: { authorization: "Bearer " + hub.owner },
@@ -595,7 +596,7 @@ export function createRouter(options: {
         ...(detailed && { historyBefore: current.before ?? null }),
         proof: { root: run.run, stage: stage.id, nativeSession: stage.session ?? null,
           assistant: clean(stage.assistant || "", 100), use: stage.use || "", anchor: found.event, anchorKey,
-          complete: !!stage.use, executionMatches: current.executionMatches, stages: [stage.id] } };
+          complete: !!stage.use, executionMatches: current.executionMatches, subscriptionRequests: current.subscriptionRequests, subscriptionBefore: current.subscriptionBefore, stages: [stage.id] } };
     }
     await upstream.body?.cancel();
     if (upstream.status !== 404) return null;

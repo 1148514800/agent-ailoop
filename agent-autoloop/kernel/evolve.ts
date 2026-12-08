@@ -35,6 +35,7 @@ const indexes: Partial<Record<Table, string[][]>> = {
     ["rule", "lane", "state", "id"],
     ["rule", "lane", "id"],
     ["rule", "lane", "manual", "id"],
+    ["rule", "lane", "subscriptions", "id"],
     ["id"],
     ["finished_at"],
   ],

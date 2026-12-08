@@ -23,6 +23,18 @@ export function addUsage(total: Usage | undefined, more: Usage | undefined): Usa
     if (more[field] !== undefined) result[field] = (result[field] ?? 0) + more[field];
   return result;
 }
+export type SubscriptionRequest = {
+  type: "workflow_run.completed";
+  repo: string;
+  sha: string;
+  workflow_id?: number;
+  run_id?: number;
+  attempt?: number;
+  expires_in_hours: number;
+};
+
+export const subscriptionRepo = /^[a-z0-9_.-]{1,100}\/[a-z0-9_.-]{1,100}$/;
+export const subscriptionSha = /^[0-9a-f]{40}$/;
 export type Result = {
   outcome: "done" | "nothing" | "failed" | "cancelled";
   summary?: string;
@@ -34,6 +46,7 @@ export type Result = {
   notice?: Notice[];
   resolve?: { card: number; reason: string }[];
   later?: Later[];
+  subscribe?: SubscriptionRequest[];
   events?: EventInput[];
 };
 export type Rejected = { card?: number; what?: string; reason: string };
@@ -154,6 +167,23 @@ const validUsage = (usage: unknown) =>
   (isItem(usage) &&
     Object.values(usage as Item).every((count) => typeof count === "number" && Number.isFinite(count) && count >= 0));
 
+const positiveId = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
+export function validSubscriptionRequest(input: unknown): input is SubscriptionRequest {
+  if (!isItem(input)) return false;
+  const item = input as Item;
+  return (
+    only(item, ["type", "repo", "sha", "workflow_id", "run_id", "attempt", "expires_in_hours"]) &&
+    item.type === "workflow_run.completed" &&
+    typeof item.repo === "string" &&
+    subscriptionRepo.test(item.repo) &&
+    typeof item.sha === "string" &&
+    subscriptionSha.test(item.sha) &&
+    [item.workflow_id, item.run_id, item.attempt].every((value) => value === undefined || positiveId(value)) &&
+    positiveId(item.expires_in_hours) &&
+    Number(item.expires_in_hours) <= 168
+  );
+}
+
 export function parseResult(input: unknown): Result {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     throw new InputError("结果要是一个 JSON 对象");
@@ -171,6 +201,7 @@ export function parseResult(input: unknown): Result {
       "notice",
       "resolve",
       "later",
+      "subscribe",
       "events",
     ])
   ) {
@@ -194,6 +225,8 @@ export function parseResult(input: unknown): Result {
   if (!listOf(result.later, 10, validLater)) {
     throw new InputError("later 每一项要有 key，以及带时区的 at 和 about，或者 cancel: true，最多 10 项");
   }
+  if (!listOf(result.subscribe, 5, validSubscriptionRequest))
+    throw new InputError("subscribe 最多五项，每项须提供有效 CI 仓库、提交和有效期");
   if (result.events !== undefined) {
     if (!items(result.events, 100)) throw new InputError("events 最多 100 项");
     result.events = result.events.map(parseEvent);
