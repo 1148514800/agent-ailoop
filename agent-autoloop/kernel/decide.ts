@@ -17,6 +17,7 @@ import {
   pauseOf,
   routingOf,
   sourceOf,
+  sameExecution,
   taskOrigin,
   taskProjection,
   taskSession,
@@ -318,19 +319,6 @@ function sweep(draft: Draft) {
   }
 }
 
-function sameExecution(draft: Draft, run: Row) {
-  const previous = configuration(draft.view, run.rules_version);
-  const original = ruleOf(previous, run.rule);
-  const current = ruleNamed(draft, run.rule);
-  return (
-    !!original &&
-    !!current &&
-    current.to === run.agent &&
-    JSON.stringify([original, previous.agents[run.agent], previous.askFirst]) ===
-      JSON.stringify([current, draft.rules.agents[run.agent], draft.rules.askFirst])
-  );
-}
-
 function claimNext(draft: Draft, worker: string, claim: string, providers = false, continuations = false) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
@@ -342,7 +330,7 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
     if (run.state !== "queued") return false;
     const continuation = run.continuation;
     if (continuation && !continuations) return false;
-    if (continuation && (!sameExecution(draft, run) || (continuation === "resume" && !run.resume))) {
+    if (continuation && (!sameExecution(draft.view, run) || (continuation === "resume" && !run.resume))) {
       stopRun(draft, run, "执行配置已改变", "需人工核对：原执行配置或会话已改变。", "继续任务前请重新核对");
       return false;
     }
@@ -451,7 +439,7 @@ function controlRun(draft: Draft, root: number, input: Row) {
       !rule ||
       pauseOf(draft.view, rule, draft.now) ||
       previous.id !== from ||
-      !sameExecution(draft, previous) ||
+      !sameExecution(draft.view, previous) ||
       revision !== rulesRevision(draft.rules)
     ) {
       throw new Conflict("任务或执行配置已改变，暂不能继续");
@@ -514,7 +502,7 @@ function pinContinuation(draft: Draft, queued: Row, trigger: Row, origin: Row) {
     !!trigger.session &&
     trigger.session === origin.session &&
     trigger.agent === origin.agent &&
-    sameExecution(draft, origin) &&
+    sameExecution(draft.view, origin) &&
     (!queued.continuation || (queued.continuation === "resume" && queued.resume === trigger.session));
   const pinned = put(draft, "runs", queued.id, {
     continuation: "resume",

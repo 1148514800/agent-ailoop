@@ -128,6 +128,8 @@ test("rule changes at approval time and missing native receipts require manual r
   w.call("answer", current().approvals[0].id, { choice: 0 });
   assert.equal(claim(1), null);
   assert.match(current().stage.summary, /需人工核对/);
+  assert.equal(current().executionMatches, false);
+  assert.throws(() => control("fresh", 2, current().stage.id, null), /执行配置已改变/);
 
   const other = fixture();
   other.finish(other.first);
@@ -135,6 +137,7 @@ test("rule changes at approval time and missing native receipts require manual r
   const job = other.claim(1);
   other.finish(job, { session: "unexpected" });
   assert.match(other.current().stage.summary, /需人工核对/);
+  assert.equal(other.current().executionMatches, true);
   assert.throws(() => other.control("resume", 2, job.run));
   const fresh = other.control("fresh", 3, job.run, null);
   const next = other.claim(3);

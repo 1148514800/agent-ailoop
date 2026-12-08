@@ -24,10 +24,11 @@ export function visibleAction({ requestId, taskId, kind, instruction, status, ru
 function abilities(record: MemorySession, snapshot: Snapshot, pending: StoredAction[], pendingStop: boolean, uncertain: boolean) {
   const { status, proof } = snapshot;
   const authorized = record.policy === "smart" && record.archived === null && !!proof?.complete && status !== "unknown";
-  const replay = !!proof?.use && LOCAL_AGENT_KINDS.some((kind) => kind === proof.use);
+  const replay = proof?.executionMatches !== false && !!proof?.use && LOCAL_AGENT_KINDS.some((kind) => kind === proof.use);
   const steady = (status === "done" || status === "nothing" || status === "cancelled") && !!proof?.nativeSession;
 
   return {
+    executionChanged: proof?.executionMatches === false,
     canFollowUp: authorized && replay && !pendingStop &&
       ((running.has(status) && status !== "stopping") || ((status === "done" || status === "nothing") && steady)),
     canResume: authorized && replay && steady && !uncertain && !pendingStop,
@@ -41,6 +42,8 @@ function abilities(record: MemorySession, snapshot: Snapshot, pending: StoredAct
 export function createTaskControl(options: {
   database(): Store; router: Pick<RouterHandler, "memoryTask" | "memoryControl">; project(record: MemorySession): Promise<unknown>;
   clean(text: string): Promise<string>;
+  beforePoll?(signal: AbortSignal): Promise<void>;
+  permits?(request: string): boolean;
 }) {
   const runningActions = new Set<string>();
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +82,10 @@ export function createTaskControl(options: {
       idle = undefined;
       active = (async () => {
         const pending = options.database().pending();
-        await Promise.allSettled(pending.map((action) => advance(action, stop.signal)));
+        await Promise.allSettled([
+          ...pending.map((action) => advance(action, stop.signal)),
+          options.beforePoll?.(stop.signal),
+        ]);
       })().catch(() => {}).finally(() => {
         active = undefined;
         if (!stop.signal.aborted) processInBackground();
@@ -98,6 +104,9 @@ export function createTaskControl(options: {
       const record = db.session(target.sessionId)!;
       const recovering = action.status === "posting" || action.status === "unknown";
       if (!recovering && action.status !== "queued") return action;
+      if (!recovering && options.permits && !options.permits(action.requestId)) {
+        return db.finishAction(action.requestId, "discarded", "事件来源授权已撤销。");
+      }
       const { snapshot, link, origin } = await state(record, target, signal, action.kind === "restart_task");
       if (!link || !snapshot?.proof) return recovering
         ? db.finishAction(action.requestId, "unknown", "暂时无法核对原操作。") : action;

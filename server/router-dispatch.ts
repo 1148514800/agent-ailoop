@@ -40,7 +40,7 @@ type HubSource = Hub & { source: NonNullable<Hub["source"]> };
 export type MemoryLink = { requestId: string; hubIdentity: string; projectScope: string; eventId: number | null; runId: number | null };
 export type MemoryTaskProof = {
   root: number; stage: number; nativeSession: string | null; assistant: string; use: string;
-  anchor: number; anchorKey: string; complete: boolean; stages: number[];
+  anchor: number; anchorKey: string; complete: boolean; executionMatches?: boolean; stages: number[];
 };
 type ControlReceipt = { event: number; run: number | null; type: string };
 
@@ -595,7 +595,7 @@ export function createRouter(options: {
         ...(detailed && { historyBefore: current.before ?? null }),
         proof: { root: run.run, stage: stage.id, nativeSession: stage.session ?? null,
           assistant: clean(stage.assistant || "", 100), use: stage.use || "", anchor: found.event, anchorKey,
-          complete: !!stage.use, stages: [stage.id] } };
+          complete: !!stage.use, executionMatches: current.executionMatches, stages: [stage.id] } };
     }
     await upstream.body?.cancel();
     if (upstream.status !== 404) return null;

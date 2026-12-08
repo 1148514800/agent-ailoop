@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { privateDirectory } from "../agent-autoloop/host/files.ts";
 import type { RouterConversation, RouterTurn } from "../shared/router-memory.ts";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind, TaskActionStatus } from "../shared/router-controls.ts";
+import { eventSchema, eventStore } from "./router-event-store.ts";
 import { RouterError } from "./router.ts";
 
 export type MemorySession = RouterConversation & { directoryIdentity: string | null; policyRevision: number };
@@ -53,7 +54,8 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 2) return;
+      if (version === 3) return;
+      if (version === 2) { db.exec(eventSchema); return; }
       if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
@@ -90,14 +92,15 @@ export function openRouterMemory(home: string) {
         CREATE INDEX router_task_actions_pending ON router_task_actions(status,sequence);
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
-        PRAGMA user_version=2;
       `);
+      db.exec(eventSchema);
     });
   } catch (error) {
     db.close();
     throw error;
   }
 
+  const events = eventStore(db, transaction);
   const session = (id: string) => db.prepare("SELECT " + sessions + " FROM router_sessions WHERE id=?").get(id) as Session | undefined;
   const turn = (id: string) => db.prepare("SELECT " + turns + " FROM router_messages WHERE request_id=?").get(id) as StoredTurn | undefined;
   const task = (id: string) => db.prepare("SELECT " + taskColumns + " FROM router_tasks WHERE id=?").get(id) as StoredTask | undefined;
@@ -110,6 +113,8 @@ export function openRouterMemory(home: string) {
     return !!owner && owner.archived === null && owner.policy === "smart" && owner.policyRevision === revision;
   };
   function discardSession(id: string) {
+    const targets = db.prepare("SELECT id FROM router_tasks WHERE session_id=?").all(id);
+    for (const target of targets) events.revoke(String(target.id));
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='会话权限已变更。'
       WHERE status IN ('confirm','queued') AND task_id IN (SELECT id FROM router_tasks WHERE session_id=?)`).run(id);
   }
@@ -119,11 +124,13 @@ export function openRouterMemory(home: string) {
   function armStop(id: string, except: string) {
     if (inFlight(id)) throw new RouterError(409, "请先核对尚未确认的任务操作。");
     if (pendingStop(id)) throw new RouterError(409, "已有停止请求等待处理。");
+    events.revoke(id);
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='任务已请求停止。'
       WHERE task_id=? AND request_id<>? AND status IN ('queued','confirm')`).run(id, except);
   }
   return {
     close: () => db.close(),
+    events,
     session,
     turn,
     task,
@@ -151,6 +158,7 @@ export function openRouterMemory(home: string) {
           }
           return previous;
         }
+        if (!events.permitAction(request, id)) throw new RouterError(409, "事件授权已失效。");
         const target = task(id);
         if (!target) throw new RouterError(404, "没有该任务。");
         const owner = session(target.sessionId)!;
@@ -178,6 +186,10 @@ export function openRouterMemory(home: string) {
       return transaction(() => {
         const previous = action(request)!;
         const target = task(previous.taskId)!;
+        if (previous.status === "queued" && !events.permitAction(request, target.id)) {
+          db.prepare("UPDATE router_task_actions SET status='discarded',message='事件授权已失效。' WHERE request_id=?").run(request);
+          return false;
+        }
         if (previous.status !== "queued" || !sessionCanAct(target.sessionId, previous.policyRevision) ||
             (previous.kind !== "cancel_task" && pendingStop(target.id)) || inFlight(target.id)) return false;
         if (db.prepare(`SELECT 1 FROM router_task_actions WHERE task_id=? AND sequence<? AND

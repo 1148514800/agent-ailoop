@@ -215,6 +215,20 @@ export function taskThread(view: View, root: Row) {
   return { active, latest, approvals, waiting, timers, stopped };
 }
 
+export function sameExecution(view: View, run: Row) {
+  const previous = configuration(view, run.rules_version);
+  const original = ruleOf(previous, run.rule);
+  const currentRules = configuration(view);
+  const current = ruleOf(currentRules, run.rule);
+  return (
+    !!original &&
+    !!current &&
+    current.to === run.agent &&
+    JSON.stringify([original, previous.agents[run.agent], previous.askFirst]) ===
+      JSON.stringify([current, currentRules.agents[run.agent], currentRules.askFirst])
+  );
+}
+
 export function taskProjection(view: View, id: number, anchor: number, key: string, reports: boolean, before?: number) {
   const root = view.get("runs", id);
   const origin = root && taskOrigin(view, root);
@@ -252,6 +266,7 @@ export function taskProjection(view: View, id: number, anchor: number, key: stri
     source: event.source,
     subject: event.subject,
     type: event.type,
+    executionMatches: sameExecution(view, stage),
     stage: { ...statusRow(stage), session: taskSession(stage), assistant: agent?.name, use: agent?.use },
     active: active.map(statusRow),
     approvals: approvals.map(({ id, title }) => ({ id, title })),

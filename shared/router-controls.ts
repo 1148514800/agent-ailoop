@@ -18,6 +18,7 @@ export type TaskControls = {
   title: string;
   stage: number | null;
   assistant: string;
+  executionChanged?: boolean;
   canFollowUp: boolean;
   canResume: boolean;
   canStop: boolean;
