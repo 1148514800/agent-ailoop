@@ -1,3 +1,5 @@
+import { GlobalWorkbench } from "./router-global.tsx";
+import type { RouterConversation } from "../shared/router-memory.ts";
 import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, Bot, ClipboardCheck, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
@@ -158,7 +160,17 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const conversationId = independent ? null : route.query.get("conversation");
   const conversations = useConversations(csrf, pid === "router" && !independent);
   const freshConversation = () => { setConversationReset((value) => value + 1); navigate("#router"); };
-  const openConversation = (id: string) => navigate("#router?conversation=" + encodeURIComponent(id));
+  const openConversation = (id: string, task?: string) => navigate("#router?conversation=" + encodeURIComponent(id) +
+    (task ? "&task=" + encodeURIComponent(task) : ""));
+  const globalTasks = !independent && route.query.get("global") === "tasks";
+  async function newGlobalConversation() {
+    try {
+      const globalProjects = work.projects.filter(({ scope, error }) => scope && !error).slice(0, 50).map(({ id }) => id);
+      const record = await api<RouterConversation>("/router/conversations", { csrf, body: { globalProjects } });
+      openConversation(record.id);
+      void conversations.refresh();
+    } catch (error) { setToast(messageOf(error)); }
+  }
   const visibleNavigation = simple ? navigation.filter(({ id }) => id === "settings" || id === "approvals") : navigation;
   const pendingConfirmations = state?.cards.filter((card) => card.state === "open").length ?? 0;
   const needsSetup = !ai?.valid || ai.connection === "failed" || !work.projects.some((project) => project.scope && project.execution && !project.error);
@@ -178,6 +190,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <div className="rail-primary">
         <button type="button" className="rail-command rail-new" onClick={freshConversation}>
           <SquarePen size={16} /><span>新建会话</span></button>
+        <button type="button" className="rail-command" onClick={() => navigate("#router?global=tasks")}>全局任务</button>
         <button type="button" className="rail-command rail-new" disabled={routerPending} onClick={freshTask}>
         <SquarePen size={16} /><span>新建任务</span></button>
       <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
@@ -217,8 +230,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       </header>
       <main className={pid === "router" ? "content router-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
-        {pid === "router" && !independent && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
-          csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
+        {pid === "router" && globalTasks && <GlobalWorkbench csrf={csrf} projects={work.projects} revision={state?.seq ?? 0}
+          open={openConversation} create={() => void newGlobalConversation()} />}
+        {pid === "router" && !independent && !globalTasks && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
+          task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
           open={openConversation} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>
           <RouterPanel simple={simple} visible={pid === "router" && independent} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}

@@ -638,3 +638,11 @@ dialog::backdrop { background: var(--overlay); }
 .conversation-control-item p { margin: 0; white-space: pre-wrap; }
 .conversation-control-item > button { justify-self: start; }
 .conversation-compose > button { grid-column: 2; }
+
+.global-filters { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem; margin: .5rem 0; }
+.global-task-list, .global-operations { display: grid; gap: .75rem; }
+.global-task-list { overflow-y: auto; }
+.global-operations article { padding: .75rem; border: 1px solid var(--line); border-radius: .5rem; }
+.global-operations label, .global-operations a { display: block; margin-top: .35rem; }
+.global-scope { padding: .4rem 0; }
+.global-scope fieldset { border: 1px solid var(--line); border-radius: .5rem; }

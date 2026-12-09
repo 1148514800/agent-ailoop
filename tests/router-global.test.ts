@@ -1,0 +1,301 @@
+// The Console must recover only changed tasks and cannot turn recalled history into execution authority.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { openRouterMemory } from "../server/router-memory-store.ts";
+import { globalDecision, globalRecall, planData, taskPage } from "../server/router-global.ts";
+import { factFrames } from "../server/router-facts.ts";
+import { createRouterMemory } from "../server/router-memory.ts";
+import type { RouterHandler } from "../server/router-dispatch.ts";
+
+const proof = "test-hub";
+const scope = "e".repeat(64);
+const projects = ["alpha", "beta", "gamma"];
+const newTurn = (db: ReturnType<typeof openRouterMemory>, session: string, content: string) => {
+  const id = randomUUID();
+  return db.begin(session, id, id, content, true).entry;
+};
+function register(db: ReturnType<typeof openRouterMemory>, session: string, run: number, content: string) {
+  const row = newTurn(db, session, content);
+  db.decide(row.requestId, row.lease, "ready", null, "{}", proof);
+  return db.complete(row.requestId, run, run, null);
+}
+const snapshot = (run: number, status: "done" | "claimed" | "approval" = "done") => ({
+  eventId: run, runId: run, status, summary: "checked", approvals: status === "approval" ? [{ id: run, title: "review" }] : [],
+  stage: run, assistant: "Codex", plan: "Default", updated: Date.now(), finished: null,
+});
+
+test("1,000 existing tasks bootstrap locally and one new receipt jumps the historical queue across reopen", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-global-index-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let db = openRouterMemory(dir);
+  try {
+    const sessions = projects.map((id) => db.create(id, scope, id));
+    const tasks = Array.from({ length: 1000 }, (_, index) => register(db, sessions[index % 3].id, index + 1, "objective " + index));
+    const since = performance.now();
+    db.facts.reset(proof, 10);
+    const target = tasks[422];
+    const unrelated = { seq: 11, at: 1, type: "heartbeat", changes: [{ table: "seen", key: "x", row: { name: "worker" } }] };
+    const receipt = { seq: 12, at: 2, type: "result", changes: [
+      { table: "runs", key: "423", row: { id: 423, lane: "task-" + target.dispatchId, subscriptions: "redacted-at-source" } },
+    ] };
+    assert.ok(db.facts.ingest(proof, unrelated, "beat"));
+    assert.ok(db.facts.ingest(proof, receipt, "result"));
+    db.close();
+    db = openRouterMemory(dir);
+    assert.equal(db.facts.cursor()?.seq, 12);
+    assert.ok(db.facts.ingest(proof, receipt, "result"));
+    assert.equal(db.facts.ingest(proof, receipt, "replacement"), false);
+    assert.equal(db.facts.ingest("different-hub", { ...receipt, seq: 13 }, "other"), false);
+    assert.equal(db.facts.ingest(proof, { ...receipt, seq: 14 }, "gap"), false);
+    const [first] = db.facts.pending();
+    assert.equal(first.task, target.requestId);
+    db.facts.publish(first.task, first.version, snapshot(423), true);
+    assert.equal(db.facts.pending().some(({ task }) => task === first.task), false);
+    const metric = performance.now() - since;
+    t.diagnostic("1000-task bootstrap, one receipt, close/reopen and publish: " + metric.toFixed(1) + " ms, 1 affected-task projection");
+    const firstPage = taskPage(db, { before: Number.MAX_SAFE_INTEGER, limit: 4, identity: proof, projects: ["gamma"] }, []);
+    assert.equal(firstPage.items.length, 4);
+    assert.ok(firstPage.items.every(({ project }) => project === "gamma"));
+    const [updatedBefore, before] = firstPage.next!.split(":").map(Number);
+    const secondPage = taskPage(db, { before, updatedBefore, limit: 4, identity: proof, projects: ["gamma"] }, []);
+    assert.ok(secondPage.items.every(({ id }) => !firstPage.items.some((item) => item.id === id)));
+    const refreshed = taskPage(db, { search: "T" + target.sequence, before: Number.MAX_SAFE_INTEGER, limit: 4, state: "done", identity: proof }, []);
+    assert.equal(refreshed.items[0].id, target.requestId);
+    assert.equal(taskPage(db, { search: "T" + target.sequence, before: Number.MAX_SAFE_INTEGER, limit: 4, identity: null }, []).items[0].status, "unverified");
+    for (let batch = db.facts.pending(); batch.length; batch = db.facts.pending()) {
+      for (const { task, version } of batch) db.facts.publish(task, version, null, true);
+    }
+    const { createRouterEvents } = await import("../server/router-events.ts");
+    let projectionCalls = 0;
+    let modelCalls = 0;
+    const events = createRouterEvents({ db: () => db, routes: new Map(), project: async () => {}, secrets: async () => [],
+      config: async () => { modelCalls++; throw Error("unexpected model"); },
+      control: {
+        state: async (_session: unknown, task: { id: string }) => {
+          projectionCalls++;
+          assert.equal(task.id, target.requestId);
+          return { origin: target, snapshot: { ...snapshot(423), proof: { complete: true, stage: 423 } } };
+        },
+        format: () => ({ canFollowUp: true }),
+      } as unknown as Parameters<typeof createRouterEvents>[0]["control"],
+    });
+    const started = performance.now();
+    const changed = { ...receipt, seq: 13 };
+    assert.ok(db.facts.ingest(proof, changed, "receipt-13"));
+    await events.advance(new AbortController().signal);
+    assert.ok(db.facts.ingest(proof, changed, "receipt-13"));
+    await events.advance(new AbortController().signal);
+    assert.equal(projectionCalls, 1);
+    assert.equal(modelCalls, 0);
+    t.diagnostic("steady-state 1000-task receipt and duplicate: " + (performance.now() - started).toFixed(1) +
+      " ms, " + projectionCalls + " projection query, " + modelCalls + " model calls");
+    db.facts.dirty(target.requestId);
+    const obsolete = db.facts.pending().find(({ task }) => task === target.requestId)!;
+    db.facts.reset(proof, 2);
+    assert.equal(db.facts.owns(obsolete.task, obsolete.version), false);
+    db.facts.publish(obsolete.task, obsolete.version, snapshot(423), true);
+    assert.equal(db.global.explicit(target.sequence, projects)?.snapshot, null);
+    db.facts.reset("replacement", 2);
+    assert.equal(db.facts.pending().length, 0);
+    assert.equal(db.global.rows({ search: "T" + target.sequence, before: Number.MAX_SAFE_INTEGER, limit: 2 })[0].snapshot, null);
+  } finally { db.close(); }
+});
+
+test("fact SSE decodes divided UTF-8 frames and preserves the duplicate boundary hash", async () => {
+  const wire = Buffer.from('id: 1\nevent: fact\ndata: {"seq":1,"at":1,"type":"测试","changes":[]}\n\n');
+  const stream = new ReadableStream<Uint8Array>({ start(controller) {
+    for (const byte of wire) controller.enqueue(Uint8Array.of(byte));
+    controller.close();
+  } });
+  const items = [];
+  for await (const item of factFrames(stream)) items.push(item);
+  assert.equal(items[0].fact.type, "测试");
+  assert.match(items[0].fingerprint, /^[a-f0-9]{64}$/);
+});
+
+test("recall respects explicit scope and archiving; proposals freeze confirmation, target ownership and revocation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-global-grants-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = openRouterMemory(dir);
+  try {
+    const visible = db.create("alpha", scope, "alpha");
+    const hidden = db.create("beta", scope, "beta");
+    const archived = db.create("alpha", scope, "alpha");
+    const a = register(db, visible.id, 1, "review alpha");
+    const b = register(db, hidden.id, 2, "review beta private");
+    const c = register(db, archived.id, 3, "archived alpha");
+    db.setPolicy(visible.id, "smart");
+    db.archive(archived.id, true);
+    const global = db.create(null, null, null, ["alpha"]);
+    const recall = (message: string) => globalRecall(db, ["alpha"], global.id, message, proof,
+      [{ id: "alpha", name: "Alpha", rule: "alpha" }], []);
+    assert.deepEqual(recall("alpha").rows.map(({ id }) => id), [a.requestId]);
+    assert.equal(recall("query T" + c.sequence).rows[0].id, c.requestId);
+    assert.ok(!recall("query T" + b.sequence).rows.some(({ id }) => id === b.requestId));
+
+    const turn = newTurn(db, global.id, "continue alpha");
+    assert.ok(db.global.configure(global.id, ["alpha"], [{ id: "alpha", scope, identity: "alpha" }], true, 0));
+    const target = db.global.explicit(a.sequence, ["alpha"])!;
+    const operation = planData({ kind: "resume_task", instruction: "finish", task_ref: "T" + a.sequence }, { id: "alpha", rule: "alpha", name: "Alpha" },
+      target, db.session(visible.id)!.policyRevision);
+    db.global.propose(global.id, turn.requestId, turn.lease, 1, [operation, { ...operation, project: "beta" }]);
+    const [allowed, denied] = db.global.operations(turn.requestId);
+    assert.equal(db.global.authorized(allowed), undefined);
+    db.global.confirm(global.id, turn.requestId, [allowed.id, denied.id]);
+    assert.equal(db.global.get(denied.id)?.status, "cancelled");
+    const action = db.saveAction(a.requestId, allowed.id, "resume_task", "finish", false);
+    assert.ok(db.startAction(action.requestId));
+    assert.ok(db.global.configure(global.id, ["alpha"], [], false, 1));
+    assert.equal(db.action(action.requestId)?.status, "posting");
+    assert.equal(db.global.authorized(db.global.get(allowed.id)!), undefined);
+    assert.equal(db.finishAction(action.requestId, "accepted", "", 8, 9).runId, 9);
+    assert.equal(db.saveAction(a.requestId, allowed.id, "resume_task", "finish", false).hubKey, action.hubKey);
+  } finally { db.close(); }
+});
+
+test("global protocol rejects other projects, shell parameters and repeated native task targets", () => {
+  const execute = { kind: "execute", project_ref: "alpha", objective: "review", needs_plan: true,
+    requirements: { type: "coding", complexity: "simple", tools: [] } };
+  const decide = (...operations: object[]) => globalDecision(JSON.stringify({ action: "coordinate", operations }), ["alpha"], ["T1"]);
+  assert.equal(decide(execute).action, "coordinate");
+  assert.throws(() => decide({ ...execute, cwd: "/other" }), /范围外/);
+  assert.throws(() => decide({ ...execute, project_ref: "beta" }), /范围外/);
+  assert.throws(() => decide({ kind: "resume_task", task_ref: "T2", instruction: "continue" }), /范围外/);
+  assert.throws(() => decide({ kind: "cancel_task", task_ref: "T1" }, { kind: "resume_task", task_ref: "T1", instruction: "continue" }), /范围外/);
+});
+
+test("exact global commands query three projects without calling the model or Hub history", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-global-fast-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = openRouterMemory(dir);
+  for (const project of projects) register(db, db.create(project, scope, project).id, 1, project + " target");
+  const session = db.create(null, null, null, projects);
+  db.close();
+  const memory = createRouterMemory({ home: dir, router: {} as RouterHandler, config: async () => { throw Error("unexpected model"); },
+    loadHub: async () => { throw Error("offline"); }, modelKeys: async () => [] });
+  try {
+    const result = await memory.route("POST", new URL("http://localhost/api/router/conversations/" + session.id + "/messages"),
+      { requestId: randomUUID(), content: "查询所有任务" }, new AbortController().signal);
+    assert.match(JSON.stringify(result), /alpha target/);
+    assert.match(JSON.stringify(result), /beta target/);
+    assert.match(JSON.stringify(result), /gamma target/);
+    assert.match(JSON.stringify(result), /状态待核对/);
+  } finally { await memory.close(); }
+});
+
+test("fact consumer persists a replay anchor and records only the changed lane after reconnect", async (t) => {
+  const { consumeRouterFacts, hubFingerprint } = await import("../server/router-facts.ts");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-global-sse-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hub = { url: "http://127.0.0.1:1", owner: "fixture-owner", source: { name: "local", key: "fixture-source" }, secrets: [] };
+  const identity = hubFingerprint(hub)!;
+  let db = openRouterMemory(dir);
+  const record = db.create("alpha", scope, "alpha");
+  const entry = newTurn(db, record.id, "real route");
+  db.decide(entry.requestId, entry.lease, "ready", null, "{}", identity);
+  db.complete(entry.requestId, 1, 1, null);
+  const first = { seq: 1, at: Date.now(), type: "heartbeat", changes: [] };
+  const second = { seq: 2, at: Date.now(), type: "result", changes: [
+    { table: "runs", key: "1", row: { lane: "task-" + entry.dispatchId, id: 1 } },
+  ] };
+  let high = 1;
+  let streams = 0;
+  let states = 0;
+  const request = (async (url: string, init: RequestInit) => {
+    assert.match(String((init.headers as Record<string, string>).authorization), /^Bearer fixture-owner$/);
+    if (url.endsWith("/state")) { states++; return Response.json({ seq: high }); }
+    assert.ok(url.endsWith("/stream?after=0"));
+    streams++;
+    const list = high === 1 ? [first] : [first, second];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const fact of list) controller.enqueue(Buffer.from("id: " + fact.seq + "\nevent: fact\ndata: " + JSON.stringify(fact) + "\n\n"));
+        init.signal!.addEventListener("abort", () => { try { controller.close(); } catch {} }, { once: true });
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const wait = async (seq: number) => {
+    for (let i = 0; i < 100 && db.facts.cursor()?.seq !== seq; i++) await delay(5);
+    assert.equal(db.facts.cursor()?.seq, seq);
+  };
+  let consumer = consumeRouterFacts(async () => hub, () => db.facts, request);
+  try {
+    consumer.start();
+    await wait(1);
+    const pending = db.facts.pending()[0];
+    db.facts.publish(pending.task, pending.version, snapshot(1), true);
+    await consumer.close();
+    db.close();
+    db = openRouterMemory(dir);
+    assert.equal(db.facts.pending().length, 0);
+    high = 2;
+    consumer = consumeRouterFacts(async () => hub, () => db.facts, request);
+    consumer.start();
+    await wait(2);
+    assert.equal(consumer.current(), identity);
+    assert.deepEqual(db.facts.pending().map(({ task }) => task), [entry.requestId]);
+    assert.equal(streams, 2);
+    assert.equal(states, 2);
+  } finally { await consumer.close(); db.close(); }
+});
+
+test("group confirmation isolates failure and looks up an unknown receipt instead of dispatching twice", async (t) => {
+  const { DispatchUnknown } = await import("../server/router-dispatch.ts");
+  const { RouterError } = await import("../server/router.ts");
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-global-group-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const counters: string[] = [];
+  let gammaReceipt = false;
+  const projectList = projects.map((id) => ({ id, name: id, scope, rule: id, execution: {
+    agent: "codex", name: "Codex", use: "codex", worker: "local", model: null, effort: null, tier: null,
+  } }));
+  const router = {
+    projects: async () => ({ projects: projectList }),
+    memoryProject: async (id: string) => id,
+    memoryTarget: async () => proof,
+    memorySubmit: async (body: { projectId: string }, _signal: AbortSignal, _decision: unknown,
+      _hubIdentity: string, authorize: () => Promise<void>, posting: () => void) => {
+      await authorize();
+      counters.push(body.projectId);
+      if (body.projectId === "beta") throw new RouterError(409, "配置已变更。");
+      posting();
+      if (body.projectId === "gamma") throw new DispatchUnknown();
+      return { action: "execute", eventId: 1, run: { id: 1 } };
+    },
+    memoryTask: async () => gammaReceipt ? snapshot(3) : null,
+  } as unknown as RouterHandler;
+  const memory = createRouterMemory({ home: dir, router,
+    config: async () => ({ endpoint: new URL("http://127.0.0.1:1"), key: "isolated-key", model: "fixture" }),
+    loadHub: async () => { throw Error("offline"); }, modelKeys: async () => [],
+    globalModel: async () => ({ action: "coordinate", operations: projects.map((project_ref) => ({
+      kind: "execute", project_ref, objective: "read " + project_ref, needs_plan: false, requirements: { type: "coding", tools: [], complexity: "simple" },
+    })) }),
+  });
+  const call = (path: string, body: Record<string, unknown>) =>
+    memory.route("POST", new URL("http://localhost/api/router/conversations" + path), body, new AbortController().signal);
+  try {
+    const session = await call("", { globalProjects: projects }) as { id: string };
+    const path = "/" + session.id;
+    await call(path + "/scope", { projects, execution: projects });
+    const id = randomUUID();
+    const plan = await call(path + "/messages", { requestId: id, content: "分别读取三个项目的 README" }) as
+      { operations: { id: string; status: string }[] };
+    assert.equal(plan.operations.length, 3);
+    assert.equal(counters.length, 0);
+    const coordination = path + "/coordinate/" + id;
+    const confirmed = await call(coordination, { selected: plan.operations.map(({ id }) => id) }) as typeof plan;
+    assert.deepEqual(confirmed.operations.map(({ status }) => status), ["accepted", "blocked", "unknown"]);
+    await call(path + "/scope", { projects, execution: [] });
+    gammaReceipt = true;
+    const reconciled = await call(coordination, {}) as typeof plan;
+    assert.deepEqual(reconciled.operations.map(({ status }) => status), ["accepted", "blocked", "accepted"]);
+    assert.deepEqual(counters, projects);
+  } finally { await memory.close(); }
+});

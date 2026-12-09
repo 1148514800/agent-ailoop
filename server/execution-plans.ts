@@ -83,7 +83,7 @@ export function matchingPlans(entries: Entry[], rules: Rules, project: string) {
   });
 }
 
-export function choosePlan(entries: ReturnType<typeof matchingPlans>, requirements: TaskRequirements, choice: unknown, probe: boolean) {
+export function choosePlan<T extends { plan: ExecutionPlan }>(entries: readonly T[], requirements: TaskRequirements, choice: unknown, probe: boolean) {
   const satisfiesTools = (plan: ExecutionPlan) => requirements.tools.every((tool) => plan.capabilities.includes(tool));
   if (isPlanChoice(choice)) {
     const selected = entries.find(({ plan }) => plan.id === choice.slice(5));

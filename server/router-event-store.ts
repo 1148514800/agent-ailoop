@@ -179,12 +179,6 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
         .get(row.subscription, Date.now())));
   return {
     get, packed, revisionsOf, own, update, skipModel, revoke, eligible,
-    candidates(after: number) {
-      return db.prepare(`SELECT m.sequence,t.id,t.session_id AS sessionId,t.origin FROM router_tasks t
-        JOIN router_messages m ON t.origin=m.request_id JOIN router_sessions s ON s.id=t.session_id
-        WHERE m.run_id IS NOT NULL AND m.sequence>? AND s.policy='smart' AND s.archived IS NULL
-        ORDER BY m.sequence LIMIT 4`).all(after) as { sequence: number; id: string; sessionId: string; origin: string }[];
-    },
     proposeSubscription(task: string, run: number, position: number, created: number, finished: number,
       request: SubscriptionRequest, revision: number, decision: ProposalDecision) {
       transaction(() => {
