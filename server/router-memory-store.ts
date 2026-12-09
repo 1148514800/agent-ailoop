@@ -1,3 +1,4 @@
+import { globalSchema, globalStore } from "./router-global-store.ts";
 import { randomUUID } from "node:crypto";
 import { lstatSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import { privateDirectory } from "../agent-autoloop/host/files.ts";
 import type { RouterConversation, RouterTurn } from "../shared/router-memory.ts";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind, TaskActionStatus } from "../shared/router-controls.ts";
 import { eventHardeningUpgrade, eventSchema, eventStore, eventUpgrade } from "./router-event-store.ts";
+import { factSchema, factStore } from "./router-fact-store.ts";
 import { RouterError } from "./router.ts";
 
 export type MemorySession = RouterConversation & { directoryIdentity: string | null; policyRevision: number };
@@ -54,10 +56,11 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 5) return;
-      if (version === 4) { db.exec(eventHardeningUpgrade); return; }
-      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade); return; }
-      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade); return; }
+      if (version === 6) return;
+      if (version === 5) { db.exec(factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
+      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
+      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
+      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
       if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
@@ -95,7 +98,7 @@ export function openRouterMemory(home: string) {
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
       `);
-      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade);
+      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;");
     });
   } catch (error) {
     db.close();
@@ -103,6 +106,8 @@ export function openRouterMemory(home: string) {
   }
 
   const events = eventStore(db, transaction);
+  const facts = factStore(db, transaction);
+  const global = globalStore(db, transaction);
   const session = (id: string) => db.prepare("SELECT " + sessions + " FROM router_sessions WHERE id=?").get(id) as Session | undefined;
   const turn = (id: string) => db.prepare("SELECT " + turns + " FROM router_messages WHERE request_id=?").get(id) as StoredTurn | undefined;
   const task = (id: string) => db.prepare("SELECT " + taskColumns + " FROM router_tasks WHERE id=?").get(id) as StoredTask | undefined;
@@ -115,6 +120,7 @@ export function openRouterMemory(home: string) {
     return !!owner && owner.archived === null && owner.policy === "smart" && owner.policyRevision === revision;
   };
   function discardSession(id: string) {
+    global.revoke(id);
     const targets = db.prepare("SELECT id FROM router_tasks WHERE session_id=?").all(id);
     for (const target of targets) events.revoke(String(target.id));
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='会话权限已变更。'
@@ -132,7 +138,7 @@ export function openRouterMemory(home: string) {
   }
   return {
     close: () => db.close(),
-    events,
+    events, facts, global,
     session,
     turn,
     task,
@@ -165,6 +171,10 @@ export function openRouterMemory(home: string) {
         if (!target) throw new RouterError(404, "没有该任务。");
         const owner = session(target.sessionId)!;
         if (!sessionCanAct(owner.id, revision ?? owner.policyRevision)) throw new RouterError(403, "会话须启用智能执行。");
+        const coordinated = global.get(request);
+        if (coordinated && (coordinated.data.target !== id || !global.authorized(coordinated))) {
+          throw new RouterError(403, "全局会话执行授权已变更。");
+        }
         if (pendingStop(id)) throw new RouterError(409, "已有停止请求等待处理。");
         if (kind === "cancel_task" && !confirm) armStop(id, request);
         db.prepare(`INSERT INTO router_task_actions(request_id,task_id,kind,instruction,status,hub_key,policy_revision,approved)
@@ -188,7 +198,8 @@ export function openRouterMemory(home: string) {
       return transaction(() => {
         const previous = action(request)!;
         const target = task(previous.taskId)!;
-        if (previous.status === "queued" && !events.permitAction(request, target.id)) {
+        const coordinated = global.get(request);
+        if (previous.status === "queued" && (!events.permitAction(request, target.id) || (coordinated && !global.authorized(coordinated)))) {
           db.prepare("UPDATE router_task_actions SET status='discarded',message='事件授权已失效。' WHERE request_id=?").run(request);
           return false;
         }
@@ -211,13 +222,17 @@ export function openRouterMemory(home: string) {
     list(before: number, beforeId: string, search: string, archived: boolean) {
       return db.prepare(`SELECT ${sessions} FROM router_sessions
         WHERE (archived IS NOT NULL)=? AND (updated<? OR (updated=? AND id>?)) AND instr(lower(title),lower(?))>0
-        ORDER BY updated DESC,id LIMIT 41`).all(Number(archived), before, before, beforeId, search) as Session[];
+        ORDER BY updated DESC,id LIMIT 41`).all(Number(archived), before, before, beforeId, search) as unknown as Session[];
     },
-    create(projectId: string | null, scope: string | null, identity: string | null) {
+    create(projectId: string | null, scope: string | null, identity: string | null, projects?: string[]) {
       const id = randomUUID();
       const now = Date.now();
-      db.prepare("INSERT INTO router_sessions(id,title,project_id,scope,identity,created,updated,archived) VALUES (?,?,?,?,?,?,?,NULL)").run(id, "新会话", projectId, scope, identity, now, now);
-      return session(id)!;
+      return transaction(() => {
+        db.prepare("INSERT INTO router_sessions(id,title,project_id,scope,identity,created,updated,archived) VALUES (?,?,?,?,?,?,?,NULL)")
+          .run(id, "新会话", projectId, scope, identity, now, now);
+        if (projects) global.create(id, projects);
+        return session(id)!;
+      });
     },
     rename(id: string, title: string) {
       db.prepare("UPDATE router_sessions SET title=? WHERE id=?").run(title, id);
@@ -237,7 +252,7 @@ export function openRouterMemory(home: string) {
     },
     page(id: string, before: number, limit: number) {
       return db.prepare("SELECT " + turns +
-        " FROM router_messages WHERE session_id=? AND sequence<? ORDER BY sequence DESC LIMIT ?").all(id, before, limit) as StoredTurn[];
+        " FROM router_messages WHERE session_id=? AND sequence<? ORDER BY sequence DESC LIMIT ?").all(id, before, limit) as unknown as StoredTurn[];
     },
     byRef(id: string, sequence: number, before = Number.MAX_SAFE_INTEGER) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence=? AND sequence<? AND event_id IS NOT NULL`)
@@ -250,7 +265,7 @@ export function openRouterMemory(home: string) {
     },
     linked(id: string, before: number) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<?
-        AND event_id IS NOT NULL ORDER BY sequence DESC LIMIT 30`).all(id, before) as StoredTurn[];
+        AND event_id IS NOT NULL ORDER BY sequence DESC LIMIT 30`).all(id, before) as unknown as StoredTurn[];
     },
     begin(id: string, request: string, digest: string, content: string, allow: boolean) {
       return transaction(() => {
@@ -299,8 +314,8 @@ export function openRouterMemory(home: string) {
         db.prepare(`UPDATE router_messages SET status=?,event_id=?,run_id=?,answer=?
           WHERE request_id=? AND status IN ('ready','checking','unknown','blocked','cancelled')`).run(event === null ? "unknown" : "done", event, run, answer, request);
         const saved = turn(request)!;
-        if (saved.eventId !== null) db.prepare("INSERT OR IGNORE INTO router_tasks(id,session_id,origin) VALUES(?,?,?)")
-          .run(request, saved.sessionId, request);
+        if (saved.eventId !== null && db.prepare("INSERT OR IGNORE INTO router_tasks(id,session_id,origin) VALUES(?,?,?)")
+          .run(request, saved.sessionId, request).changes) facts.dirty(request);
         return saved;
       });
     },

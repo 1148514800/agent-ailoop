@@ -24,7 +24,11 @@ const model = createServer(async (req, res) => {
   const data = JSON.parse(messages[1].content.split("\n").slice(1).join("\n"));
   calls.push({ input, data });
   if (input === "等待模型") await hold;
-  const result = input === "补进报告的目录说明" ? { action: "follow_up", task_ref: data.tasks[0].taskRef, instruction: "请在报告里附上项目目录结构。" }
+  const result = input.startsWith("协调 ") ? { action: "coordinate", operations: [
+    { kind: "resume_task", task_ref: input.split(" ")[1], instruction: "在原会话继续只读核对。" },
+    { kind: "execute", project_ref: "default", objective: "在另一个项目核对测试入口。", needs_plan: false,
+      requirements: { type: "general", complexity: "simple", tools: [] } },
+  ] } : input === "补进报告的目录说明" ? { action: "follow_up", task_ref: data.tasks[0].taskRef, instruction: "请在报告里附上项目目录结构。" }
     : input === "把那个停掉" ? { action: "clarify", answer: "请明确要停止哪个任务。" }
     : input === "查询任务报告" ? { action: "query_task", task_ref: data.tasks[0].taskRef }
     : input.includes("发起") ? { action: "execute", needs_plan: false, answer: "", requirements: { type: "general", tools: [], complexity: "simple" },
@@ -340,6 +344,40 @@ try {
   assert.equal((await hub.claimRouter(true)).job, null);
   assert.equal(ciTask.turn.runId, activeCI.run);
 
+  await page.getByRole("button", { name: "全局任务", exact: true }).click();
+  const registry = page.getByRole("region", { name: "全局任务工作台" });
+  await registry.getByText("发起提交后等待 CI 的隔离任务", { exact: true }).waitFor();
+  await registry.getByRole("button", { name: "新建全局会话" }).click();
+  await panel.getByRole("button", { name: "项目范围与执行授权" }).click();
+  const grants = panel.getByRole("checkbox", { name: "允许智能执行" });
+  await grants.nth(0).check();
+  await grants.nth(1).check();
+  const scopeSaved = page.waitForResponse((response) => response.url().endsWith("/scope") && response.request().method() === "POST");
+  await panel.getByRole("button", { name: "保存项目范围" }).click();
+  assert.ok((await scopeSaved).ok());
+  const globalPage = page.url();
+  const modelsBeforeQuery = calls.length;
+  await send("查询所有任务");
+  await panel.getByText(/发起提交后等待 CI 的隔离任务/).waitFor();
+  assert.equal(calls.length, modelsBeforeQuery);
+  const globalRef = "T" + ciTask.turn.sequence;
+  const plan = await send("协调 " + globalRef + " 并在默认项目核对测试入口");
+  assert.equal(plan.turn.operations?.length, 2, plan.turn.answer);
+  await panel.getByRole("button", { name: "确认所选操作" }).click();
+  await panel.getByText("中台已接收", { exact: false }).first().waitFor();
+  const resumed = await nextContinuation();
+  assert.equal(resumed.session, "ci-original-native");
+  assert.match(resumed.context.events[0].detail, /原会话继续/);
+  await hub.finish(resumed, { outcome: "done", session: resumed.session, detail: "全局续办原任务已回传。" });
+  const newProjected = (await nextContinuation());
+  assert.notEqual(newProjected.session, resumed.session);
+  assert.notEqual(newProjected.rule.cwd, resumed.rule.cwd);
+  await hub.finish(newProjected, { outcome: "done", session: "global-new-task", detail: "独立项目报告已回传。" });
+  const plansAfter = await (await page.request.get(globalPage.split("#")[0] + "api/router/conversations/" +
+    new URL(globalPage).hash.split("conversation=")[1])).json();
+  assert.equal(plansAfter.turns.at(-1).operations.filter(({ status }) => status === "accepted").length, 2);
+  await page.goto(original);
+
   const old = join(home, "game-box");
   await rename(old, old + "-old");
   await mkdir(old);
@@ -349,7 +387,7 @@ try {
   await hub.close();
   await send("查询任务报告");
   await panel.getByText(/目前无法核对该任务的真实状态或结果/).waitFor();
-  console.log("通过。Chromium 验证持续会话、重启恢复、会话隔离、真实 Hub 任务卡片、幂等并发及离线核对（模拟模型和回执）。");
+  console.log("通过。Chromium 验证持续会话、重启恢复、会话隔离、真实 Hub 任务卡片、幂等并发、全局协调及离线核对（模拟模型和回执）。");
 } finally {
   await browser?.close();
   await stop();

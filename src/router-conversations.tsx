@@ -1,3 +1,4 @@
+import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
 import { useCallback, useEffect, useState } from "react";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterProject } from "../shared/router.ts";
@@ -188,7 +189,8 @@ function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): T
   return actions;
 }
 
-export function ConversationPanel({ csrf, id, projects, selected, revision, open, changed }: {
+export function ConversationPanel({ csrf, id, task, projects, selected, revision, open, changed }: {
+  task?: string | null;
   csrf: string; id: string | null; projects: RouterProject[]; selected: string; revision: number;
   open(id: string): void; changed(): void;
 }) {
@@ -206,11 +208,11 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
   useEffect(() => {
     if (!id) return;
     const stop = new AbortController();
-    void api<RouterConversationPage>(root, { csrf, signal: stop.signal }).then(setPage, (failure) => {
+    void api<RouterConversationPage>(root + (task ? "?focus=" + encodeURIComponent(task) : ""), { csrf, signal: stop.signal }).then(setPage, (failure) => {
       if (!stop.signal.aborted) setError(messageOf(failure));
     });
     return () => stop.abort();
-  }, [csrf, id, root, recheck]);
+  }, [csrf, id, root, recheck, task]);
   const conversation = page?.conversation;
   const currentProject = conversation
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
@@ -264,7 +266,7 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
     <header>
       <h1>{conversation?.title ?? "新建会话"}</h1>
       {conversation ? <>
-        <span>{currentProject?.name ?? (conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
+        <span>{currentProject?.name ?? (conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
         {title === null ? <button type="button" onClick={() => setTitle(conversation.title)}>重命名</button> :
           <form onSubmit={(event) => { event.preventDefault(); edit({ title }); }}>
             <input aria-label="会话名称" maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} />
@@ -277,7 +279,7 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
         <option value="">普通聊天（不绑定项目）</option>
         {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
       </select></label>}
-      {(!id || conversation) && <label>执行策略 <select aria-label="执行策略" value={conversation?.policy ?? policy}
+      {(!id || conversation) && !conversation?.global && <label>执行策略 <select aria-label="执行策略" value={conversation?.policy ?? policy}
         disabled={conversation?.archived != null || (!currentProject && (conversation?.policy ?? policy) === "chat")}
         onChange={(event) => {
           const next = event.target.value as ExecutionPolicy;
@@ -286,6 +288,12 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
         <option value="chat">仅聊天</option><option value="smart">智能执行</option>
       </select></label>}
     </header>
+    {conversation?.global && conversation.archived === null && <GlobalScopeFields projects={projects} value={conversation.global} busy={busy}
+      save={(scope) => void action(async () => {
+        await api(root + "/scope", { csrf, body: scope });
+        setRecheck((value) => value + 1);
+        changed();
+      })} />}
     {error && <p role="alert">{error}</p>}
     {page?.before && <button type="button" disabled={busy} onClick={() => void action(async () => {
       const previous = await api<RouterConversationPage>(root + "?before=" + page.before, { csrf });
@@ -300,6 +308,12 @@ export function ConversationPanel({ csrf, id, projects, selected, revision, open
         {turn.eventId !== null && <TaskCard turn={turn} root={root} csrf={csrf} revision={revision + recheck}
           policy={conversation?.archived === null ? conversation.policy : "chat"}
           related={(ref) => { setLinkedPlan("auto"); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
+        {turn.operations && <GlobalOperations items={turn.operations} projects={projects} busy={busy} archived={conversation?.archived !== null}
+          submit={(selected) => void action(async () => {
+            await api(root + "/coordinate/" + turn.requestId, { csrf, body: selected ? { selected } : {} });
+            setRecheck((value) => value + 1);
+            changed();
+          })} />}
         {turn.action && <ActionSummary entry={turn.action} canApprove={conversation?.policy === "smart" && conversation.archived === null}
           review={(approve) => void action(async () => {
             await api(root + "/actions/" + turn.action!.requestId, { csrf, body: { approve } });

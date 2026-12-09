@@ -362,6 +362,7 @@ test("trusted proposals defer an unavailable Hub and keep blocked, expired and r
     await poll();
     assert.equal(store.events.list(task, "demo").proposals.length, 0);
     unavailable = false;
+    store.facts.dirty(task);
     await poll();
     assert.equal(store.events.proposal(task, 1, 0)?.status, "blocked");
     assert.match(store.events.proposal(task, 1, 0)?.reason || "", /原生会话/);
@@ -370,6 +371,7 @@ test("trusted proposals defer an unavailable Hub and keep blocked, expired and r
     requests = [...requests, revoked];
     store.events.stopWaiting(task);
     canFollowUp = true;
+    store.facts.dirty(task);
     await poll();
     assert.equal(store.events.proposal(task, 3, 0)?.status, "revoked");
     assert.equal(store.events.proposal(task, 1, 0)?.status, "blocked");

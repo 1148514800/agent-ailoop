@@ -1,9 +1,11 @@
+import type { GlobalOperation, GlobalScope } from "./router-global.ts";
 import type { ExecutionPolicy, RouterTaskAction, TaskControls } from "./router-controls.ts";
 import type { TaskStatus } from "./router-progress.ts";
 
 export type RouterConversation = {
   id: string; title: string; projectId: string | null; projectScope: string | null;
   policy: ExecutionPolicy;
+  global?: GlobalScope;
   created: number; updated: number; archived: number | null;
 };
 
@@ -12,6 +14,7 @@ export type RouterTurnStatus = "thinking" | "ready" | "checking" | "unknown" | "
 export type RouterTurn = {
   sequence: number; requestId: string; content: string; allowExecution: boolean; answer: string | null;
   action?: RouterTaskAction;
+  operations?: GlobalOperation[];
   relatedRef?: string;
   executionProfile?: string;
   status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;

@@ -1,3 +1,4 @@
+import { hubFingerprint } from "./router-facts.ts";
 import { redactKnown } from "./router-context.ts";
 import { hubSecrets } from "./hub.ts";
 import { browserProbe } from "./browser-proof.ts";
@@ -41,7 +42,7 @@ type RecordOfRequest = {
 type HubSource = Hub & { source: NonNullable<Hub["source"]> };
 export type MemoryLink = { requestId: string; hubIdentity: string; projectScope: string; eventId: number | null; runId: number | null };
 export type MemoryTaskProof = {
-  root: number; stage: number; nativeSession: string | null; assistant: string; use: string;
+  root: number; stage: number; finished?: number | null; updated?: number | null; plan?: string; nativeSession: string | null; assistant: string; use: string;
   anchor: number; anchorKey: string; complete: boolean; executionMatches?: boolean; subscriptionRequests?: ReturnType<typeof taskProjection>["subscriptionRequests"]; subscriptionBefore?: number | null; stages: number[];
 };
 type ControlReceipt = { event: number; run: number | null; type: string };
@@ -220,7 +221,7 @@ export function createRouter(options: {
     })) };
   }
 
-  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; posting?(): void }) {
+  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; expectedPlan?: string; posting?(): void }) {
     const { requestId, message, needsPlan, projectScope } = body;
     const choice = body.executionProfile === undefined ? "default" : body.executionProfile;
     const projectId = body.projectId === undefined && mode === "auto" ? "default" : body.projectId;
@@ -383,6 +384,9 @@ export function createRouter(options: {
             const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
               : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
             const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
+            if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
+              throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
+            }
             saved ??= await store.bind({ digest: fingerprint, needsPlan: planning as boolean, target, route,
               profile, rule: selected.name, execution: config, requirements, planName: selectedPlan?.plan.name });
             if (saved.digest !== fingerprint) throw changed();
@@ -539,7 +543,7 @@ export function createRouter(options: {
     }, (rules, file, raw) => confirmLoaded(hub, rules, file, raw));
   }
   function memoryHubIdentity(hub: HubSource) {
-    return digest(JSON.stringify(["router-memory", hub.url, hub.source.name, hub.owner, hub.source.key]));
+    return hubFingerprint(hub)!;
   }
 
   async function memoryProject(projectId: string, scope: string) {
@@ -599,7 +603,9 @@ export function createRouter(options: {
         approvals: current.approvals.slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) })),
         ...(report && { detail: clean(report, 180_000) }),
         ...(detailed && { historyBefore: current.before ?? null }),
-        proof: { root: run.run, stage: stage.id, nativeSession: stage.session ?? null,
+        proof: { root: run.run, stage: stage.id, plan: saved.planName ?? saved.profile ?? "default",
+          updated: stage.updatedAt ? Date.parse(stage.updatedAt) || null : null,
+          finished: stage.finishedAt ? Date.parse(stage.finishedAt) || null : null, nativeSession: stage.session ?? null,
           assistant: clean(stage.assistant || "", 100), use: stage.use || "", anchor: found.event, anchorKey,
           complete: !!stage.use, executionMatches: current.executionMatches, subscriptionRequests: current.subscriptionRequests, subscriptionBefore: current.subscriptionBefore, stages: [stage.id] } };
     }
@@ -681,8 +687,8 @@ export function createRouter(options: {
     }
   }
 
-  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void) =>
-    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting });
+  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string) =>
+    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan });
 
   const memoryTarget = async () => memoryHubIdentity(await loadSource());
 

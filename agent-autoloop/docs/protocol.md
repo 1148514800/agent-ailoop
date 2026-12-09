@@ -599,7 +599,7 @@ Ship 使用本引擎仓库的 `plugins/delivery/action.yml`，项目固定到发
 
 ### 查询任务当前状态和报告
 
-Owner 可以通过 `GET /v1/runs/:root/task?anchor=:event&anchorKey=:key` 查询由唯一 Router 事项通道锚定的任务。Hub 核对原事件、规则和通道。响应包含原路由元数据、当前阶段、活跃轮次、未决审批、等待复查与停止事实。当前查询基于现有事实投影和索引。Source 与 Worker 密钥不能访问此接口。
+Owner 可以通过 `GET /v1/runs/:root/task?anchor=:event&anchorKey=:key` 查询由唯一 Router 事项通道锚定的任务。Hub 核对原事件、规则和通道。响应包含原路由元数据、当前阶段、活跃轮次、未决审批、等待复查与停止事实。当前查询基于现有事实投影和索引。当前阶段还返回 `updatedAt` 及可为空的 `finishedAt`，旧客户端可忽略。Source 与 Worker 密钥不能访问此接口。
 
 添加 `reports=1` 读取最近十轮的报告。响应的 `before` 可作为下次请求的同名参数，值为 null 表示已读到底。每一页仍携带独立核对的当前状态。报告页使用 Run 编号作排他游标。
 

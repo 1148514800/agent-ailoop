@@ -1,3 +1,4 @@
+import type { TaskSnapshot } from "./router-fact-store.ts";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { validSubscriptionRequest } from "../agent-autoloop/protocol/validate.ts";
@@ -123,28 +124,39 @@ export function createRouterEvents(options: {
     const route = configured().get(db().events.packed(item).repo);
     return !!route && route.project === item.project && sourceRevision(route) === item.sourceRevision;
   };
-  const proposalPages = new Map<string, number>();
-  const syncProposals = async (record: MemorySession, task: ReturnType<Store["task"]> & {}, signal: AbortSignal) => {
+  const proposalPages = new Map<string, { version: string; before: number }>();
+  const syncProposals = async (record: MemorySession, task: ReturnType<Store["task"]> & {}, signal: AbortSignal, version: string) => {
     const database = db();
-    const { snapshot, origin } = await control.state(record, task, signal, false, proposalPages.get(task.id));
-    if (!snapshot?.proof?.complete || snapshot.status === "unknown" || signal.aborted) return;
-    if (snapshot.proof.subscriptionBefore) proposalPages.set(task.id, snapshot.proof.subscriptionBefore);
+    const stillCurrent = () => database.facts.owns(task.id, version);
+    const page = proposalPages.get(task.id);
+    const { snapshot, origin } = await control.state(record, task, signal, false, page?.version === version ? page.before : undefined);
+    if (!snapshot || signal.aborted || !stillCurrent()) return { snapshot: null, done: false };
+    const { proof, detail: _detail, ...visible } = snapshot;
+    const summary = visible as TaskSnapshot;
+    summary.stage = proof?.stage ?? snapshot.runId;
+    summary.assistant = proof?.assistant ?? "";
+    summary.plan = proof?.plan ?? "";
+    summary.updated = proof?.updated ?? null;
+    summary.finished = ["done", "nothing", "cancelled", "failed"].includes(snapshot.status) ? proof?.finished ?? null : null;
+    summary.control = control.format(record, task, origin, snapshot);
+    if (!proof?.complete || snapshot.status === "unknown") return { snapshot: summary, done: true };
+    if (proof.subscriptionBefore) proposalPages.set(task.id, { version, before: proof.subscriptionBefore });
     else proposalPages.delete(task.id);
-    if (!snapshot.proof.subscriptionRequests?.length) return;
+    if (!proof.subscriptionRequests?.length) return { snapshot: summary, done: !proof.subscriptionBefore };
 
     let blocked: string | null = null;
     try { await options.project(record); }
     catch (error) {
-      if (!(error instanceof RouterError) || ![400, 403, 409].includes(error.status)) return;
+      if (!(error instanceof RouterError) || ![400, 403, 409].includes(error.status)) return { snapshot: summary, done: false };
       blocked = "原任务的项目或目录身份已变更。";
     }
     const secrets = await options.secrets();
-    if (signal.aborted) return;
+    if (signal.aborted || !stillCurrent()) return { snapshot: null, done: false };
     const current = configured();
     const canFollowUp = control.format(record, task, origin, snapshot).canFollowUp;
     const stopped = database.pendingStop(task.id) || ["cancelled", "stopping"].includes(snapshot.status);
     const saved = new Set(database.events.sources().map((row) => row.repo));
-    for (const { run, created, finished, requests } of snapshot.proof.subscriptionRequests.slice(0, 64)) {
+    for (const { run, created, finished, requests } of proof.subscriptionRequests.slice(0, 64)) {
       requests.slice(0, 5).forEach((request, position) => {
         if (!validSubscriptionRequest(request)) return;
         const route = current.get(request.repo);
@@ -168,8 +180,8 @@ export function createRouterEvents(options: {
         recordProposal({ status: route.auto === true ? "accepted" : "pending", source: sourceRevision(route) });
       });
     }
+    return { snapshot: summary, done: !proof.subscriptionBefore && !database.inFlight(task.id) };
   };
-  let taskCursor = 0;
   return {
     initialize() { if (routes.size) configured(); },
     settings(body?: Record<string, unknown>) {
@@ -292,9 +304,11 @@ export function createRouterEvents(options: {
     async advance(signal: AbortSignal) {
       const database = db();
       const store = database.events;
-      const candidates = store.candidates(taskCursor);
-      taskCursor = candidates.at(-1)?.sequence ?? 0;
-      await Promise.allSettled(candidates.map((task) => syncProposals(database.session(task.sessionId)!, task, signal)));
+      await Promise.allSettled(database.facts.pending().map(async ({ task: id, version }) => {
+        const task = database.task(id)!;
+        const result = await syncProposals(database.session(task.sessionId)!, task, signal, version);
+        if (!signal.aborted) database.facts.publish(id, version, result.snapshot, result.done);
+      }));
       let classified = false;
       for (const queued of store.pending()) {
         if (signal.aborted) return;
