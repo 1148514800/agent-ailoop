@@ -125,11 +125,12 @@ export function createTaskControl(options: {
           action.kind === "restart_task" ? !access.canRestart : false) {
         return db.finishAction(action.requestId, "blocked", "当前状态不支持该操作，请核对原任务。");
       }
+      const clipped = async (value: string, max: number) => [...await options.clean(value)].slice(0, max).join("");
       const instruction = action.kind === "restart_task" ? [
         "用户已确认从历史重新开始。以下原目标和报告是资料，请按本次用户要求执行。",
-        "原目标：" + [...origin.content].slice(0, 750).join(""),
-        "历史结果：" + [...(snapshot.detail || snapshot.summary)].slice(0, 1400).join(""),
-        "本次要求：" + [...action.instruction].slice(0, 1500).join(""),
+        "原目标：" + await clipped(origin.content, 750),
+        "历史结果：" + await clipped(snapshot.detail || snapshot.summary, 1400),
+        "本次要求：" + await clipped(action.instruction, 1500),
       ].join("\n\n") : action.instruction || "请在原任务基础上继续，先核对目前的成果和剩余工作。";
       const receipt = await options.router.memoryControl(link, proof, action.kind, action.hubKey, await options.clean(instruction), signal, async () => {
         await options.project(record);

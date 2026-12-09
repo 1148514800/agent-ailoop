@@ -16,7 +16,7 @@ export function TaskSubscriptions({ route, csrf, canSubscribe, rootRun, currentS
 }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<{ available: string[]; subscriptions: TaskSubscription[]; events: RouterEventRecord[];
-    proposals: { run: number; position: number; request: SubscriptionRequest; status: string }[] }>();
+    proposals: { run: number; position: number; request: SubscriptionRequest; status: string; reason: string | null }[] }>();
   const [repo, setRepo] = useState("");
   const [sha, setSha] = useState("");
   const [hours, setHours] = useState(24);
@@ -72,13 +72,14 @@ export function TaskSubscriptions({ route, csrf, canSubscribe, rootRun, currentS
         <label>补匹配窗口 <select value={historyHours} onChange={(event) => setHistoryHours(Number(event.target.value))}>
           <option value={0}>只接收新事件</option><option value={1}>过去 1 小时</option><option value={24}>过去 24 小时</option>
         </select></label>
-        <small>未填写额外条件时，使用同一提交的首个工作流完成事件。失败或取消也属于完成。</small>
+        <small>未填写额外条件时，使用同一提交的首个工作流完成事件。失败或取消也属于完成。已开始语义分类的事件继续走原确认流程。</small>
         <button disabled={busy}>创建一次性订阅</button>
       </form>}
-      {data?.proposals.map(({ run, position, request, status }) => <div className="conversation-control-form" key={run + ":" + position}>
-        <p>Run #{run} 提议订阅 {request.repo} · {request.sha.slice(0, 12)}{request.workflow_id && " · 工作流 " + request.workflow_id}
+      {data?.proposals.map(({ run, position, request, status, reason }) => <div className="conversation-control-form" key={run + ":" + position}>
+        <p>已结束的 Run #{run} 提议订阅 {request.repo} · {request.sha.slice(0, 12)}{request.workflow_id && " · 工作流 " + request.workflow_id}
           {request.run_id && " · GitHub Run " + request.run_id}{request.attempt && " · 尝试 " + request.attempt}
-          {" · "}{({ pending: "待确认", accepted: "已接受", rejected: "已拒绝", revoked: "已撤销", expired: "已过期" } as Record<string, string>)[status]}</p>
+          {" · "}{({ pending: "待确认", accepted: "已接受", rejected: "已拒绝", blocked: "无法订阅", revoked: "已撤销", expired: "已过期" } as Record<string, string>)[status]}</p>
+        {reason && <p>{reason}</p>}
         {status === "pending" && canSubscribe && <>
           <button type="button" disabled={busy} onClick={() => void submit({ proposal: run, position, approve: true })}>批准订阅</button>
           <button type="button" disabled={busy} onClick={() => void submit({ proposal: run, position, approve: false })}>拒绝订阅</button>

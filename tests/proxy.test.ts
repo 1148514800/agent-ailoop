@@ -130,3 +130,44 @@ test("folder browsing requires local authorization, validates the selection and 
   assert.equal(invalid.status, 400);
   assert.match((await invalid.json()).error, /目录不存在/);
 });
+
+test("saved signing secrets are masked in browser reports, stream facts and failed requests", async (t) => {
+  const { randomBytes } = await import("node:crypto");
+  const { createRouterMemory } = await import("../server/router-memory.ts");
+  const home = await mkdtemp(join(tmpdir(), "ailoop-proxy-private-"));
+  const credential = randomBytes(32).toString("base64") + "[+].^";
+  const fact = { seq: 1, at: 0, type: "finish", changes: [{ table: "runs", row: { id: 4, summary: credential, detail: credential } }] };
+  const hub = createServer((req, res) => {
+    if (req.url === "/v1/stream?after=0") {
+      return res.writeHead(200, { "content-type": "text/event-stream" }).end("data: " + JSON.stringify(fact) + "\n\n");
+    }
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/v1/runs/4/why") return res.end(JSON.stringify([fact]));
+    if (req.url === "/v1/runs/5/why") return res.writeHead(422).end(JSON.stringify({ error: credential }));
+    return res.end(JSON.stringify({ summary: credential, nested: { [credential]: "key" } }));
+  });
+  const hubUrl = await listen(hub);
+  const loadHub = async () => ({ url: hubUrl, owner: "fixture-owner", secrets: [] });
+  const memory = createRouterMemory({
+    home, loadHub, modelKeys: async () => [], config: async () => { throw new Error("unexpected model"); },
+    router: {} as Parameters<typeof createRouterMemory>[0]["router"], eventRoutes: new Map(),
+  });
+  memory.eventSettings({ repo: "fixture/private", project: "test", secret: credential, enabled: false, slow: false, auto: false, expected: null });
+  const server = createConsole({ loadHub, routerMemory: memory });
+  const base = await listen(server);
+  t.after(async () => {
+    server.closeAllConnections(); server.close(); hub.closeAllConnections(); hub.close();
+    await memory.close(); await rm(home, { recursive: true, force: true });
+  });
+  const logged = [t.mock.method(console, "error", () => {}), t.mock.method(console, "warn", () => {})];
+  const session = await fetch(base + "/api/session");
+  const headers = { cookie: session.headers.get("set-cookie")!.split(";")[0] };
+  for (const path of ["/api/state", "/api/runs/4/why", "/api/stream", "/api/runs/5/why"]) {
+    const response = await fetch(base + path, { headers });
+    assert.equal(response.status, path.endsWith("5/why") ? 422 : 200);
+    const body = await response.text();
+    assert.ok(body.includes("[已隐藏]"), path);
+    assert.ok(!body.includes(credential), path);
+  }
+  assert.ok(!JSON.stringify(logged.flatMap((capture) => capture.mock.calls.map(({ arguments: args }) => args))).includes(credential));
+});

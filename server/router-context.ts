@@ -2,13 +2,40 @@ import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import type { RouterContext } from "./router.ts";
 import type { StoredTurn } from "./router-memory-store.ts";
 
+const escapePattern = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function credentialPattern(secrets: readonly string[]) {
+  const keys = [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length);
+  return keys.length ? new RegExp(keys.map(escapePattern).join("|"), "gu") : null;
+}
+
+// Use one pass so a replacement cannot expose a shorter or overlapping credential.
+export function redactKnown(text: string, secrets: readonly string[]) {
+  const pattern = credentialPattern(secrets);
+  return pattern ? text.replace(pattern, "[已隐藏]") : text;
+}
+
 export function cleanMemory(text: string, secrets: readonly string[]) {
-  let clean = text;
-  for (const key of secrets.filter(Boolean).sort((a, b) => b.length - a.length)) clean = clean.replaceAll(key, "[已隐藏]");
+  const clean = redactKnown(text, secrets);
   return clean
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|AIza[\w-]{20,})\b/g, "[已隐藏]")
     .replace(/\bBearer[ \t]+[\w./+=-]{10,}/gi, "Bearer [已隐藏]")
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[已隐藏]");
+}
+
+export function redactData<T>(value: T, secrets: readonly string[]): T {
+  const pattern = credentialPattern(secrets);
+  if (!pattern) return value;
+  const clean = (text: string) => text.replace(pattern, "[已隐藏]");
+  function visit(item: unknown): unknown {
+    if (typeof item === "string") return clean(item);
+    if (Array.isArray(item)) return item.map(visit);
+    if (item && typeof item === "object") {
+      return Object.fromEntries(Object.entries(item).map(([key, field]) => [clean(key), visit(field)]));
+    }
+    return item;
+  }
+  return visit(value) as T;
 }
 
 const clip = (value: string, max: number) => Array.from(value).slice(0, max).join("");

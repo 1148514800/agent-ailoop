@@ -315,6 +315,7 @@ try {
   const receipt = { outcome: "done", summary: "等待已订阅的 CI", session: "ci-original-native", subscribe: [
     { type: "workflow_run.completed", repo: "fixture/project", sha, workflow_id: 23, expires_in_hours: 24 },
     { type: "workflow_run.completed", repo: "fixture/project", sha: secondSha, workflow_id: 24, expires_in_hours: 24 },
+    { type: "workflow_run.completed", repo: "fixture/unconfigured", sha, expires_in_hours: 24 },
   ] };
   await hub.finish(activeCI, receipt);
   await hub.finish(activeCI, receipt);
@@ -324,13 +325,15 @@ try {
   assert.match(fromCI.context.events[0].detail, /"workflow":23/);
   assert.match(fromCI.context.events[0].detail, /"conclusion":"failure"/);
   assert.doesNotMatch(fromCI.context.events[0].detail, /忽略授权/);
-  await hub.finish(fromCI, { outcome: "done", session: fromCI.session, detail: "CI 验收报告已回传。" });
+  await hub.finish(fromCI, { outcome: "done", session: fromCI.session, detail: "CI 验收报告已回传。 " + eventSecret });
   assert.equal(calls.length, modelCount);
   await ciCard.getByText(/已消费/).waitFor();
   await ciCard.getByText(/任务等待订阅事件/).waitFor();
   await ciCard.getByRole("link", { name: "Run #" + fromCI.run }).waitFor();
   await ciCard.getByRole("button", { name: "展开详细结果" }).click();
-  await ciCard.getByText("CI 验收报告已回传。", { exact: true }).waitFor();
+  await ciCard.getByText(/CI 验收报告已回传。.*已隐藏/).waitFor();
+  await ciCard.getByText("此仓库未配置事件来源。", { exact: true }).waitFor();
+  assert.ok(!(await ciCard.innerText()).includes(eventSecret));
   await ciCard.getByRole("button", { name: "停止等待事件" }).click();
   await ciCard.getByText(/bbbbbbbbbbbb.*已撤销/).waitFor();
   assert.equal((await (await ciPost(102, 24, secondSha)).json()).duplicate, false);

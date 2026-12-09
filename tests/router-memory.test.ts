@@ -122,3 +122,37 @@ test("v1 data migrates in place with stable Task identities and no new execution
   assert.equal(reopened.turn("old-request")?.runId, 10);
   reopened.close();
 });
+
+test("known active, disabled and environment signing keys never become chat records or model input", async (t) => {
+  const { randomBytes } = await import("node:crypto");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { createRouterMemory } = await import("../server/router-memory.ts");
+  const { parseEventRoutes } = await import("../server/router-events.ts");
+  const home = await mkdtemp(join(tmpdir(), "ailoop-webhook-private-"));
+  const [active, disabled, env] = Array.from({ length: 3 }, () => randomBytes(32).toString("hex"));
+  let calls = 0;
+  const memory = createRouterMemory({
+    home, router: {} as Parameters<typeof createRouterMemory>[0]["router"],
+    config: async () => ({ endpoint: new URL("http://localhost:1"), key: "fixture-model-key", model: "fixture" }),
+    loadHub: async () => ({ url: "http://localhost:1", owner: "fixture-hub-owner", secrets: [] }),
+    modelKeys: async () => [],
+    eventRoutes: parseEventRoutes(JSON.stringify({ "fixture/env": { project: "demo", secret: env } })),
+    model: (async () => { calls++; return { action: "reply", needs_plan: false, answer: active }; }) as Parameters<typeof createRouterMemory>[0]["model"],
+  });
+  t.after(async () => { await memory.close(); await rm(home, { recursive: true, force: true }); });
+  for (const [name, secret, enabled] of [["active", active, true], ["disabled", disabled, false]] as const) {
+    memory.eventSettings({ repo: "fixture/" + name, project: "demo", enabled, slow: false, auto: false, secret, expected: null });
+  }
+  const route = (path: string, body?: Record<string, unknown>) => memory.route(body ? "POST" : "GET",
+    new URL("http://localhost/api/router/conversations" + path), body ?? {}, new AbortController().signal);
+  const session = await route("", {}) as { id: string };
+  for (const secret of [active, disabled, env]) {
+    await assert.rejects(route("/" + session.id + "/messages", { content: "误粘贴 " + secret, requestId: randomUUID() }), /凭据/);
+  }
+  assert.equal(calls, 0);
+  const reply = await route("/" + session.id + "/messages", { content: "正常消息", requestId: randomUUID() });
+  assert.doesNotMatch(JSON.stringify(reply), new RegExp(active));
+  assert.doesNotMatch(JSON.stringify(await route("/" + session.id)), new RegExp([active, disabled, env].join("|")));
+});

@@ -57,6 +57,18 @@ export const eventUpgrade = `
   PRAGMA user_version=4;
 `;
 
+export const eventHardeningUpgrade = `
+  ALTER TABLE router_subscription_proposals ADD COLUMN reason TEXT;
+  UPDATE router_events SET allow_history=1 WHERE status='unclassified' AND path='slow'
+    AND source_revision<>'' AND model_called=0 AND task IS NULL AND action IS NULL;
+  PRAGMA user_version=5;
+`;
+
+const SUBSCRIPTION_LIMIT = "该仓库的有效订阅已达上限。";
+export type ProposalDecision =
+  | { status: "accepted" | "pending"; source: string }
+  | { status: "blocked" | "revoked"; reason: string };
+
 function matches(sub: CISelector, event: GithubCIEvent) {
   return (!sub.workflow || sub.workflow === event.workflow) && (!sub.run || sub.run === event.run) &&
     (!sub.attempt || sub.attempt === event.attempt);
@@ -76,14 +88,16 @@ export type SavedEventSource = { repo: string; project: string; secret: string; 
   auto: number; revision: string; changed: number; received: number | null; problem: string | null };
 
 type Proposal = { task: string; run: number; position: number; request: string; revision: number;
-  source_revision: string; expires: number; status: string };
+  source_revision: string; expires: number; status: string; reason: string | null };
 const proposalSelector = (request: SubscriptionRequest) =>
   ({ workflow: request.workflow_id, run: request.run_id, attempt: request.attempt, historyHours: 24 });
 
 export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => T) {
   const get = (id: string) => db.prepare("SELECT " + columns + " FROM router_events WHERE id=?").get(id) as StoredEvent | undefined;
   const update = (id: string, status: string, reason: string) =>
-    db.prepare("UPDATE router_events SET status=?,reason=? WHERE id=?").run(status, reason, id);
+    db.prepare("UPDATE router_events SET status=?,reason=?,allow_history=0 WHERE id=?").run(status, reason, id);
+  const skipModel = (id: string, reason: string) =>
+    db.prepare("UPDATE router_events SET status='ignored',reason=? WHERE id=? AND status='unclassified'").run(reason, id);
   const own = (task: string, revision: number) => Number.isInteger(revision) && !!db.prepare(`
     SELECT 1 FROM router_tasks t JOIN router_sessions s ON s.id=t.session_id
     WHERE t.id=? AND s.policy_revision=? AND s.policy='smart' AND s.archived IS NULL
@@ -121,14 +135,15 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
     if (existing) return existing;
     const project = db.prepare("SELECT s.project_id FROM router_tasks t JOIN router_sessions s ON t.session_id=s.id WHERE t.id=?").get(task)!.project_id;
     const count = db.prepare("SELECT count(*) AS n FROM router_subscriptions WHERE repo=? AND status='active' AND expires>? AND (source_revision=? OR source_revision='')").get(repo, now, source)!;
-    if (Number(count.n) >= 20) throw new RouterError(409, "该仓库的有效订阅已达上限。");
+    if (Number(count.n) >= 20) throw new RouterError(409, SUBSCRIPTION_LIMIT);
     const id = randomUUID();
     db.prepare(`INSERT INTO router_subscriptions(id,task,repo,sha,expires,revision,status,workflow,run,attempt,historyHours,source_revision)
       VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)`).run(id, task, repo, sha, expires, revision, workflow, run, attempt, historyHours, source);
     if (historyHours) {
       const since = now - historyHours * 3_600_000;
       const historical = db.prepare(`SELECT id FROM router_events WHERE repo=? AND project=? AND source_revision=? AND allow_history=1
-        AND received>=? AND task IS NULL AND action IS NULL AND status='ignored'
+        AND received>=? AND task IS NULL AND action IS NULL AND model_called=0
+        AND status IN ('ignored','unclassified')
         AND json_extract(event,'$.sha')=? AND json_extract(event,'$.occurred')>=?
         AND (? IS NULL OR json_extract(event,'$.workflow')=?) AND (? IS NULL OR json_extract(event,'$.run')=?)
         AND (? IS NULL OR json_extract(event,'$.attempt')=?)
@@ -145,7 +160,7 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
   function revoke(task: string, id?: string) {
     if (!id) {
       db.prepare("UPDATE router_tasks SET events_after=? WHERE id=?").run(Date.now(), task);
-      db.prepare("UPDATE router_subscription_proposals SET status='revoked' WHERE task=? AND status='pending'").run(task);
+      db.prepare("UPDATE router_subscription_proposals SET status='revoked',reason='任务停止或会话授权已变更。' WHERE task=? AND status='pending'").run(task);
     }
     db.prepare(`UPDATE router_subscriptions SET status='revoked' WHERE task=? AND (
       status='active' OR (status='consumed' AND EXISTS (SELECT 1 FROM router_events e
@@ -163,7 +178,7 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
       !!db.prepare("SELECT 1 FROM router_subscriptions WHERE id=? AND status='consumed' AND expires>?")
         .get(row.subscription, Date.now())));
   return {
-    get, packed, revisionsOf, own, update, revoke, eligible,
+    get, packed, revisionsOf, own, update, skipModel, revoke, eligible,
     candidates(after: number) {
       return db.prepare(`SELECT m.sequence,t.id,t.session_id AS sessionId,t.origin FROM router_tasks t
         JOIN router_messages m ON t.origin=m.request_id JOIN router_sessions s ON s.id=t.session_id
@@ -171,18 +186,29 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
         ORDER BY m.sequence LIMIT 4`).all(after) as { sequence: number; id: string; sessionId: string; origin: string }[];
     },
     proposeSubscription(task: string, run: number, position: number, created: number, finished: number,
-      request: SubscriptionRequest, revision: number, source: string, automatic: boolean) {
+      request: SubscriptionRequest, revision: number, decision: ProposalDecision) {
       transaction(() => {
-        if (!own(task, revision)) return;
+        const now = Date.now();
+        if (!Number.isFinite(created) || !Number.isFinite(finished) || finished < created || finished > now + 60_000) return;
         const cutoff = db.prepare(`SELECT max(t.events_after,s.events_after) AS cutoff FROM router_tasks t
           JOIN router_sessions s ON s.id=t.session_id WHERE t.id=?`).get(task);
-        if (created < Number(cutoff?.cutoff) || !Number.isFinite(finished) || finished > Date.now() + 60_000) return;
+        if (!cutoff) return;
         const expires = finished + request.expires_in_hours * 3_600_000;
-        if (expires <= Date.now()) return;
-        const inserted = db.prepare(`INSERT OR IGNORE INTO router_subscription_proposals VALUES (?,?,?,?,?,?,?,?)`)
-          .run(task, run, position, JSON.stringify(request), revision, source, expires, automatic ? "accepted" : "pending");
-        if (inserted.changes && automatic) {
-          create(task, request.repo, request.sha, expires, revision, proposalSelector(request), source);
+        const revoked = !own(task, revision) || created < Number(cutoff.cutoff);
+        const status = revoked ? "revoked" : expires <= now ? "expired" : decision.status;
+        const reason = revoked ? "任务已停止或会话授权已变更。" : expires <= now ? "提议的有效期已过。" :
+          "reason" in decision ? decision.reason : null;
+        const source = "source" in decision ? decision.source : "";
+        const inserted = db.prepare(`INSERT OR IGNORE INTO router_subscription_proposals
+          (task,run,position,request,revision,source_revision,expires,status,reason) VALUES (?,?,?,?,?,?,?,?,?)`)
+          .run(task, run, position, JSON.stringify(request), revision, source, expires, status, reason);
+        if (inserted.changes && status === "accepted") {
+          try { create(task, request.repo, request.sha, expires, revision, proposalSelector(request), source); }
+          catch (error) {
+            if (!(error instanceof RouterError) || error.message !== SUBSCRIPTION_LIMIT) throw error;
+            db.prepare("UPDATE router_subscription_proposals SET status='blocked',reason=? WHERE task=? AND run=? AND position=?")
+              .run(SUBSCRIPTION_LIMIT, task, run, position);
+          }
         }
       });
     },
@@ -229,6 +255,9 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
         }
         return generations;
       });
+    },
+    sourceSecrets() {
+      return db.prepare("SELECT secret FROM router_event_sources").all().map(({ secret }) => String(secret));
     },
     sources() {
       return db.prepare("SELECT * FROM router_event_sources ORDER BY repo").all() as SavedEventSource[];
@@ -296,7 +325,7 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
             known ? "匹配的订阅已消费、撤销或过期。" : "没有有效的精确订阅。");
         db.prepare(`INSERT INTO router_events(id,repo,project,received,event,path,status,reason,candidate_revisions,candidate_subscriptions,allow_history,source_revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(event.id, event.repo, project, now, JSON.stringify(event), path, status, reason, JSON.stringify(candidatesOf(exact.length ? exact : possible)),
-            JSON.stringify((exact.length ? exact : possible).map(({ id }) => id)), Number(!filtered && !known && !exact.length && !possible.length), source);
+            JSON.stringify((exact.length ? exact : possible).map(({ id }) => id)), Number(!filtered && !known && !exact.length), source);
         if (distinct.size === 1) assign(event.id, distinct.values().next().value!);
         return { duplicate: false, path, status: get(event.id)!.status };
       });
@@ -319,14 +348,17 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
         // Keep the rolling limit across restarts.
         const { n } = db.prepare("SELECT count(*) AS n FROM router_events WHERE model_called>?").get(now - 60_000)!;
         if (Number(n) >= 4 || now - row.received > 60_000) {
-          update(id, "ignored", "已达到模型调用限制或分类窗口已过期。");
+          skipModel(id, "已达到模型调用限制或分类窗口已过期。");
           return false;
         }
-        db.prepare("UPDATE router_events SET model_called=?,status='model_unknown',reason='分类结果待核对，重启后不重放。' WHERE id=?").run(now, id);
+        db.prepare("UPDATE router_events SET model_called=?,allow_history=0,status='model_unknown',reason='分类结果待核对，重启后不重放。' WHERE id=?").run(now, id);
         return true;
       });
     },
     markModelSent(id: string) { db.prepare("UPDATE router_events SET model_sent=1 WHERE id=? AND status='model_unknown'").run(id); },
+    finishModel(id: string, status: "confirm" | "notified" | "ignored" | "model_error" | "discarded", reason: string) {
+      db.prepare("UPDATE router_events SET status=?,reason=? WHERE id=? AND status='model_unknown'").run(status, reason, id);
+    },
     propose(id: string, task: string) {
       db.prepare("UPDATE router_events SET task=?,status='confirm',reason='模型建议关联此任务，等待用户确认。' WHERE id=? AND status='model_unknown'")
         .run(task, id);
@@ -361,10 +393,13 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
             status: action ? String(action.status) : row.status === "confirm" && !own(task, revisionsOf(row)[task]) ? "discarded" : row.status,
             reason: action?.message ? String(action.message) : row.reason, runId: action ? action.run_id as number | null : null };
         });
-      const proposals = (db.prepare(`SELECT run,position,request,expires,status,source_revision FROM router_subscription_proposals
-        WHERE task=? ORDER BY run DESC,position LIMIT 30`).all(task) as Pick<Proposal, "run" | "position" | "request" | "expires" | "status" | "source_revision">[])
-        .map(({ request, status, source_revision, ...row }) => ({ ...row, request: JSON.parse(request) as SubscriptionRequest,
-          status: status === "pending" && row.expires <= Date.now() ? "expired" : status, sourceRevision: source_revision }));
+      const proposals = (db.prepare(`SELECT run,position,request,expires,status,source_revision,reason FROM router_subscription_proposals
+        WHERE task=? ORDER BY run DESC,position LIMIT 30`).all(task) as Pick<Proposal, "run" | "position" | "request" | "expires" | "status" | "source_revision" | "reason">[])
+        .map(({ request, status, source_revision, ...row }) => {
+          const expired = status === "pending" && row.expires <= Date.now();
+          return { ...row, request: JSON.parse(request) as SubscriptionRequest, status: expired ? "expired" : status,
+            reason: expired ? "提议的有效期已过。" : row.reason, sourceRevision: source_revision };
+        });
       return { subscriptions, events, proposals };
     },
   };

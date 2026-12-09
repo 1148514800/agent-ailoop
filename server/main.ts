@@ -65,10 +65,11 @@ const classifyAndObserve = (async (...args: Parameters<typeof classify>) => {
     throw error;
   }
 }) as typeof classify;
-const router = createRouter({ config: routerSettings.config, modelKey: () => localRouterKey(root), loadHub, classify: classifyAndObserve });
-const routerMemory = createRouterMemory({ home: dataHome(), router, loadHub, model: classifyAndObserve,
+const router: ReturnType<typeof createRouter> = createRouter({ config: routerSettings.config,
+  modelKey: () => localRouterKey(root), eventKeys: () => routerMemory.eventKeys(), loadHub, classify: classifyAndObserve });
+const routerMemory: ReturnType<typeof createRouterMemory> = createRouterMemory({ home: dataHome(), router, loadHub, model: classifyAndObserve,
   config: routerSettings.config, modelKeys: () => localRouterKeys(root) });
-const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root) });
+const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root), eventKeys: routerMemory.eventKeys });
 const server = createConsole({
   loadHub, router, routerSettings, routerMemory, frontend: serve, feishuStatus: feishu.status,
   instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,

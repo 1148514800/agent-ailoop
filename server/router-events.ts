@@ -3,8 +3,10 @@ import type { IncomingHttpHeaders } from "node:http";
 import { validSubscriptionRequest } from "../agent-autoloop/protocol/validate.ts";
 import { githubSigned } from "../agent-autoloop/plugins/github/signature.ts";
 import type { GithubCIEvent } from "../shared/router-events.ts";
+import type { ProposalDecision } from "./router-event-store.ts";
 import type { openRouterMemory, MemorySession } from "./router-memory-store.ts";
 import type { createTaskControl } from "./router-task-control.ts";
+import { cleanMemory, redactData } from "./router-context.ts";
 import { modelText, RouterError, type RouterModelConfig } from "./router.ts";
 
 type Store = ReturnType<typeof openRouterMemory>;
@@ -98,7 +100,7 @@ async function classifyEvent(config: RouterModelConfig, event: GithubCIEvent, ca
 export function createRouterEvents(options: {
   db(): Store; control: ReturnType<typeof createTaskControl>; routes: ReadonlyMap<string, Route>;
   config(): Promise<RouterModelConfig>; project(record: MemorySession): Promise<unknown>;
-  clean(value: string): Promise<string>;
+  secrets(): Promise<string[]>;
   model?: typeof classifyEvent;
 }) {
   const { db, control, routes } = options;
@@ -124,20 +126,46 @@ export function createRouterEvents(options: {
   const proposalPages = new Map<string, number>();
   const syncProposals = async (record: MemorySession, task: ReturnType<Store["task"]> & {}, signal: AbortSignal) => {
     const database = db();
-    if (database.pendingStop(task.id) || database.inFlight(task.id)) return;
     const { snapshot, origin } = await control.state(record, task, signal, false, proposalPages.get(task.id));
-    if (snapshot?.proof?.subscriptionBefore) proposalPages.set(task.id, snapshot.proof.subscriptionBefore);
-    else if (snapshot) proposalPages.delete(task.id);
-    if (!snapshot?.proof?.subscriptionRequests?.length || !control.format(record, task, origin, snapshot).canFollowUp) return;
-    await options.project(record);
+    if (!snapshot?.proof?.complete || snapshot.status === "unknown" || signal.aborted) return;
+    if (snapshot.proof.subscriptionBefore) proposalPages.set(task.id, snapshot.proof.subscriptionBefore);
+    else proposalPages.delete(task.id);
+    if (!snapshot.proof.subscriptionRequests?.length) return;
+
+    let blocked: string | null = null;
+    try { await options.project(record); }
+    catch (error) {
+      if (!(error instanceof RouterError) || ![400, 403, 409].includes(error.status)) return;
+      blocked = "原任务的项目或目录身份已变更。";
+    }
+    const secrets = await options.secrets();
+    if (signal.aborted) return;
     const current = configured();
+    const canFollowUp = control.format(record, task, origin, snapshot).canFollowUp;
+    const stopped = database.pendingStop(task.id) || ["cancelled", "stopping"].includes(snapshot.status);
+    const saved = new Set(database.events.sources().map((row) => row.repo));
     for (const { run, created, finished, requests } of snapshot.proof.subscriptionRequests.slice(0, 64)) {
       requests.slice(0, 5).forEach((request, position) => {
         if (!validSubscriptionRequest(request)) return;
         const route = current.get(request.repo);
-        if (!route || route.project !== record.projectId || created < (route.changed ?? 0)) return;
-        database.events.proposeSubscription(task.id, run, position, created, finished, request, record.policyRevision,
-          sourceRevision(route), route.auto === true);
+        const safeRequest = redactData(request, secrets);
+        const recordProposal = (decision: ProposalDecision) =>
+          database.events.proposeSubscription(task.id, run, position, created, finished, safeRequest, record.policyRevision, decision);
+        if (safeRequest.repo !== request.repo || safeRequest.sha !== request.sha) {
+          return recordProposal({ status: "blocked", reason: "订阅提议包含本机凭据。" });
+        }
+        if (stopped) return recordProposal({ status: "revoked", reason: "原任务已停止或正在停止。" });
+        if (!route) {
+          return recordProposal(saved.has(request.repo)
+            ? { status: "revoked", reason: "事件来源已禁用。" }
+            : { status: "blocked", reason: "此仓库未配置事件来源。" });
+        }
+        if (route.project !== record.projectId) return recordProposal({ status: "blocked", reason: "事件来源绑定到其他项目。" });
+        if (created < (route.changed ?? 0)) return recordProposal({ status: "revoked", reason: "事件来源授权已变更。" });
+        // A pending operation with an unknown outcome can be checked later using its existing key.
+        if (database.inFlight(task.id)) return;
+        if (blocked || !canFollowUp) return recordProposal({ status: "blocked", reason: blocked ?? "当前阶段无法安全续接原生会话。" });
+        recordProposal({ status: route.auto === true ? "accepted" : "pending", source: sourceRevision(route) });
       });
     }
   };
@@ -209,11 +237,13 @@ export function createRouterEvents(options: {
       if (!record.projectId) throw new RouterError(409, "任务没有绑定项目。");
       const store = db().events;
       if (!body) {
-        const available = [...configured()].filter(([, route]) => route.project === record.projectId).map(([repo]) => repo);
+        const current = configured();
+        const available = [...current].filter(([, route]) => route.project === record.projectId).map(([repo]) => repo);
         const snapshot = store.list(taskId, record.projectId);
         const proposals = snapshot.proposals.map(({ sourceRevision: revision, ...row }) => {
-          const route = configured().get(row.request.repo);
-          return { ...row, status: row.status === "pending" && (!route || sourceRevision(route) !== revision) ? "revoked" : row.status };
+          const route = current.get(row.request.repo);
+          const revoked = row.status === "pending" && (!route || route.project !== record.projectId || sourceRevision(route) !== revision);
+          return revoked ? { ...row, status: "revoked", reason: "事件来源已禁用或授权已变更。" } : row;
         });
         return { ...snapshot, available, proposals };
       }
@@ -262,14 +292,14 @@ export function createRouterEvents(options: {
     async advance(signal: AbortSignal) {
       const database = db();
       const store = database.events;
-      if (configured().size) {
-        const candidates = store.candidates(taskCursor);
-        taskCursor = candidates.at(-1)?.sequence ?? 0;
-        await Promise.allSettled(candidates.map((task) => syncProposals(database.session(task.sessionId)!, task, signal)));
-      }
+      const candidates = store.candidates(taskCursor);
+      taskCursor = candidates.at(-1)?.sequence ?? 0;
+      await Promise.allSettled(candidates.map((task) => syncProposals(database.session(task.sessionId)!, task, signal)));
       let classified = false;
-      for (const item of store.pending()) {
+      for (const queued of store.pending()) {
         if (signal.aborted) return;
+        const item = store.get(queued.id);
+        if (!item || item.status !== queued.status) continue;
         if (item.status === "unclassified" && classified) continue;
         store.defer(item.id);
         const event = store.packed(item);
@@ -280,27 +310,42 @@ export function createRouterEvents(options: {
         }
         if (item.status === "unclassified") {
           const allowed = store.currentCandidates(event.repo, item.project, item);
-          if (!route.slow || !allowed.length) { store.update(item.id, "ignored", "没有可授权的候选任务。"); continue; }
-          const refs = new Map(allowed.map((task) => ["T" + database.turn(task)!.sequence, task]));
+          if (!route.slow || !allowed.length) { store.skipModel(item.id, "没有可授权的候选任务。"); continue; }
           if (!store.beginModel(item.id)) continue;
           classified = true;
           try {
-            const candidates = await Promise.all([...refs].map(async ([ref, task]) =>
-              ({ ref, objective: [...await options.clean(database.turn(task)!.content)].slice(0, 160).join("") })));
             const config = await options.config();
+            const secrets = [config.key, ...await options.secrets()];
             signal.throwIfAborted();
+            if (!validSource(item)) {
+              store.finishModel(item.id, "discarded", "事件来源授权已撤销。");
+              continue;
+            }
+            const stillAllowed = store.currentCandidates(event.repo, item.project, item).filter((task) => allowed.includes(task));
+            if (!stillAllowed.length) {
+              store.finishModel(item.id, "discarded", "没有可授权的候选任务。");
+              continue;
+            }
+            const refs = new Map(stillAllowed.map((task) => ["T" + database.turn(task)!.sequence, task]));
+            const candidates = [...refs].map(([ref, task]) =>
+              ({ ref, objective: [...cleanMemory(database.turn(task)!.content, secrets)].slice(0, 160).join("") }));
+            if (cleanMemory(config.model, secrets) !== config.model) throw new Error("model configuration contains a credential");
             store.markModelSent(item.id);
-            const decision = await (options.model ?? classifyEvent)(config, event, candidates, signal);
+            const decision = await (options.model ?? classifyEvent)(config, redactData(event, secrets), candidates, signal);
+            if (!validSource(item)) {
+              store.finishModel(item.id, "discarded", "事件来源授权已撤销。");
+              continue;
+            }
             if (decision.action === "route_to_task") {
               const task = refs.get(decision.task_ref);
               if (!task) throw new Error("event protocol");
               store.propose(item.id, task);
             } else {
-              store.update(item.id, decision.action === "confirm" ? "confirm" : decision.action === "notify" ? "notified" : "ignored",
+              store.finishModel(item.id, decision.action === "confirm" ? "confirm" : decision.action === "notify" ? "notified" : "ignored",
                 decision.action === "confirm" ? "模型建议由用户选择任务。" : decision.action === "notify" ? "模型建议仅通知。" : "模型判定无关。");
             }
           } catch {
-            store.update(item.id, "model_error", "模型不可用或返回不符合事件协议的结果。");
+            store.finishModel(item.id, "model_error", "模型不可用或返回不符合事件协议的结果。");
           }
           continue;
         }
