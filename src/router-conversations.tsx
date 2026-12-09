@@ -256,11 +256,13 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
   }
 
   const pending = page?.turns.some(({ status }) => status === "thinking") ?? false;
+  const recovering = page?.turns.some(({ operations }) => operations?.some(({ status }) =>
+    ["approved", "queued", "posting", "unknown"].includes(status))) ?? false;
   useEffect(() => {
-    if (!pending || busy) return;
+    if ((!pending && !recovering) || busy) return;
     const timer = window.setInterval(() => setRecheck((value) => value + 1), 2500);
     return () => clearInterval(timer);
-  }, [pending, busy]);
+  }, [pending, recovering, busy]);
 
   return <section className="conversation-panel" aria-label="持续会话工作台">
     <header>
@@ -305,10 +307,19 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
         <div className="conversation-user"><small>你</small><p>{turn.content}</p></div>
         {turn.relatedRef && <small>关联原任务 {turn.relatedRef}</small>}
         {turn.answer && <div className="conversation-answer"><small>Router</small><TaskMarkdown value={turn.answer} /></div>}
+        {conversation?.global && conversation.archived === null && turn.answer?.includes("还有更多记录") &&
+          <a href={"#router?global=tasks&scope=" + encodeURIComponent(conversation.id)}>打开此会话的全局任务</a>}
+        {!!turn.sources?.length && <details><summary>召回来源</summary>
+          <ul>{turn.sources.slice(0, 12).map(({ project, session, ref, at, kind }) =>
+            <li key={session + ref + at}>
+              <a href={"#router?conversation=" + encodeURIComponent(session) + (kind === "task" ? "&ref=" + ref : "")}>{project} · {ref}</a>
+              {" · "}{new Date(at).toLocaleString()}
+            </li>)}</ul>
+        </details>}
         {turn.eventId !== null && <TaskCard turn={turn} root={root} csrf={csrf} revision={revision + recheck}
           policy={conversation?.archived === null ? conversation.policy : "chat"}
           related={(ref) => { setLinkedPlan("auto"); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
-        {turn.operations && <GlobalOperations items={turn.operations} projects={projects} busy={busy} archived={conversation?.archived !== null}
+        {turn.operations && <GlobalOperations items={turn.operations} projects={projects} busy={busy} archived={conversation?.archived !== null} reconsider={setMessage}
           submit={(selected) => void action(async () => {
             await api(root + "/coordinate/" + turn.requestId, { csrf, body: selected ? { selected } : {} });
             setRecheck((value) => value + 1);

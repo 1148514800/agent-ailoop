@@ -28,14 +28,14 @@ export function factStore(db: DatabaseSync, transaction: <T>(work: () => T) => T
     { identity: string; seq: number; fingerprint: string | null } | undefined;
   const dirty = (task: string, priority = 1, observed = 0) => {
     db.prepare(`INSERT INTO router_task_refresh(task,version,due,priority,observed) VALUES(?,lower(hex(randomblob(16))),0,?,?)
-      ON CONFLICT(task) DO UPDATE SET version=excluded.version,due=0,priority=max(priority,excluded.priority),observed=max(observed,excluded.observed)`).run(task, priority, observed);
+      ON CONFLICT(task) DO UPDATE SET version=excluded.version,proposal_before=NULL,due=0,priority=max(priority,excluded.priority),observed=max(observed,excluded.observed)`).run(task, priority, observed);
   };
   return {
     cursor, dirty,
     reset(identity: string, seq: number) {
       transaction(() => {
         db.exec("DELETE FROM router_task_refresh; DELETE FROM router_task_snapshot;");
-        db.prepare(`INSERT INTO router_task_refresh
+        db.prepare(`INSERT INTO router_task_refresh(task,version,due,priority,observed)
           SELECT t.id,lower(hex(randomblob(16))),0,0,0 FROM router_tasks t JOIN router_messages m ON m.request_id=t.origin WHERE m.hub_identity=?`).run(identity);
         db.prepare("INSERT OR REPLACE INTO router_fact_cursor VALUES(1,?,?,NULL)").run(identity, seq);
       });
@@ -63,13 +63,13 @@ export function factStore(db: DatabaseSync, transaction: <T>(work: () => T) => T
       });
     },
     pending(now = Date.now()) {
-      return db.prepare("SELECT task,version FROM router_task_refresh WHERE due<=? ORDER BY priority DESC,due,task LIMIT 8")
-        .all(now) as { task: string; version: string }[];
+      return db.prepare("SELECT task,version,proposal_before AS before FROM router_task_refresh WHERE due<=? ORDER BY priority DESC,due,task LIMIT 8")
+        .all(now) as { task: string; version: string; before: number | null }[];
     },
     owns(id: string, version: string) {
       return !!db.prepare("SELECT 1 FROM router_task_refresh WHERE task=? AND version=?").get(id, version);
     },
-    publish(id: string, version: string, snapshot: TaskSnapshot | null, done: boolean) {
+    publish(id: string, version: string, snapshot: TaskSnapshot | null, done: boolean, nextPage?: number) {
       transaction(() => {
         const pending = db.prepare("SELECT version,observed FROM router_task_refresh WHERE task=?").get(id);
         if (pending?.version !== version) return;
@@ -78,7 +78,11 @@ export function factStore(db: DatabaseSync, transaction: <T>(work: () => T) => T
           updated=max(updated,excluded.updated)`).run(id, snapshot.status, JSON.stringify(snapshot), Date.now(),
           Math.max(Number(pending.observed), snapshot.updated ?? 0) || Date.now());
         if (done) db.prepare("DELETE FROM router_task_refresh WHERE task=?").run(id);
-        else db.prepare("UPDATE router_task_refresh SET due=? WHERE task=?").run(Date.now() + 10_000, id);
+        else if (nextPage === undefined) {
+          db.prepare("UPDATE router_task_refresh SET due=? WHERE task=?").run(Date.now() + 10_000, id);
+        } else {
+          db.prepare("UPDATE router_task_refresh SET proposal_before=?,due=? WHERE task=?").run(nextPage, Date.now(), id);
+        }
       });
     },
     reconcile(after: number, identity: string) {
@@ -89,7 +93,7 @@ export function factStore(db: DatabaseSync, transaction: <T>(work: () => T) => T
           ORDER BY m.sequence LIMIT 4`)
           .all(after, identity) as { id: string; sequence: number }[];
         for (const { id } of rows) {
-          db.prepare("INSERT OR IGNORE INTO router_task_refresh VALUES(?,lower(hex(randomblob(16))),0,0,0)").run(id);
+          db.prepare("INSERT OR IGNORE INTO router_task_refresh(task,version,due,priority,observed) VALUES(?,lower(hex(randomblob(16))),0,0,0)").run(id);
         }
         return rows.at(-1)?.sequence ?? 0;
       });

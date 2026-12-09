@@ -20,4 +20,9 @@ export type GlobalTask = {
   approvals: number; waiting: number; proposals: number; related: string | null;
   canFollowUp: boolean; canResume: boolean; canStop: boolean;
 };
-export type GlobalTaskPage = { items: GlobalTask[]; next: string | null; connected: boolean };
+export type GlobalTaskStats = {
+  total: number; projects: number; visibleProjects: number; runningProjects: number;
+  running: number; queued: number; approval: number; event: number; review: number;
+  completed: number; unverified: number; confirmationItems: number;
+};
+export type GlobalTaskPage = { items: GlobalTask[]; next: string | null; connected: boolean; projectIds?: string[]; stats: GlobalTaskStats };

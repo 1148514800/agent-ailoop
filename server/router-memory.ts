@@ -1,5 +1,6 @@
 import { classifyGlobal, globalRecall, planData, recallRows, selectGlobalPlan, statusLine, taskPage, taskView, visibleOperation } from "./router-global.ts";
-import type { Grant } from "./router-global-store.ts";
+import { memoryDates } from "./router-memory-search.ts";
+import type { Grant, MemorySource } from "./router-global-store.ts";
 import type { GlobalOperationInput } from "../shared/router-global.ts";
 import { taskLabels as registryStates } from "../shared/router-progress.ts";
 import { consumeRouterFacts } from "./router-facts.ts";
@@ -11,7 +12,7 @@ import type { RouterConversationPage, RouterTaskMemory, RouterTurn } from "../sh
 import { ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
 import type { ExecuteDecision, RouterProject } from "../shared/router.ts";
 import { hubSecrets, type Hub } from "./hub.ts";
-import { buildRouterContext, cleanMemory, mentionedRuns, mentionedTasks, relevantTasks } from "./router-context.ts";
+import { buildRouterContext, cleanMemory, mentionedRuns, mentionedTasks, redactData, relevantTasks } from "./router-context.ts";
 import { createTaskControl, memoryLink, taskActionKinds, visibleAction } from "./router-task-control.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
 import { openRouterMemory } from "./router-memory-store.ts";
@@ -74,7 +75,10 @@ export function createRouterMemory(options: {
     return { projectId: record.projectId, projectScope: record.projectScope };
   };
   const control = createTaskControl({ database: db, router: options.router, project,
-    clean: async (value) => cleanMemory(value, await secrets()), beforePoll: (signal) => { facts.current(); return events.advance(signal); },
+    clean: async (value) => cleanMemory(value, await secrets()), beforePoll: async (signal) => {
+      facts.current();
+      await Promise.allSettled([events.advance(signal), ...db().global.pending().map((id) => globalOperation(id, signal))]);
+    },
     permits: (request) => events.permits(request) });
   const events = createRouterEvents({ db, control, project, config: options.config,
     routes, model: options.eventModel, secrets });
@@ -89,8 +93,9 @@ export function createRouterMemory(options: {
   const renderTurn = (entry: StoredTurn): RouterTurn => {
     const action = db().action(entry.requestId);
     const relation = db().events.related(entry.requestId);
+    const sources = db().global.sources(entry.requestId);
     const operations = db().global.operations(entry.requestId).map((op) => visibleOperation(db(), op));
-    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }), ...relation, ...(operations.length && { operations }) };
+    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }), ...relation, ...(operations.length && { operations }), ...(sources.length && { sources }) };
   };
   const answerTask = async (record: ReturnType<typeof session>, row: StoredTurn | undefined, signal: AbortSignal) => {
     const result = row && await task(record, row, signal, true);
@@ -159,6 +164,10 @@ export function createRouterMemory(options: {
       } catch (error) {
         if (!(error instanceof DispatchUnknown) && !accepted && (!posted || error instanceof RouterError)) {
           const cancelled = !posted && (signal.aborted || error instanceof RouterError && error.status === 408);
+          if (!posted && database.global.get(row.requestId) && (cancelled || !(error instanceof RouterError) || error.status >= 500)) {
+            database.global.defer(row.requestId, "提交前连接中断，仍获授权时会自动继续。");
+            return database.turn(row.requestId)!;
+          }
           const message = cancelled ? "提交前已取消，可重试原请求。" : error instanceof RouterError
             ? cleanMemory(error.message, await secrets()) : "任务未提交，可核对配置后重试原请求。";
           return database.rejectDispatch(row.requestId, cancelled ? "cancelled" : "blocked", message);
@@ -208,6 +217,14 @@ export function createRouterMemory(options: {
       try {
         const global = database.global.scope(record.id);
         if (global) return await globalMessage(record, entry, global.projects, signal, privateValues);
+        const constraint = /^(?:保存工作约束[：:]\s*([\s\S]+)|清除工作约束)$/u.exec(content);
+        if (constraint) {
+          await project(record);
+          const live = session(record.id);
+          if (live.archived !== null || live.policyRevision !== record.policyRevision) throw new RouterError(409, "会话已变更。");
+          database.global.saveConstraint(live.id, constraint[1]?.trim().slice(0, 1000) ?? "");
+          return renderTurn(database.decide(id, entry.lease, "done", constraint[1] ? "已保存此项目的工作约束。" : "已清除本会话的工作约束。", null, null));
+        }
         const recoveredAction = database.action(id);
         const fast = recoveredAction && database.task(recoveredAction.taskId)?.sessionId === record.id
           ? "已关联原任务。" : await fastPath(record, entry, signal);
@@ -239,7 +256,9 @@ export function createRouterMemory(options: {
         if (cleanMemory(content, privateValues) !== content) throw new RouterError(400, "消息包含可能的凭据，请移除后重试。");
         const history = record.projectId && record.projectScope && record.directoryIdentity ?
           recallRows(database, [record.projectId], record.id, content, { scope: record.projectScope, identity: record.directoryIdentity }) : [];
-        const context = buildRouterContext({ turns: previous, tasks, history, secrets: privateValues, model: config.model, allowExecution: allowed && !!record.projectId });
+        const constraints = record.projectId && record.projectScope && record.directoryIdentity ?
+          database.global.constraints([{ id: record.projectId, scope: record.projectScope, identity: record.directoryIdentity }]) : [];
+        const context = buildRouterContext({ turns: previous, tasks, history, constraints, secrets: privateValues, model: config.model, allowExecution: allowed && !!record.projectId });
         const decision = await (options.model ?? classify)(config, content, signal, fetch, undefined, [], true, context);
         signal.throwIfAborted();
         privateValues.push(...eventKeys());
@@ -307,20 +326,57 @@ export function createRouterMemory(options: {
     const database = db();
     const identity = facts.current();
     const finish = (answer: string) => renderTurn(database.decide(row.requestId, row.lease, "done", answer, null, null));
+    const rememberQuery = (items: { project: string; session: string; ref: string; updated: number }[]) =>
+      database.global.remember(row.requestId, record.policyRevision, "query", items.map(({ project, session, ref, updated }) =>
+        ({ project, session, ref, at: updated, kind: "task" })));
+    const checkScope = () => {
+      if (!database.global.scopeMatches(record.id, record.policyRevision)) {
+        throw new RouterError(409, "会话授权已变更，请重新提交。");
+      }
+    };
+    checkScope();
     const scope = database.global.scope(record.id)!;
     const query = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) =>
-      taskPage(database, { projects, identity, before: MAX, limit: 12, ...filters }, privateValues).items;
-    const list = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) => finish(query(filters).map(statusLine).join("\n\n") ||
-      (identity ? "此范围没有匹配的任务。" : "暂时无法核对中台任务状态。"));
-    if (/^(查询|查看)(所有|全部|全局)任务[。？?]?$/u.test(row.content)) return list();
-    if (/^(查询|查看)待确认事项[。？?]?$/u.test(row.content)) return list({ state: "attention" });
-    if (/^(?:我)?(?:现在)?有哪[些个]+项目正在开发[，、, ]*哪些任务需要(?:我)?确认[。？?]?$/u.test(row.content)) {
+      taskPage(database, { projects, identity, before: MAX, limit: 12, ...filters }, privateValues);
+    const list = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) => {
+      const { stats, items, next } = query(filters);
+      const heading = `共 ${stats.total} 项 Task，本次显示 ${items.length} 项。${next ? "还有更多记录，可在此会话的全局任务中筛选并翻页。" : ""}`;
+      const context = identity ? `可见项目 ${stats.visibleProjects} 个，执行中 ${stats.running} 项，排队或等待执行 ${stats.queued} 项，待审批 ${stats.approval} 项，等待外部事件 ${stats.event} 项，需人工核对 ${stats.review} 项，已完成 ${stats.completed} 项。`
+        : "暂时无法核对中台实时状态。";
+      rememberQuery(items);
+      return finish([heading, context, `状态待核对 ${stats.unverified} 项。事件等待可与执行状态重叠。`, ...items.map(statusLine)].join("\n\n"));
+    };
+    const command = row.content.replace(/[。？！?！]+$/u, "").trim();
+    if (/^(查询|查看)(所有|全部|全局)任务$/u.test(command)) return list();
+    if (/^(查询|查看)待确认事项$/u.test(command)) return list({ state: "attention" });
+    if (/^(?:我)?(?:现在)?有哪[些个]+项目正在开发[，、, ]*哪些任务需要(?:我)?确认$/u.test(command)) {
       if (!identity) return finish("暂时无法核对中台任务状态。");
-      const active = query({ state: "active" }).map(statusLine);
-      const pending = query({ state: "attention" }).map(statusLine);
-      const uncertain = query({ state: "unverified", limit: 1 }).length ? "\n\n部分任务状态仍待核对。" : "";
-      return finish("正在进行\n\n" + (active.join("\n\n") || "没有已核对的活动任务。") +
-        "\n\n需要确认\n\n" + (pending.join("\n\n") || "没有已核对的待确认事项。") + uncertain);
+      const running = query({ state: "running" });
+      const attention = query({ state: "attention" });
+      rememberQuery([...new Map([...running.items, ...attention.items].map((item) => [item.id, item])).values()]);
+      return finish([
+        `确认 ${running.stats.runningProjects} 个项目仍有任务执行，涉及 ${running.stats.total} 项 Task，显示 ${running.items.length} 项。`,
+        ...running.items.map(statusLine),
+        `待确认或人工核对的 Task 共 ${attention.stats.total} 项，显示 ${attention.items.length} 项。`,
+        ...attention.items.map(statusLine),
+        ...(running.next || attention.next ? ["还有更多记录，可在此会话的全局任务中筛选并翻页。"] : []),
+        `另有 ${query({ state: "unverified" }).stats.total} 项任务状态待核对。`,
+      ].join("\n\n"));
+    }
+    if (/^(?:今天完成了哪些任务|查看今天完成的任务|查询今天完成的任务)$/u.test(command)) {
+      const [finishedSince, finishedBefore] = memoryDates("今天")!;
+      return identity ? list({ finishedSince, finishedBefore }) : finish("中台状态待核对，暂不能统计今天已完成的任务。");
+    }
+    if (/^哪些项目还有任务正在执行$/u.test(command)) {
+      const result = query({ state: "running" });
+      return identity ? finish(`已核对到 ${result.stats.runningProjects} 个项目仍有任务执行，涉及 ${result.stats.running} 项 Task。\n\n` +
+        [...new Set(result.items.map(({ project }) => project))].join("、") +
+        (result.next ? "\n\n可在「全局任务」按执行中筛选查看其余记录。" : "")) : finish("中台状态待核对，暂不能统计执行中的项目。");
+    }
+    if (/^有多少事项需要(?:我)?确认$/u.test(command)) {
+      const stats = query().stats;
+      return finish(`有 ${stats.confirmationItems} 项已核对的待确认事项（审批卡或有效订阅提议），状态待核对的 Task 共 ${stats.unverified} 项。` +
+        (identity ? "" : " 中台离线，暂不能核对实时审批。"));
     }
 
     const exact = /^(查询|查看|继续|补充|停止)\s*(T[1-9]\d*|Run\s*#?\s*[1-9]\d*)(?:\s*[：:]\s*([\s\S]+))?$/i.exec(row.content);
@@ -334,7 +390,11 @@ export function createRouterMemory(options: {
           return entries.length === 1 ? entries[0] : undefined;
         })();
       if (!found) return finish("当前项目范围内没有可核对的该任务。请使用任务卡片的 T 编号。");
-      if (exact[1] === "查询" || exact[1] === "查看") return finish(statusLine(taskView(found, identity, privateValues, false)));
+      if (exact[1] === "查询" || exact[1] === "查看") {
+        const item = taskView(found, identity, privateValues, false);
+        rememberQuery([item]);
+        return finish(statusLine(item));
+      }
       if (!scope.execution.includes(found.project) || record.policy !== "smart") return finish("该项目没有在本全局会话中启用智能执行。");
       const kind = exact[1] === "继续" ? "resume_task" : exact[1] === "补充" ? "follow_up" : "cancel_task";
       if (kind === "follow_up" && !exact[3]?.trim()) return finish("请写明要补充的要求。");
@@ -342,11 +402,14 @@ export function createRouterMemory(options: {
         { kind, task_ref: "T" + found.sequence, instruction: exact[3]?.trim() ?? "" };
       const owner = database.session(found.session)!;
       const operation = planData(input, { id: found.project } as RouterProject, found, owner.policyRevision);
-      database.global.propose(record.id, row.requestId, row.lease, record.policyRevision, [operation]);
+      const hubIdentity = database.turn(found.id)?.hubIdentity;
+      if (!hubIdentity) return finish("原任务的中台身份不可核对。");
+      database.global.propose(record.id, row.requestId, row.lease, record.policyRevision, [{ ...operation, hubIdentity }]);
       return renderTurn(database.turn(row.requestId)!);
     }
     const catalog = projects.length ? (await options.router.projects(signal).catch(() => ({ projects: [] }))).projects
       .filter(({ id }) => projects.includes(id)) : [];
+    checkScope();
     const projectQuery = /^(?:查询|查看)\s*(.+?)\s*项目(?:的)?任务[。？?]?$/u.exec(row.content);
     if (projectQuery) {
       const asked = projectQuery[1].trim().toLowerCase();
@@ -359,28 +422,80 @@ export function createRouterMemory(options: {
     const config = await options.config();
     privateValues.push(config.key, ...eventKeys());
     if (cleanMemory(row.content, privateValues) !== row.content) throw new RouterError(400, "消息包含本机凭据。");
-    const recall = globalRecall(database, projects, record.id, row.content, identity, catalog, privateValues);
-    const offered = catalog.filter(({ id, scope: binding, error }) => record.policy === "smart" && scope.execution.includes(id) && binding && !error);
+    const readBindings = async (items: Pick<RouterProject, "id" | "scope" | "error">[]) => {
+      const verified = await Promise.all(items.map(async ({ id, scope: bound, error }) => {
+        if (!bound || error) return null;
+        const identity = await options.router.memoryProject(id, bound).catch(() => null);
+        return identity ? { id, scope: bound, identity } : null;
+      }));
+      return verified.filter((item): item is Grant => !!item).sort((a, b) => a.id.localeCompare(b.id));
+    };
+    const bindings = await readBindings(catalog);
+    privateValues.push(...await secrets());
+    if (cleanMemory(row.content, privateValues) !== row.content) throw new RouterError(400, "消息包含本机凭据。");
+    const bindingProof = JSON.stringify(bindings);
+    const visible = catalog.filter(({ id }) => bindings.some((b) => b.id === id));
+    const recall = globalRecall(database, visible.map(({ id }) => id), record.id, row.content, identity, visible, privateValues, bindings);
+    const offered = visible.filter(({ id }) => record.policy === "smart" && scope.execution.includes(id) &&
+      bindings.some((binding) => {
+        const grant = database.global.grant(record.id, id);
+        return binding.id === id && binding.scope === grant?.scope && binding.identity === grant.identity;
+      }));
+    const prior = database.global.conversation(record.id, row.sequence, record.policyRevision, bindingProof)
+      .filter(({ sources }) => (JSON.parse(sources) as MemorySource[]).length <= 48).reverse();
+    const constraints = database.global.constraints(bindings);
     const context = {
-      projects: catalog.map(({ id, name }) => ({ id, name: cleanMemory(name, privateValues).slice(0, 100), execute: offered.some((item) => item.id === id) })),
-      tasks: recall.tasks.map(({ ref, project, session, objective, status, summary, updated, approvals, waiting }) =>
-        ({ ref, project, session, updated, status, objective: objective.slice(0, 260), summary: summary.slice(0, 220), approvals, waiting })),
-      history: recall.history.map(({ content, answer, ...source }) => ({ ...source,
-        content: cleanMemory(content, privateValues).slice(0, 220), answer: cleanMemory(answer ?? "", privateValues).slice(0, 160) })),
-      conversation: database.page(record.id, row.sequence, 4).reverse().map(({ sequence, created, content, answer }) =>
+      projects: visible.map(({ id, name }) => ({ id, name: cleanMemory(name, privateValues).slice(0, 100), execute: offered.some((item) => item.id === id) })),
+      tasks: recall.tasks.map(({ ref, project, session, objective, status, summary, stale, updated, approvals, waiting }) =>
+        ({ ref, project, session, updated, status, objective: objective.slice(0, 260), summary: summary.slice(0, 220),
+          summaryStatus: stale ? "历史摘要待核对" : "已核对结果摘要", approvals, waiting })),
+      history: recall.history.map(({ content, ...source }) => ({ ...source, kind: "message",
+        content: cleanMemory(content, privateValues).slice(0, 220) })),
+      constraints: constraints.map(({ content, ...source }) => ({ ...source, kind: "constraint",
+        content: cleanMemory(content, privateValues).slice(0, 200) })),
+      conversation: prior.map(({ sequence, created, content, answer }) =>
         ({ sequence, created, content: cleanMemory(content, privateValues).slice(0, 240), answer: cleanMemory(answer ?? "", privateValues).slice(0, 140) })),
     };
     while (JSON.stringify(context).length > 9000 && context.history.length) context.history.pop();
     while (JSON.stringify(context).length > 9000 && context.conversation.length) context.conversation.shift();
+    while (JSON.stringify(context).length > 9000 && context.constraints.length) context.constraints.pop();
     while (JSON.stringify(context).length > 9000 && context.tasks.length) context.tasks.pop();
-    const decision = await (options.globalModel ?? classifyGlobal)(config, row.content, JSON.stringify(context),
-      offered.map(({ id }) => id), context.tasks.map(({ ref }) => ref), signal);
+    checkScope();
     signal.throwIfAborted();
-    privateValues.push(...eventKeys());
-    if ("answer" in decision) return finish(cleanMemory(decision.answer, privateValues));
+    const decision = await (options.globalModel ?? classifyGlobal)(config, row.content,
+      JSON.stringify(redactData(context, privateValues)),
+      offered.map(({ id }) => id).filter((id) => cleanMemory(id, privateValues) === id),
+      context.tasks.map(({ ref }) => ref), signal);
+    signal.throwIfAborted();
+    privateValues.push(...await secrets());
+    checkScope();
+    if (JSON.stringify(await readBindings(catalog)) !== bindingProof) throw new RouterError(409, "项目绑定已变更，请重新提交。");
+    checkScope();
+    signal.throwIfAborted();
+    const availableSources: MemorySource[] = [
+      ...context.tasks.map(({ ref, project, session, updated }) => ({ kind: "task" as const, ref, project, session, at: updated })),
+      ...context.history.map(({ sequence, project, session, created }) => ({ kind: "message" as const, ref: "消息 " + sequence, project, session, at: created })),
+      ...context.constraints.map(({ project, session, created }) => ({ kind: "constraint" as const, ref: "工作约束", project, session, at: created })),
+      ...prior.filter((entry) => context.conversation.some(({ sequence }) => sequence === entry.sequence))
+        .flatMap(({ sources }) => JSON.parse(sources) as MemorySource[]),
+    ];
+    if (availableSources.some(({ session: source }) => database.session(source)?.archived !== null)) {
+      throw new RouterError(409, "历史来源已归档，请重新提交。");
+    }
+    const remember = (sources: MemorySource[]) => database.global.remember(row.requestId, record.policyRevision, bindingProof,
+      [...new Map(sources.map((item) => [JSON.stringify(item), item])).values()]);
+    if ("answer" in decision) {
+      remember(availableSources);
+      return finish(cleanMemory(decision.answer, privateValues));
+    }
     if (decision.action === "query") {
-      const chosen = recall.tasks.filter(({ ref }) => decision.task_refs.includes(ref));
-      return finish(chosen.length ? chosen.map(statusLine).join("\n\n") : "当前项目范围内没有可核对的该任务。");
+      const currentIdentity = facts.current();
+      const chosen = context.tasks.filter(({ ref }) => decision.task_refs.includes(ref))
+        .map(({ ref }) => database.global.explicit(Number(ref.slice(1)), visible.map(({ id }) => id)))
+        .filter((item) => item && bindings.some(({ id, scope, identity }) => item.project === id && item.scope === scope && item.directoryIdentity === identity));
+      remember(availableSources);
+      return finish(chosen.length ? chosen.map((item) => statusLine(taskView(item!, currentIdentity, privateValues, false))).join("\n\n") :
+        "当前项目范围内没有可核对的该任务。");
     }
     if (record.policy !== "smart") return finish("此全局会话仅供聊天和查询。启用项目的智能执行后可提出协调操作。");
     if (decision.operations.length > 1 && /然后|之后再|完成后|成功后|再开始|先[^。！？]{1,200}再|\bbefore\b|\bafter\b/i.test(row.content)) {
@@ -400,18 +515,36 @@ export function createRouterMemory(options: {
       if (cleanMemory(operation.objective, privateValues) !== operation.objective) throw new RouterError(400, "操作描述包含本机凭据。");
       return operation;
     });
-    database.global.propose(record.id, row.requestId, row.lease, record.policyRevision, operations);
+    const hubIdentity = await options.router.memoryTarget();
+    checkScope();
+    signal.throwIfAborted();
+    database.global.propose(record.id, row.requestId, row.lease, record.policyRevision, operations.map((op) => ({
+      ...op, hubIdentity: op.target ? database.turn(op.target)?.hubIdentity ?? undefined : hubIdentity,
+    })));
     const saved = database.turn(row.requestId)!;
+    if (saved.status === "done") remember(availableSources);
     return saved.status === "thinking" ? finish("会话授权已变更，请重新提交。") : renderTurn(saved);
   }
 
+  const coordinating = new Set<string>();
   async function globalOperation(id: string, signal: AbortSignal) {
+    if (coordinating.has(id) || signal.aborted) return;
+    coordinating.add(id);
+    try { await processGlobalOperation(id, signal); }
+    finally {
+      db().global.defer(id);
+      coordinating.delete(id);
+    }
+  }
+
+  async function processGlobalOperation(id: string, signal: AbortSignal) {
     const database = db();
-    const op = database.global.get(id)!;
-    if (op.status !== "approved") return;
+    const op = database.global.get(id);
+    if (op?.status !== "approved") return;
     const action = database.action(id);
     const origin = op.origin_session && database.turn(id);
     if (action) {
+      if (!["queued", "posting", "unknown"].includes(action.status)) return;
       const owner = session(op.data.targetSession!);
       await control.review(owner, id, undefined, signal);
       return;
@@ -427,6 +560,10 @@ export function createRouterMemory(options: {
       if (await options.router.memoryProject(binding.id, binding.scope) !== binding.identity) {
         throw new RouterError(409, "项目目录身份已更改。");
       }
+      const confirmedHub = op.data.hubIdentity ?? (origin ? origin.hubIdentity : null);
+      if (!confirmedHub || await options.router.memoryTarget() !== confirmedHub) {
+        throw new RouterError(409, "中台身份已变更或旧方案未绑定中台，请重新生成协调方案。");
+      }
       const input = op.data.input;
       if (input.kind !== "execute") {
         if (!op.data.target || !op.data.targetSession) throw new RouterError(409, "无可核对的原任务。");
@@ -434,16 +571,22 @@ export function createRouterMemory(options: {
           "instruction" in input ? input.instruction : "", false, signal);
         return;
       }
-      const candidate = (await options.router.projects(signal)).projects.find((item) => item.id === binding.id && item.scope === binding.scope && !item.error);
+      const candidate = (await options.router.projects(signal)).projects.find((item) => item.id === binding.id && item.scope === binding.scope);
+      if (candidate?.error) throw new RouterError(503, "暂时无法核对执行方案，稍后自动继续。");
       if (!candidate || selectGlobalPlan(candidate, input.requirements).planProof !== op.data.planProof) {
         throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
       }
       const execution: ExecuteDecision = { action: "execute", answer: "", needs_plan: input.needs_plan, requirements: input.requirements };
+      signal.throwIfAborted();
       const owner = origin ? origin.sessionId : database.global.newOrigin(op, binding,
-        JSON.stringify({ execution, executionProfile: op.data.profile, policyRevision: 0, planProof: op.data.planProof }), await options.router.memoryTarget());
+        JSON.stringify({ execution, executionProfile: op.data.profile, policyRevision: 0, planProof: op.data.planProof }), confirmedHub);
       if (owner) await settle(session(owner), database.turn(id)!, signal, true);
     } catch (error) {
-      if (!signal.aborted && error instanceof RouterError) database.global.block(id, cleanMemory(error.message, await secrets()));
+      if (!signal.aborted && error instanceof RouterError && error.status < 500 && error.status !== 408) {
+        database.global.block(id, cleanMemory(error.message, await secrets()));
+      } else {
+        database.global.defer(id, "暂未提交，仍获授权时会自动继续。");
+      }
     }
   }
 
@@ -456,13 +599,22 @@ export function createRouterMemory(options: {
       const project = url.searchParams.get("project") ?? "";
       const [updatedBefore, before] = cursor ? cursor.split(":").map(Number) : [MAX, MAX];
       if (!Number.isSafeInteger(updatedBefore) || updatedBefore < 1 || !Number.isSafeInteger(before) || before < 1 || (project && !validProject(project)) ||
-          (state && !Object.hasOwn(registryStates, state) && !["unverified", "active", "attention", "event"].includes(state))) {
+          (state && !Object.hasOwn(registryStates, state) && !["unverified", "active", "attention", "event", "running"].includes(state))) {
         throw new RouterError(400, "任务筛选条件无效。");
+      }
+      const scopeId = url.searchParams.get("scope");
+      const privateValues = await secrets();
+      let projects: string[] | undefined;
+      if (scopeId) {
+        const record = session(requestId(scopeId));
+        const scope = db().global.scope(record.id);
+        if (!scope || record.archived !== null) throw new RouterError(409, "此会话没有可用的项目范围。");
+        projects = scope.projects;
       }
       facts.start();
       control.start();
-      return taskPage(db(), { project: project || undefined, identity: facts.current(), state, before, updatedBefore, limit: 20,
-        search: (url.searchParams.get("search") ?? "").slice(0, 100) }, await secrets());
+      return taskPage(db(), { projects, project: project || undefined, identity: facts.current(), state, before, updatedBefore, limit: 20,
+        search: (url.searchParams.get("search") ?? "").slice(0, 100) }, privateValues);
     }
     if (!parts.length && method === "GET") {
       const [timestamp = "", id = ""] = (cursor ?? "").split(":");
@@ -521,10 +673,12 @@ export function createRouterMemory(options: {
         if (!Array.isArray(body.selected) || new Set(body.selected).size !== body.selected.length ||
             body.selected.some((id) => !operations.some((op) => op.id === id))) throw new RouterError(400, "选择的操作不属于该方案。");
         database.global.confirm(record.id, turn, body.selected);
+        control.start();
       }
       for (const op of operations) {
         if (signal.aborted) break;
-        await globalOperation(op.id, signal);
+        // Each durable operation can be checked independently even if another fails.
+        await globalOperation(op.id, signal).catch(() => {});
       }
       return renderTurn(database.turn(turn)!);
     }
@@ -609,8 +763,11 @@ export function createRouterMemory(options: {
     receiveEvent: events.receive,
     eventSettings: events.settings,
     start() {
-      events.initialize();
-      if (existsSync(join(options.home, "router-memory", "router-memory.sqlite"))) { facts.start(); control.start(); }
+      if (routes.size || existsSync(join(options.home, "router-memory", "router-memory.sqlite"))) {
+        events.initialize();
+        facts.start();
+        control.start();
+      }
     },
     route(...args: Parameters<typeof handle>) {
       const result = handle(...args);

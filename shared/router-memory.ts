@@ -15,6 +15,7 @@ export type RouterTurn = {
   sequence: number; requestId: string; content: string; allowExecution: boolean; answer: string | null;
   action?: RouterTaskAction;
   operations?: GlobalOperation[];
+  sources?: { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" }[];
   relatedRef?: string;
   executionProfile?: string;
   status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;
@@ -27,5 +28,6 @@ export type RouterTaskMemory = {
   historyBefore?: number | null;
   historyIncomplete?: boolean;
   control?: TaskControls;
+  approvalCount?: number;
   approvals: { id: number; title: string }[];
 };

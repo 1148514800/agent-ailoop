@@ -64,7 +64,8 @@ export function relevantTasks(message: string, rows: StoredTurn[], maximum = 5) 
 
 export function buildRouterContext(options: {
   turns: Pick<StoredTurn, "content" | "answer" | "status">[]; tasks: { turn: StoredTurn; task: RouterTaskMemory | null }[];
-  history?: { project: string; session: string; sequence: number; created: number; content: string; answer: string | null }[];
+  history?: { project: string; session: string; sequence: number; created: number; content: string }[];
+  constraints?: { project: string; session: string; created: number; content: string }[];
   secrets: readonly string[]; model: string; allowExecution: boolean;
 }): RouterContext {
   const clean = (value: string, max: number) => clip(cleanMemory(value, options.secrets), max);
@@ -98,8 +99,12 @@ export function buildRouterContext(options: {
     messages.unshift({ ...message, content: clean(message.content, 850) });
     if (serialize().length > budget) { messages.shift(); break; }
   }
-  for (const { content, answer, ...source } of options.history ?? []) {
-    history.push({ ...source, content: clean(content, 260), answer: clean(answer ?? "", 180) });
+  for (const { content, ...source } of options.constraints ?? []) {
+    history.push({ ...source, kind: "constraint", content: clean(content, 240) });
+    if (serialize().length > budget) { history.pop(); break; }
+  }
+  for (const { content, ...source } of options.history ?? []) {
+    history.push({ ...source, kind: "message", content: clean(content, 260) });
     if (serialize().length > budget) { history.pop(); break; }
   }
   return { data: serialize(), taskRefs: refs, allowExecution: options.allowExecution };

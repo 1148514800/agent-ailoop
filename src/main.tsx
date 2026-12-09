@@ -230,7 +230,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       </header>
       <main className={pid === "router" ? "content router-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
-        {pid === "router" && globalTasks && <GlobalWorkbench csrf={csrf} projects={work.projects} revision={state?.seq ?? 0}
+        {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} csrf={csrf} projects={work.projects} revision={state?.seq ?? 0}
+          scope={route.query.get("scope") ?? undefined}
           open={openConversation} create={() => void newGlobalConversation()} />}
         {pid === "router" && !independent && !globalTasks && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}

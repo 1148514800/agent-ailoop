@@ -24,7 +24,9 @@ const model = createServer(async (req, res) => {
   const data = JSON.parse(messages[1].content.split("\n").slice(1).join("\n"));
   calls.push({ input, data });
   if (input === "等待模型") await hold;
-  const result = input.startsWith("协调 ") ? { action: "coordinate", operations: [
+  const result = input === "上次那个 CI 验收任务怎么样" ? { action: "query",
+    task_refs: [data.tasks.find(({ objective }) => objective.includes("等待 CI 的隔离任务")).ref] }
+    : input.startsWith("协调 ") ? { action: "coordinate", operations: [
     { kind: "resume_task", task_ref: input.split(" ")[1], instruction: "在原会话继续只读核对。" },
     { kind: "execute", project_ref: "default", objective: "在另一个项目核对测试入口。", needs_plan: false,
       requirements: { type: "general", complexity: "simple", tools: [] } },
@@ -347,6 +349,7 @@ try {
   await page.getByRole("button", { name: "全局任务", exact: true }).click();
   const registry = page.getByRole("region", { name: "全局任务工作台" });
   await registry.getByText("发起提交后等待 CI 的隔离任务", { exact: true }).waitFor();
+  await registry.getByLabel("任务统计").getByText(/匹配 .* 项任务/).waitFor();
   await registry.getByRole("button", { name: "新建全局会话" }).click();
   await panel.getByRole("button", { name: "项目范围与执行授权" }).click();
   const grants = panel.getByRole("checkbox", { name: "允许智能执行" });
@@ -361,6 +364,11 @@ try {
   await panel.getByText(/发起提交后等待 CI 的隔离任务/).waitFor();
   assert.equal(calls.length, modelsBeforeQuery);
   const globalRef = "T" + ciTask.turn.sequence;
+  const recalled = await send("上次那个 CI 验收任务怎么样");
+  assert.ok(recalled.turn.sources?.some(({ ref }) => ref === globalRef));
+  const recalledArticle = panel.getByRole("article").filter({ hasText: "上次那个 CI 验收任务怎么样" }).first();
+  await recalledArticle.getByText("召回来源", { exact: true }).click();
+  await recalledArticle.getByRole("link", { name: new RegExp(globalRef) }).first().waitFor();
   const plan = await send("协调 " + globalRef + " 并在默认项目核对测试入口");
   assert.equal(plan.turn.operations?.length, 2, plan.turn.answer);
   await panel.getByRole("button", { name: "确认所选操作" }).click();
