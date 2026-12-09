@@ -600,6 +600,7 @@ export function createRouter(options: {
         .filter(Boolean).join("\n\n");
       return { eventId: found.event, runId: run.run, status: projectedProgress(current),
         summary: clean(stage.summary || stage.error || "", 500),
+        approvalCount: current.approvals.length,
         approvals: current.approvals.slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) })),
         ...(report && { detail: clean(report, 180_000) }),
         ...(detailed && { historyBefore: current.before ?? null }),
@@ -636,6 +637,7 @@ export function createRouter(options: {
     const execution = config && executionConfig(config, stage.agent, config.rules.find(({ name }) => name === stage.rule)?.execution);
     return { eventId: found.event, runId: run.run, status: progress.status, approvals,
       summary: clean(progress.leaf.at(-1)?.run.summary || progress.leaf.at(-1)?.run.error || "", 500),
+      approvalCount: progress.waiting.length,
       ...(detailed && report && { detail: clean(report, 12_000) }),
       ...(chain.incomplete && { historyIncomplete: true }),
       proof: { root: run.run, stage: stage.id, nativeSession: stage.session, assistant: clean(execution?.name || stage.agent, 100),

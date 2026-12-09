@@ -124,12 +124,10 @@ export function createRouterEvents(options: {
     const route = configured().get(db().events.packed(item).repo);
     return !!route && route.project === item.project && sourceRevision(route) === item.sourceRevision;
   };
-  const proposalPages = new Map<string, { version: string; before: number }>();
-  const syncProposals = async (record: MemorySession, task: ReturnType<Store["task"]> & {}, signal: AbortSignal, version: string) => {
+  const syncProposals = async (record: MemorySession, task: ReturnType<Store["task"]> & {}, signal: AbortSignal, version: string, before: number | null) => {
     const database = db();
     const stillCurrent = () => database.facts.owns(task.id, version);
-    const page = proposalPages.get(task.id);
-    const { snapshot, origin } = await control.state(record, task, signal, false, page?.version === version ? page.before : undefined);
+    const { snapshot, origin } = await control.state(record, task, signal, false, before ?? undefined);
     if (!snapshot || signal.aborted || !stillCurrent()) return { snapshot: null, done: false };
     const { proof, detail: _detail, ...visible } = snapshot;
     const summary = visible as TaskSnapshot;
@@ -139,10 +137,13 @@ export function createRouterEvents(options: {
     summary.updated = proof?.updated ?? null;
     summary.finished = ["done", "nothing", "cancelled", "failed"].includes(snapshot.status) ? proof?.finished ?? null : null;
     summary.control = control.format(record, task, origin, snapshot);
-    if (!proof?.complete || snapshot.status === "unknown") return { snapshot: summary, done: true };
-    if (proof.subscriptionBefore) proposalPages.set(task.id, { version, before: proof.subscriptionBefore });
-    else proposalPages.delete(task.id);
-    if (!proof.subscriptionRequests?.length) return { snapshot: summary, done: !proof.subscriptionBefore };
+    if (snapshot.status === "unknown" || (!proof?.complete && before !== null)) return { snapshot: summary, done: false };
+    if (!proof?.complete) return { snapshot: summary, done: true };
+    const nextPage = proof.subscriptionBefore ?? undefined;
+    if (nextPage !== undefined && (!Number.isSafeInteger(nextPage) || nextPage <= 0 || (before !== null && nextPage >= before))) {
+      return { snapshot: summary, done: false };
+    }
+    if (!proof.subscriptionRequests?.length) return { snapshot: summary, done: nextPage === undefined, nextPage };
 
     let blocked: string | null = null;
     try { await options.project(record); }
@@ -155,6 +156,9 @@ export function createRouterEvents(options: {
     const current = configured();
     const canFollowUp = control.format(record, task, origin, snapshot).canFollowUp;
     const stopped = database.pendingStop(task.id) || ["cancelled", "stopping"].includes(snapshot.status);
+    if (!stopped && database.inFlight(task.id)) return { snapshot: summary, done: false };
+    // The Hub can be ahead of this Console's clock. Keep the page until the timestamps are admissible.
+    if (proof.subscriptionRequests.some(({ finished }) => finished > Date.now() + 60_000)) return { snapshot: summary, done: false };
     const saved = new Set(database.events.sources().map((row) => row.repo));
     for (const { run, created, finished, requests } of proof.subscriptionRequests.slice(0, 64)) {
       requests.slice(0, 5).forEach((request, position) => {
@@ -174,16 +178,14 @@ export function createRouterEvents(options: {
         }
         if (route.project !== record.projectId) return recordProposal({ status: "blocked", reason: "事件来源绑定到其他项目。" });
         if (created < (route.changed ?? 0)) return recordProposal({ status: "revoked", reason: "事件来源授权已变更。" });
-        // A pending operation with an unknown outcome can be checked later using its existing key.
-        if (database.inFlight(task.id)) return;
         if (blocked || !canFollowUp) return recordProposal({ status: "blocked", reason: blocked ?? "当前阶段无法安全续接原生会话。" });
         recordProposal({ status: route.auto === true ? "accepted" : "pending", source: sourceRevision(route) });
       });
     }
-    return { snapshot: summary, done: !proof.subscriptionBefore && !database.inFlight(task.id) };
+    return { snapshot: summary, done: nextPage === undefined, nextPage };
   };
   return {
-    initialize() { if (routes.size) configured(); },
+    initialize() { configured(); },
     settings(body?: Record<string, unknown>) {
       const store = db().events;
       const saved = store.sources();
@@ -304,10 +306,14 @@ export function createRouterEvents(options: {
     async advance(signal: AbortSignal) {
       const database = db();
       const store = database.events;
-      await Promise.allSettled(database.facts.pending().map(async ({ task: id, version }) => {
+      await Promise.allSettled(database.facts.pending().map(async ({ task: id, version, before }) => {
         const task = database.task(id)!;
-        const result = await syncProposals(database.session(task.sessionId)!, task, signal, version);
-        if (!signal.aborted) database.facts.publish(id, version, result.snapshot, result.done);
+        try {
+          const result = await syncProposals(database.session(task.sessionId)!, task, signal, version, before);
+          if (!signal.aborted) database.facts.publish(id, version, result.snapshot, result.done, result.nextPage);
+        } catch {
+          if (!signal.aborted) database.facts.publish(id, version, null, false);
+        }
       }));
       let classified = false;
       for (const queued of store.pending()) {

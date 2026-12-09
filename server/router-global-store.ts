@@ -17,10 +17,11 @@ export const globalSchema = `
   CREATE INDEX router_global_operations_session ON router_global_operations(session,status);
 `;
 
+export type MemorySource = { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" };
 export type Grant = { id: string; scope: string; identity: string };
 export type OperationData = {
   input: GlobalOperationInput; project: string; objective: string; plan: string;
-  profile?: string; planProof?: string; target?: string; targetRef?: string; targetSession?: string; targetRevision?: number;
+  profile?: string; planProof?: string; hubIdentity?: string; target?: string; targetRef?: string; targetSession?: string; targetRevision?: number;
 };
 type OperationRow = { id: string; session: string; turn: string; revision: number; status: string; reason: string;
   data: string; origin_session: string | null };
@@ -29,8 +30,12 @@ export type StoredOperation = Omit<OperationRow, "data"> & { data: OperationData
 type IndexRow = {
   id: string; sequence: number; project: string; session: string; title: string; objective: string;
   run: number | null; identity: string; updated: number; snapshot: string | null; dirty: number;
-  related: number | null; waiting: number; proposals: number;
+  related: number | null; waiting: number; proposals: number; scope: string; directoryIdentity: string; created: number;
 };
+
+type RegistryQuery = { projects?: string[]; project?: string; search?: string; state?: string;
+  identity?: string | null; bindings?: Grant[]; autoRecall?: boolean; finishedSince?: number; finishedBefore?: number };
+const currentStates = "'claimed','queued','stopping','retry','continuing'";
 
 export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) => T) {
   const entry = (id: string) => db.prepare("SELECT scope,grants FROM router_global_sessions WHERE session=?").get(id);
@@ -64,17 +69,95 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
     db.prepare(`UPDATE router_messages SET status='cancelled',answer='全局会话执行授权已撤回。'
       WHERE status='ready' AND request_id IN (SELECT id FROM router_global_operations WHERE session=?)`).run(id);
   }
-  const select = `SELECT t.id,m.sequence,s.project_id AS project,s.id AS session,s.title,m.content AS objective,m.run_id AS run,
+  const select = `SELECT s.scope,s.identity AS directoryIdentity,m.created,t.id,m.sequence,s.project_id AS project,s.id AS session,s.title,m.content AS objective,m.run_id AS run,
     m.hub_identity AS identity,coalesce(p.updated,m.created) AS updated,p.data AS snapshot,
     (q.task IS NOT NULL) AS dirty,
     (SELECT original.sequence FROM router_related_tasks link JOIN router_messages original ON original.request_id=link.task
       WHERE link.request=t.id) AS related,
-    (SELECT count(*) FROM router_subscriptions sub WHERE sub.task=t.id AND sub.status='active' AND sub.expires>?) AS waiting,
-    (SELECT count(*) FROM router_subscription_proposals proposal WHERE proposal.task=t.id AND proposal.status='pending' AND proposal.expires>?) AS proposals
+    (SELECT count(*) FROM router_subscriptions sub WHERE sub.task=t.id AND sub.status='active' AND sub.expires>? AND sub.revision=s.policy_revision AND s.policy='smart' AND s.archived IS NULL
+      AND EXISTS (SELECT 1 FROM router_active_proposal_sources src WHERE src.repo=sub.repo
+        AND (src.revision=sub.source_revision OR sub.source_revision='') AND (src.project IS NULL OR src.project=s.project_id))) AS waiting,
+    (SELECT count(*) FROM router_subscription_proposals proposal WHERE proposal.task=t.id AND proposal.status='pending' AND proposal.expires>?
+      AND proposal.revision=s.policy_revision AND s.policy='smart' AND s.archived IS NULL
+      AND EXISTS (SELECT 1 FROM router_active_proposal_sources src
+        WHERE src.repo=json_extract(proposal.request,'$.repo') AND src.revision=proposal.source_revision AND (src.project IS NULL OR src.project=s.project_id))) AS proposals
     FROM router_tasks t JOIN router_messages m ON m.request_id=t.origin JOIN router_sessions s ON s.id=t.session_id
     LEFT JOIN router_task_snapshot p ON p.task=t.id LEFT JOIN router_task_refresh q ON q.task=t.id`;
+  function registry(input: RegistryQuery) {
+    const { projects, project, search = "", bindings, autoRecall, identity, state = "", finishedSince, finishedBefore } = input;
+    const now = Date.now();
+    const sql = `
+      WITH indexed AS (${select}
+        WHERE s.project_id IS NOT NULL AND (? IS NULL OR s.project_id=?)
+        AND (? IS NULL OR s.project_id IN (SELECT value FROM json_each(?)))
+        AND (? IS NULL OR EXISTS(SELECT 1 FROM json_each(?) b
+          WHERE s.project_id=json_extract(b.value,'$.id') AND s.scope=json_extract(b.value,'$.scope')
+            AND s.identity=json_extract(b.value,'$.identity')))
+        AND (?=0 OR s.archived IS NULL)
+        AND (?='' OR instr(lower(m.content),lower(?))>0 OR instr(lower(s.title),lower(?))>0 OR instr(lower(s.project_id),lower(?))>0
+          OR 't'||m.sequence=lower(?) OR instr(lower(coalesce(json_extract(p.data,'$.summary'),'')),lower(?))>0)),
+      classified AS (SELECT *,
+        CASE WHEN identity=? AND dirty=0 AND json_extract(snapshot,'$.status')<>'unknown'
+          THEN json_extract(snapshot,'$.status') ELSE 'unverified' END AS current,
+        json_extract(snapshot,'$.finished') AS finished
+        FROM indexed),
+      matching AS (SELECT *,CASE WHEN current<>'unverified' THEN coalesce(json_extract(snapshot,'$.approvalCount'),json_array_length(snapshot,'$.approvals'),0) ELSE 0 END AS approvals
+        FROM classified
+        WHERE (? IS NULL OR (current='done' AND finished>=? AND finished<?))
+        AND (?='' OR current=? OR (?='active' AND current IN (${currentStates}))
+          OR (?='attention' AND (current IN ('approval','review') OR proposals>0)) OR (?='event' AND waiting>0) OR (?='running' AND current IN ('claimed','stopping'))))
+    `;
+    const args = [now, now, project ?? null, project ?? null, projects ? JSON.stringify(projects) : null, JSON.stringify(projects ?? []),
+      bindings ? JSON.stringify(bindings) : null, JSON.stringify(bindings ?? []), Number(!!autoRecall),
+      search, search, search, search, search, search, identity ?? null, finishedSince ?? null, finishedSince ?? null,
+      finishedBefore ?? Number.MAX_SAFE_INTEGER, state, state, state, state, state, state];
+    return { sql, args };
+  }
+  const scopeMatches = (id: string, revision: number) => !!db.prepare(
+    "SELECT 1 FROM router_sessions WHERE id=? AND archived IS NULL AND policy_revision=?"
+  ).get(id, revision);
   return {
-    scope, grant, get, operations, authorized, revoke,
+    scope, grant, get, operations, authorized, revoke, scopeMatches,
+    pending(now = Date.now()) {
+      return db.prepare(`SELECT op.id FROM router_global_operations op
+        LEFT JOIN router_messages m ON m.request_id=op.id
+        WHERE op.status='approved' AND op.check_after<=?
+          AND (m.request_id IS NULL OR m.status IN ('ready','checking','unknown'))
+          AND NOT EXISTS (SELECT 1 FROM router_task_actions a WHERE a.request_id=op.id)
+        ORDER BY op.check_after,op.rowid LIMIT 8`).all(now).map(({ id }) => String(id));
+    },
+    defer(id: string, reason?: string) {
+      db.prepare("UPDATE router_global_operations SET check_after=?,reason=coalesce(?,reason) WHERE id=? AND status='approved'")
+        .run(Date.now() + 5000, reason ?? null, id);
+    },
+    remember(id: string, revision: number, bindings: string, sources: readonly MemorySource[]) {
+      db.prepare("INSERT OR REPLACE INTO router_global_memory VALUES(?,?,?,?,?)").run(id, revision, bindings, JSON.stringify(sources), Date.now());
+    },
+    sources(id: string) {
+      const row = db.prepare("SELECT sources FROM router_global_memory WHERE turn=?").get(id);
+      return row ? JSON.parse(String(row.sources)) as MemorySource[] : [];
+    },
+    conversation(id: string, before: number, revision: number, bindings: string) {
+      return db.prepare(`SELECT m.sequence,m.created,m.content,m.answer,g.sources
+        FROM router_global_memory g JOIN router_messages m ON m.request_id=g.turn
+        WHERE m.session_id=? AND m.sequence<? AND m.status='done' AND g.revision=? AND g.bindings=?
+        AND NOT EXISTS (SELECT 1 FROM json_each(g.sources) src
+          JOIN router_sessions s ON s.id=json_extract(src.value,'$.session') WHERE s.archived IS NOT NULL)
+        ORDER BY m.sequence DESC LIMIT 4`).all(id, before, revision, bindings) as
+        { sequence: number; created: number; content: string; answer: string; sources: string }[];
+    },
+    saveConstraint(id: string, text: string) {
+      if (!text) db.prepare("DELETE FROM router_work_constraints WHERE session=?").run(id);
+      else db.prepare("INSERT OR REPLACE INTO router_work_constraints VALUES(?,?,?)").run(id, text, Date.now());
+    },
+    constraints(bindings: Grant[]) {
+      return db.prepare(`SELECT c.content,c.updated AS created,s.id AS session,s.project_id AS project
+        FROM router_work_constraints c JOIN router_sessions s ON s.id=c.session
+        JOIN json_each(?) AS b ON json_extract(b.value,'$.id')=s.project_id AND
+          json_extract(b.value,'$.scope')=s.scope AND json_extract(b.value,'$.identity')=s.identity
+        WHERE s.archived IS NULL ORDER BY c.updated DESC LIMIT 4`).all(JSON.stringify(bindings)) as
+        { content: string; created: number; session: string; project: string }[];
+    },
     create(id: string, projects: string[]) {
       db.prepare("INSERT INTO router_global_sessions VALUES(?,?,'[]')").run(id, JSON.stringify(projects));
       db.prepare("UPDATE router_sessions SET title='全局会话' WHERE id=?").run(id);
@@ -128,27 +211,41 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
         return id;
       });
     },
-    rows(input: { projects?: string[]; project?: string; search?: string; state?: string; before: number; limit: number;
-      identity?: string | null; updatedBefore?: number; refs?: number[]; runs?: number[]; autoRecall?: boolean }) {
-      const { projects, project, search = "", state = "", before, limit, refs = [], runs = [], autoRecall } = input;
-      const now = Date.now();
-      return db.prepare(`${select}
-        WHERE s.project_id IS NOT NULL AND (? IS NULL OR s.project_id=?)
-        AND (? IS NULL OR s.project_id IN (SELECT value FROM json_each(?)))
-        AND (coalesce(p.updated,m.created)<? OR (coalesce(p.updated,m.created)=? AND m.sequence<?))
-        AND (?=0 OR s.archived IS NULL OR m.sequence IN (SELECT value FROM json_each(?)) OR m.run_id IN (SELECT value FROM json_each(?)))
-        AND (?='' OR instr(lower(m.content),lower(?))>0 OR instr(lower(s.title),lower(?))>0 OR instr(lower(s.project_id),lower(?))>0
-          OR 't'||m.sequence=lower(?) OR instr(lower(coalesce(json_extract(p.data,'$.summary'),'')),lower(?))>0)
-        AND (?='' OR (?='event' AND EXISTS(SELECT 1 FROM router_subscriptions sub WHERE sub.task=t.id AND sub.status='active' AND sub.expires>?))
-          OR (?='unverified' AND (? IS NULL OR m.hub_identity<>? OR p.task IS NULL OR q.task IS NOT NULL OR p.status='unknown'))
-          OR (m.hub_identity=? AND q.task IS NULL AND ((?='active' AND p.status IN ('claimed','queued','stopping','retry','continuing'))
-          OR (?='attention' AND (p.status IN ('approval','review') OR EXISTS(SELECT 1 FROM router_subscription_proposals pp
-             WHERE pp.task=t.id AND pp.status='pending' AND pp.expires>?))) OR p.status=?)))
-        ORDER BY updated DESC,m.sequence DESC LIMIT ?`).all(now, now, project ?? null, project ?? null,
-        projects ? JSON.stringify(projects) : null, JSON.stringify(projects ?? []), input.updatedBefore ?? Number.MAX_SAFE_INTEGER,
-        input.updatedBefore ?? Number.MAX_SAFE_INTEGER, before, Number(!!autoRecall), JSON.stringify(refs), JSON.stringify(runs),
-        search, search, search, search, search, search, state, state, now, state, input.identity ?? null, input.identity ?? null,
-        input.identity ?? null, state, state, now, state, limit) as IndexRow[];
+    rows(input: RegistryQuery & { before: number; limit: number; updatedBefore?: number }) {
+      const { sql, args } = registry(input);
+      const updated = input.updatedBefore ?? Number.MAX_SAFE_INTEGER;
+      return db.prepare(sql + `SELECT * FROM matching WHERE updated<? OR (updated=? AND sequence<?)
+        ORDER BY updated DESC,sequence DESC LIMIT ?`).all(...args, updated, updated, input.before, input.limit) as IndexRow[];
+    },
+    ranked(input: RegistryQuery, terms: string[], named: string[], dates?: [number, number]) {
+      const { sql, args } = registry(input);
+      return db.prepare(sql + `, ranked AS (
+        SELECT *,coalesce((SELECT sum(
+          (CASE WHEN instr(lower(objective),value)>0 THEN 4 ELSE 0 END)
+          +(CASE WHEN instr(lower(coalesce(json_extract(snapshot,'$.summary'),'')),value)>0 THEN 3 ELSE 0 END)
+          +(CASE WHEN instr(lower(title),value)>0 THEN 2 ELSE 0 END)
+          +(CASE WHEN instr(lower(project),value)>0 THEN 1 ELSE 0 END)
+          ) FROM json_each(?)),0) AS matches,
+          (project IN (SELECT value FROM json_each(?))) AS named
+        FROM matching WHERE (? IS NULL OR updated>=? AND updated<? OR created>=? AND created<?))
+        SELECT * FROM ranked WHERE matches>0 OR named OR current IN (${currentStates})
+        ORDER BY (matches+named*8) DESC,(current IN (${currentStates})) DESC,updated DESC,sequence DESC LIMIT 16`)
+        .all(...args, JSON.stringify(terms), JSON.stringify(named), dates?.[0] ?? null, dates?.[0] ?? null, dates?.[1] ?? null,
+          dates?.[0] ?? null, dates?.[1] ?? null) as IndexRow[];
+    },
+    stats(input: RegistryQuery) {
+      const { sql, args } = registry(input);
+      return db.prepare(sql + `SELECT count(*) AS total,count(DISTINCT project) AS projects,
+        count(*) FILTER(WHERE current IN ('claimed','stopping')) AS running,
+        count(DISTINCT project) FILTER(WHERE current IN ('claimed','stopping')) AS runningProjects,
+        count(*) FILTER(WHERE current IN ('queued','retry','continuing')) AS queued,
+        count(*) FILTER(WHERE current='approval') AS approval,
+        count(*) FILTER(WHERE waiting>0) AS event,
+        count(*) FILTER(WHERE current='review') AS review,
+        count(*) FILTER(WHERE current='done') AS completed,
+        count(*) FILTER(WHERE current='unverified') AS unverified,
+        coalesce(sum(approvals),0)+coalesce(sum(proposals),0) AS confirmationItems
+        FROM matching`).get(...args) as Omit<import("../shared/router-global.ts").GlobalTaskStats, "visibleProjects">;
     },
     explicit(sequence: number, projects: string[]) {
       const now = Date.now();
@@ -162,15 +259,20 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
           (SELECT 1 FROM router_task_actions a WHERE a.task_id=t.id AND a.run_id=? AND a.status='accepted')) LIMIT 2`)
         .all(now, now, identity, JSON.stringify(projects), run, run, run) as IndexRow[] : [];
     },
-    recall(projects: string[], exclude: string, search: string, binding?: { scope: string; identity: string }) {
-      return db.prepare(`SELECT s.project_id AS project,s.id AS session,m.sequence,m.content,m.answer,m.created
+    recall(projects: string[], exclude: string, terms: string[], bindings?: Grant[], dates?: [number, number]) {
+      return db.prepare(`WITH hits AS (
+        SELECT s.project_id AS project,s.id AS session,m.sequence,m.content,m.created,
+          (SELECT count(*) FROM json_each(?) WHERE instr(lower(m.content),value)>0 OR instr(lower(s.title),value)>0) AS matches
         FROM router_sessions s JOIN router_messages m ON m.session_id=s.id
         WHERE s.archived IS NULL AND s.id<>? AND m.status='done' AND s.project_id IN (SELECT value FROM json_each(?))
-        AND (? IS NULL OR (s.scope=? AND s.identity=?))
-        AND (instr(lower(m.content),lower(?))>0 OR instr(lower(s.project_id),lower(?))>0)
-        ORDER BY m.sequence DESC LIMIT 4`).all(exclude, JSON.stringify(projects), binding?.scope ?? null,
-          binding?.scope ?? null, binding?.identity ?? null, search, search) as
-        (Pick<StoredTurn, "sequence" | "content" | "answer" | "created"> & { project: string; session: string })[];
+        AND (? IS NULL OR EXISTS(SELECT 1 FROM json_each(?) b WHERE s.project_id=json_extract(b.value,'$.id')
+          AND s.scope=json_extract(b.value,'$.scope') AND s.identity=json_extract(b.value,'$.identity')))
+        AND (? IS NULL OR m.created>=? AND m.created<?)
+        AND NOT EXISTS (SELECT 1 FROM router_tasks t WHERE t.origin=m.request_id))
+        SELECT * FROM hits WHERE matches>0 ORDER BY matches DESC,sequence DESC LIMIT 4`)
+        .all(JSON.stringify(terms), exclude, JSON.stringify(projects), bindings ? JSON.stringify(bindings) : null,
+          JSON.stringify(bindings ?? []), dates?.[0] ?? null, dates?.[0] ?? null, dates?.[1] ?? null) as
+        (Pick<StoredTurn, "sequence" | "content" | "created"> & { project: string; session: string })[];
     },
   };
 }

@@ -1,3 +1,4 @@
+import { memoryDates, memoryTerms, normalizedProject } from "./router-memory-search.ts";
 import { choosePlan } from "./execution-plans.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import type { GlobalOperation, GlobalOperationInput, GlobalTask, GlobalTaskPage } from "../shared/router-global.ts";
@@ -93,7 +94,7 @@ export function taskView(row: RegistryRow, identity: string | null, secrets: str
     objective: clean(row.objective, 450), status: stale ? "unverified" : snapshot.status, stale, root: row.run,
     stage: snapshot?.stage ?? row.run, updated: row.updated, finished: snapshot?.finished ?? null,
     assistant: clean(snapshot?.assistant ?? "", 100), plan: clean(snapshot?.plan ?? "", 100), summary: clean(snapshot?.summary ?? "", 500),
-    approvals: stale ? 0 : snapshot.approvals.length, waiting: row.waiting, proposals: row.proposals, related: row.related === null ? null : "T" + row.related,
+    approvals: stale ? 0 : snapshot.approvalCount ?? snapshot.approvals.length, waiting: row.waiting, proposals: row.proposals, related: row.related === null ? null : "T" + row.related,
     canFollowUp: !stale && activeOwner && !!snapshot.control?.canFollowUp,
     canResume: !stale && activeOwner && !!snapshot.control?.canResume,
     canStop: !stale && activeOwner && !!snapshot.control?.canStop,
@@ -102,12 +103,14 @@ export function taskView(row: RegistryRow, identity: string | null, secrets: str
 
 export function taskPage(store: Store, input: Parameters<Store["global"]["rows"]>[0], secrets: string[]): GlobalTaskPage {
   const rows = store.global.rows({ ...input, limit: input.limit + 1 });
+  const stats = store.global.stats(input);
   const items = rows.slice(0, input.limit);
   const last = items.at(-1);
   return { items: items.map((row) => {
     const owner = store.session(row.session);
     return taskView(row, input.identity ?? null, secrets, owner?.policy === "smart" && owner.archived === null && !store.inFlight(row.id) && !store.pendingStop(row.id));
-  }), next: rows.length > input.limit && last ? last.updated + ":" + last.sequence : null, connected: !!input.identity };
+  }), next: rows.length > input.limit && last ? last.updated + ":" + last.sequence : null, connected: !!input.identity,
+    projectIds: input.projects, stats: { ...stats, visibleProjects: input.projects?.length ?? stats.projects } };
 }
 
 export const statusLine = (task: GlobalTask) => [
@@ -133,25 +136,32 @@ export function visibleOperation(store: Store, op: StoredOperation): GlobalOpera
     origin?.status === "checking" ? "unknown" : origin?.status === "ready" ? "approved" : origin?.status) ?? "approved") : op.status;
   return { id: op.id, project: op.data.project, objective: op.data.objective, plan: op.data.plan, kind: op.data.input.kind,
     taskRef: origin?.eventId ? "T" + origin.sequence : op.data.targetRef ?? null, conversation: op.origin_session ?? op.data.targetSession ?? null,
-    status, reason: op.reason || action?.message || origin?.answer || "" };
+    status, reason: action?.message || origin?.answer || (status === "accepted" ? "" : op.reason) };
 }
 
 export function recallRows(store: Store, projects: string[], session: string, message: string, binding?: { scope: string; identity: string }) {
-  const keys = [message.trim().toLowerCase(), ...message.toLowerCase().match(/[a-z0-9][a-z0-9_-]{1,40}/g) ?? []].slice(0, 5);
-  return [...new Map(keys.flatMap((word) => store.global.recall(projects, session, word, binding)).map((row) => [row.sequence, row])).values()].slice(0, 4);
+  return store.global.recall(projects, session, memoryTerms(message),
+    binding && projects.map((id) => ({ id, ...binding })), memoryDates(message));
 }
 
 export function globalRecall(store: Store, projects: string[], session: string, message: string,
-  identity: string | null, knownProjects: RouterProject[], secrets: string[]) {
-  const base = { projects, before: Number.MAX_SAFE_INTEGER, limit: 8, identity, autoRecall: true };
+  identity: string | null, knownProjects: RouterProject[], secrets: string[], bindings?: import("./router-global-store.ts").Grant[]) {
+  const base = { projects, before: Number.MAX_SAFE_INTEGER, limit: 8, identity, autoRecall: true, bindings };
   const refs = mentionedTasks(message);
   const runs = mentionedRuns(message);
-  const specific = knownProjects.filter((item) => [item.id, item.name].some((word) => word && message.toLowerCase().includes(word.toLowerCase())));
-  const named = specific.flatMap((item) => store.global.rows({ ...base, project: item.id, limit: 5 }));
-  const explicit = refs.map((ref) => store.global.explicit(ref, projects)).filter((row): row is RegistryRow => !!row);
-  const set = [...new Map([...explicit, ...runs.flatMap((run) => store.global.run(run, projects, identity)), ...named,
-    ...store.global.rows({ ...base, state: "active" }), ...store.global.rows(base)].map((row) => [row.id, row])).values()].slice(0, 8);
-  const history = recallRows(store, specific.length ? specific.map(({ id }) => id) : projects, session, message);
+  const matchesBinding = (row: RegistryRow) => !bindings || bindings.some((b) =>
+    row.project === b.id && row.scope === b.scope && row.directoryIdentity === b.identity);
+  const phrase = normalizedProject(message);
+  const specific = knownProjects.filter((item) => [item.id, item.name].some((word) => {
+    const name = normalizedProject(word);
+    return name.length >= 2 && phrase.includes(name);
+  }));
+  const dates = memoryDates(message);
+  const explicit = refs.map((ref) => store.global.explicit(ref, projects)).filter((row): row is RegistryRow => !!row && matchesBinding(row));
+  const set = [...new Map([...explicit, ...runs.flatMap((run) => store.global.run(run, projects, identity)).filter(matchesBinding),
+    ...store.global.ranked(base, memoryTerms(message), specific.map(({ id }) => id), dates),
+    ...(!dates ? store.global.rows(base) : [])].map((row) => [row.id, row])).values()].slice(0, 8);
+  const history = store.global.recall(projects, session, memoryTerms(message), bindings, dates);
   return { rows: set, tasks: set.map((row) => taskView(row, identity, secrets, false)), history, specific };
 }
 

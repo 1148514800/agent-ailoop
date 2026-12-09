@@ -25,6 +25,26 @@ const sessions = `id,title,project_id AS projectId,scope AS projectScope,identit
 const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch_id AS dispatchId,digest,content,allow_execution AS allowExecution,
   answer,status,lease,decision,hub_identity AS hubIdentity,event_id AS eventId,run_id AS runId,created`;
 
+const reliabilitySchema = `
+  ALTER TABLE router_task_refresh ADD COLUMN proposal_before INTEGER;
+  INSERT OR IGNORE INTO router_task_refresh(task,version,due,priority,observed)
+    SELECT task,lower(hex(randomblob(16))),0,1,0 FROM router_task_snapshot
+    WHERE json_array_length(data,'$.approvals')>=8;
+  ALTER TABLE router_global_operations ADD COLUMN check_after INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX router_global_operations_pending ON router_global_operations(status,check_after);
+  CREATE TABLE router_global_memory (
+    turn TEXT PRIMARY KEY REFERENCES router_messages(request_id), revision INTEGER NOT NULL,
+    bindings TEXT NOT NULL, sources TEXT NOT NULL, generated INTEGER NOT NULL
+  ) STRICT;
+  CREATE VIEW router_active_proposal_sources AS
+    SELECT repo,revision,project FROM router_event_sources s WHERE enabled=1 AND NOT EXISTS (SELECT 1 FROM router_env_sources e WHERE e.repo=s.repo)
+    UNION ALL SELECT repo,revision,NULL FROM router_env_sources;
+  CREATE TABLE router_work_constraints (
+    session TEXT PRIMARY KEY REFERENCES router_sessions(id), content TEXT NOT NULL, updated INTEGER NOT NULL
+  ) STRICT;
+  PRAGMA user_version=7;
+`;
+
 export function openRouterMemory(home: string) {
   const directory = join(home, "router-memory");
   const existing = lstatSync(directory, { throwIfNoEntry: false });
@@ -56,11 +76,12 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 6) return;
-      if (version === 5) { db.exec(factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
-      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
-      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
-      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;"); return; }
+      if (version === 7) return;
+      if (version === 6) { db.exec(reliabilitySchema); return; }
+      if (version === 5) { db.exec(factSchema + globalSchema + reliabilitySchema); return; }
+      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema); return; }
+      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema); return; }
+      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema); return; }
       if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
@@ -98,7 +119,7 @@ export function openRouterMemory(home: string) {
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
       `);
-      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + "PRAGMA user_version=6;");
+      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema);
     });
   } catch (error) {
     db.close();
