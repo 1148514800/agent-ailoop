@@ -1,3 +1,5 @@
+import { redactKnown } from "./router-context.ts";
+import { hubSecrets } from "./hub.ts";
 import { browserProbe } from "./browser-proof.ts";
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
@@ -140,11 +142,12 @@ async function guardRevision(hub: Hub, rules: Rules, signal: AbortSignal) {
   return active;
 }
 
-const redactText = (text: string, secrets: string[]) => secrets.reduce((value, key) => value.replaceAll(key, "[已隐藏]"), text);
+const redactText = redactKnown;
 export function createRouter(options: {
   config(): Promise<ReturnType<typeof routerConfig>>;
   loadHub(): Promise<Hub>;
   modelKey?(): Promise<string | undefined>;
+  eventKeys?(): string[];
   classify?: typeof classify;
 }) {
   const recent = new Map<string, RecordOfRequest>();
@@ -155,8 +158,7 @@ export function createRouter(options: {
   }
 
   async function safeSecrets(hub: Hub | null) {
-    return [hub?.owner, hub?.source?.key, ...(hub?.secrets ?? []), await options.modelKey?.()]
-      .filter((key): key is string => !!key).sort((a, b) => b.length - a.length);
+    return hubSecrets(hub, [await options.modelKey?.(), ...options.eventKeys?.() ?? []]);
   }
 
   function publicExecution(config: ExecutionConfig, secrets: string[]): ExecutionConfig {
@@ -268,9 +270,7 @@ export function createRouter(options: {
       let saved = await store.request();
       if (saved && saved.digest !== fingerprint) throw changed();
       const hub = await options.loadHub().catch(() => null);
-      const modelKey = await options.modelKey?.();
-      const secrets = [...new Set([modelKey, hub?.owner, hub?.source?.key, ...(hub?.secrets ?? [])]
-        .filter((key): key is string => !!key))].sort((a, b) => b.length - a.length);
+      const secrets = await safeSecrets(hub);
       if (secrets.some((key) => message.includes(key))) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
 
       const requestedRules = !saved && mode === "auto" && (body.projectId !== undefined || choice === "auto") ? await loadRules() : undefined;
@@ -295,10 +295,12 @@ export function createRouter(options: {
         if (remote?.decision) decision = remote.decision;
         else {
           const config = await options.config();
-          if (message.includes(config.key)) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
+          secrets.push(...options.eventKeys?.() ?? []);
+          if (message.includes(config.key) || redactText(message, secrets) !== message) throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
           if (!secrets.includes(config.key)) secrets.push(config.key);
           decision = await (options.classify ?? classify)(config, message, signal, fetch, undefined, [...offered.keys()], structured);
         }
+        secrets.push(...options.eventKeys?.() ?? []);
         if (decision.action === "reply") {
           saved ??= await store.bind({ digest: fingerprint, needsPlan: null, target: null });
           if (saved.digest !== fingerprint) throw changed();
@@ -324,6 +326,9 @@ export function createRouter(options: {
       }
       if (signal.aborted) throw new RouterError(408, "Router 请求已取消，未继续派发。");
       await remote?.authorize();
+      if (redactText(message, [...secrets, ...options.eventKeys?.() ?? []]) !== message) {
+        throw new RouterError(400, "消息包含本机凭据，请移除后重试。");
+      }
       if (!hub?.source) throw new RouterError(503, "执行任务需要在本机 config.json 配置有效的 Source 凭据。任务未提交。");
       if (remote?.hubIdentity && memoryHubIdentity({ ...hub, source: hub.source }) !== remote.hubIdentity) {
         throw new RouterError(409, "中台身份已改变，任务未提交。");

@@ -1,5 +1,6 @@
+// Pending events may be claimed only before model start, and trusted proposals must explain why they did not subscribe.
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,12 +43,12 @@ test("GitHub intake authenticates raw bytes, drops hints and rejects fork, inter
   assert.match(githubCI(routes, internal.headers, internal.bytes).reason!, /CI/);
 });
 
-function makeTask(store: ReturnType<typeof openRouterMemory>, project = "demo") {
+function makeTask(store: ReturnType<typeof openRouterMemory>, project = "demo", content = "prepare CI") {
   const record = store.create(project, "scope", "directory");
   store.setPolicy(record.id, "smart");
   const task = randomUUID();
   const revision = store.session(record.id)!.policyRevision;
-  const { entry } = store.begin(record.id, task, "digest", "prepare CI", true);
+  const { entry } = store.begin(record.id, task, "digest", content, true);
   store.decide(task, entry.lease, "ready", null, "{}", "hub");
   store.startDispatch(task);
   store.complete(task, 1, 1, null);
@@ -152,7 +153,8 @@ test("slow routing requires approval and a failed model leaves no task action", 
   t.after(() => rm(home, { recursive: true, force: true }));
   const store = openRouterMemory(home);
   try {
-    const { task, revision } = makeTask(store);
+    const credential = randomBytes(28).toString("base64") + "(+)";
+    const { task, revision } = makeTask(store, "demo", "prepare CI " + credential);
     store.events.create(task, repo, sha, Date.now() + 60000, revision);
     const route = parseEventRoutes(JSON.stringify({ [repo]: { project: "demo", secret, slow: true } }));
     const failing = signal(30, { sha: "f".repeat(40) });
@@ -160,10 +162,11 @@ test("slow routing requires approval and a failed model leaves no task action", 
     let calls = 0;
     const events = createRouterEvents({ db: () => store, routes: route,
       control: { start() {} } as ReturnType<typeof import("../server/router-task-control.ts").createTaskControl>,
-      project: async () => {}, clean: async (value) => value,
-      config: async () => ({ endpoint: new URL("http://localhost:1"), key: "fixture", model: "fixture" }),
+      project: async () => {}, secrets: async () => [credential],
+      config: async () => ({ endpoint: new URL("http://localhost:1"), key: "fixture-key", model: "ci-model" }),
       model: async (_, event, candidates) => {
         calls++;
+        assert.equal(candidates[0].objective, "prepare CI [已隐藏]");
         if (event.run === 30) throw new Error("unavailable");
         return { action: "route_to_task", task_ref: candidates[0].ref };
       },
@@ -224,18 +227,19 @@ test("trusted task receipts require project scope and human approval when auto i
     const permitted = { type: "workflow_run.completed", repo, sha, workflow_id: 8, expires_in_hours: 1 };
     const receipt = { run: 1, created: Date.now(), finished: Date.now(), requests: [
       permitted, { ...permitted, repo: "fixture/foreign" }, { ...permitted, project: "injected" },
+      { ...permitted, repo: "fixture/missing" },
     ] };
     const control = {
       owns: () => store.task(task)!,
-      state: async () => ({ snapshot: { proof: { subscriptionRequests: [receipt] } } }),
+      state: async () => ({ snapshot: { status: "done", proof: { complete: true, subscriptionRequests: [receipt] } } }),
       format: () => ({ canFollowUp: true }),
       start() {},
     } as unknown as Parameters<typeof createRouterEvents>[0]["control"];
     const events = createRouterEvents({ db: () => store, routes: parseEventRoutes(JSON.stringify({
       "fixture/foreign": { project: "other", secret },
-    })), control, project: async () => {}, clean: async (value) => value, config: async () => { throw Error("unexpected model"); } });
+    })), control, project: async () => {}, secrets: async () => [], config: async () => { throw Error("unexpected model"); } });
     assert.deepEqual(events.settings({ repo, project: "demo", secret, expected: null, auto: false, enabled: true, slow: false }), { ok: true });
-    receipt.created = Date.now() + 1;
+    receipt.created = receipt.finished = Date.now() + 1;
     const sources = events.settings();
     assert.ok(Array.isArray(sources));
     const source = sources.find((item) => item.repo === repo);
@@ -245,7 +249,10 @@ test("trusted task receipts require project scope and human approval when auto i
     store.close();
     store = openRouterMemory(home);
     await events.advance(new AbortController().signal);
-    assert.equal(store.events.list(task, "demo").proposals.length, 1);
+    const proposals = store.events.list(task, "demo").proposals;
+    assert.deepEqual(proposals.map(({ status }) => status), ["pending", "blocked", "blocked"]);
+    assert.match(proposals[1].reason || "", /其他项目/);
+    assert.match(proposals[2].reason || "", /未配置/);
     assert.equal(store.events.list(task, "demo").subscriptions.length, 0);
     assert.deepEqual(await events.manage(session(), task, { proposal: 1, position: 0, approve: true }, new AbortController().signal), { ok: true });
     assert.equal(store.events.list(task, "demo").subscriptions.length, 1);
@@ -259,4 +266,114 @@ test("trusted task receipts require project scope and human approval when auto i
     store.close();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("a pending semantic event may be claimed exactly once by a recent exact subscription", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "ailoop-event-priority-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const store = openRouterMemory(home);
+  try {
+    const { createRouterEvents } = await import("../server/router-events.ts");
+    const { task, revision } = makeTask(store);
+    const other = makeTask(store);
+    const competitor = makeTask(store);
+    const expires = Date.now() + 60_000;
+    const early = signal(90, { sha: "b".repeat(40), workflow: 11, attempt: 2 });
+    let calls = 0;
+    const events = createRouterEvents({ db: () => store,
+      routes: parseEventRoutes(JSON.stringify({ [repo]: { project: "demo", secret, slow: true } })),
+      control: { start() {}, state: async () => ({ snapshot: null }) } as unknown as Parameters<typeof createRouterEvents>[0]["control"],
+      project: async () => {}, secrets: async () => [],
+      config: async () => { calls++; throw new Error("unexpected model"); } });
+    store.events.create(task, repo, sha, expires, revision);
+    receiveFixture(events, early);
+    const pending = store.events.get(repo + ":90:2")!;
+    assert.equal(pending.status, "unclassified");
+    const exact = { workflow: 11, attempt: 2, historyHours: 24 };
+    const contender = openRouterMemory(home);
+    try {
+      assert.equal(store.events.create(other.task, repo, early.sha, expires, other.revision, exact, pending.sourceRevision).status, "consumed");
+      assert.equal(contender.events.create(competitor.task, repo, early.sha, expires, competitor.revision, exact, pending.sourceRevision).status, "active");
+    } finally { contender.close(); }
+    assert.equal(store.events.beginModel(pending.id), false);
+    await events.advance(new AbortController().signal);
+    assert.equal(calls, 0);
+    assert.equal(store.events.get(pending.id)?.task, other.task);
+    assert.equal(Boolean(store.events.get(pending.id)?.modelCalled), false);
+  } finally { store.close(); }
+});
+
+test("started, refused and revoked events cannot be reclaimed, even after reopening the store", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "ailoop-history-ownership-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let store = openRouterMemory(home);
+  const original = makeTask(store), claimant = makeTask(store);
+  const expires = Date.now() + 60_000;
+  store.events.create(original.task, repo, sha, expires, original.revision, {}, "previous");
+  const started = signal(91, { sha: "e".repeat(40) });
+  const ignored = signal(92, { sha: "f".repeat(40) });
+  const revoked = signal(93, { sha: "9".repeat(40) });
+  try {
+    for (const item of [started, ignored, revoked]) store.events.record(item, "demo", true, undefined, "previous");
+    assert.equal(store.events.beginModel(started.id), true);
+    assert.equal(store.events.beginModel(ignored.id), true);
+    store.events.propose(ignored.id, original.task);
+    store.events.confirm(ignored.id, original.task, false);
+    store.close();
+    store = openRouterMemory(home);
+    const create = (event: GithubCIEvent, source: string) =>
+      store.events.create(claimant.task, repo, event.sha, expires, claimant.revision, { historyHours: 24 }, source);
+    assert.equal(create(started, "previous").status, "active");
+    assert.equal(create(ignored, "previous").status, "active");
+    assert.equal(create(revoked, "replacement").status, "active");
+    store.events.finishModel(started.id, "confirm", "等待人工确认。");
+    assert.equal(store.events.get(started.id)?.status, "confirm");
+    assert.equal(store.events.get(ignored.id)?.status, "ignored");
+    assert.equal(store.events.get(revoked.id)?.task, null);
+    assert.equal(store.events.record(started, "demo", true).duplicate, true);
+    assert.ok([started, ignored, revoked].every((event) => store.events.get(event.id)?.action === null));
+  } finally { store.close(); }
+});
+
+test("trusted proposals defer an unavailable Hub and keep blocked, expired and revoked outcomes", async (t) => {
+  const { createRouterEvents } = await import("../server/router-events.ts");
+  const home = await mkdtemp(join(tmpdir(), "ailoop-proposal-lifecycle-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const store = openRouterMemory(home);
+  try {
+    const { task } = makeTask(store);
+    const request = { type: "workflow_run.completed", repo, sha, expires_in_hours: 1 };
+    const receipt = (run: number, at: number) => ({ run, created: at, finished: at + 1, requests: [request] });
+    let requests: ReturnType<typeof receipt>[] = [];
+    let unavailable = true;
+    let canFollowUp = false;
+    const control = {
+      state: async () => ({ snapshot: unavailable ? null : { status: "review",
+        proof: { complete: true, subscriptionRequests: requests } } }),
+      format: () => ({ canFollowUp }),
+      start() {},
+    } as unknown as Parameters<typeof createRouterEvents>[0]["control"];
+    const events = createRouterEvents({ db: () => store, routes: new Map(), control,
+      project: async () => {}, secrets: async () => [], config: async () => { throw Error("unexpected model"); } });
+    events.settings({ repo, project: "demo", expected: null, secret, auto: true, enabled: true, slow: false });
+    const started = Date.now() + 1;
+    requests = [receipt(1, started), receipt(2, started - 2 * 3_600_000)];
+    const poll = async () => { for (let n = 0; n < 2; n++) await events.advance(new AbortController().signal); };
+    await poll();
+    assert.equal(store.events.list(task, "demo").proposals.length, 0);
+    unavailable = false;
+    await poll();
+    assert.equal(store.events.proposal(task, 1, 0)?.status, "blocked");
+    assert.match(store.events.proposal(task, 1, 0)?.reason || "", /原生会话/);
+    // Stop before another trusted receipt is discovered. A later healthy snapshot cannot authorize that receipt again.
+    const revoked = receipt(3, Date.now() - 30_000);
+    requests = [...requests, revoked];
+    store.events.stopWaiting(task);
+    canFollowUp = true;
+    await poll();
+    assert.equal(store.events.proposal(task, 3, 0)?.status, "revoked");
+    assert.equal(store.events.proposal(task, 1, 0)?.status, "blocked");
+    assert.ok(["revoked", "expired"].includes(store.events.proposal(task, 2, 0)?.status ?? ""));
+    assert.equal(store.events.list(task, "demo").subscriptions.length, 0);
+  } finally { store.close(); }
 });

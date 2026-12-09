@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
 import { ROUTER_MESSAGE_LIMIT } from "../shared/router.ts";
 import type { ExecuteDecision } from "../shared/router.ts";
-import type { Hub } from "./hub.ts";
+import { hubSecrets, type Hub } from "./hub.ts";
 import { buildRouterContext, cleanMemory, mentionedRuns, mentionedTasks, relevantTasks } from "./router-context.ts";
 import { createTaskControl, memoryLink, taskActionKinds, visibleAction } from "./router-task-control.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
@@ -46,10 +46,13 @@ export function createRouterMemory(options: {
     catch { throw new RouterError(503, "无法打开会话数据库，请检查本机数据目录及权限。"); }
   };
   const active = new Set<Promise<unknown>>();
-  async function secrets(modelKey?: string) {
-    const hub = await options.loadHub().catch(() => null);
-    return [modelKey, hub?.owner, hub?.source?.key, ...(hub?.secrets ?? []), ...await options.modelKeys()]
-      .filter((key): key is string => !!key);
+  const routes = options.eventRoutes ?? parseEventRoutes(process.env.AUTOLOOP_EVENT_ROUTES);
+  function eventKeys() {
+    return [...[...routes.values()].map(({ secret }) => secret),
+      ...(store || existsSync(join(options.home, "router-memory", "router-memory.sqlite")) ? db().events.sourceSecrets() : [])];
+  }
+  async function secrets(hub?: Hub) {
+    return hubSecrets(hub ?? await options.loadHub().catch(() => null), [...await options.modelKeys(), ...eventKeys()]);
   }
   const session = (id: string) => {
     const record = db().session(id);
@@ -67,8 +70,7 @@ export function createRouterMemory(options: {
     clean: async (value) => cleanMemory(value, await secrets()), beforePoll: (signal) => events.advance(signal),
     permits: (request) => events.permits(request) });
   const events = createRouterEvents({ db, control, project, config: options.config,
-    routes: options.eventRoutes ?? parseEventRoutes(process.env.AUTOLOOP_EVENT_ROUTES), model: options.eventModel,
-    clean: async (value) => cleanMemory(value, await secrets()) });
+    routes, model: options.eventModel, secrets });
   const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean, before?: number) => {
     const link = memoryLink(record, row);
     return link ? options.router.memoryTask(link, signal, detailed, before).catch(() => null) : Promise.resolve(null);
@@ -212,9 +214,12 @@ export function createRouterMemory(options: {
           const target = database.task(turn.requestId);
           return { turn, task: snapshot && target ? { ...snapshot, control: control.format(record, target, turn, snapshot) } : snapshot };
         });
+        privateValues.push(...eventKeys());
+        if (cleanMemory(content, privateValues) !== content) throw new RouterError(400, "消息包含可能的凭据，请移除后重试。");
         const context = buildRouterContext({ turns: previous, tasks, secrets: privateValues, model: config.model, allowExecution: allowed && !!record.projectId });
         const decision = await (options.model ?? classify)(config, content, signal, fetch, undefined, [], true, context);
         signal.throwIfAborted();
+        privateValues.push(...eventKeys());
         let answer: string | null = null;
         let stored: Prepared | null = null;
         let identity: string | null = null;
@@ -359,6 +364,7 @@ export function createRouterMemory(options: {
   }
 
   return {
+    eventKeys, secrets,
     receiveEvent: events.receive,
     eventSettings: events.settings,
     start() {

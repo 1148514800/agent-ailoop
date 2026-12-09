@@ -62,10 +62,6 @@ export function safeFact(fact: Row, includeRunDetail = false) {
   return { seq: fact.seq, at: fact.at, type: fact.type, changes };
 }
 
-export function redact(value: unknown, hub: Hub): string {
-  const secrets = [hub.owner, ...hub.secrets].sort((a, b) => b.length - a.length);
-  return JSON.stringify(value, (_key, item: unknown) => {
-    if (typeof item !== "string") return item;
-    return secrets.reduce((result, secret) => result.replaceAll(secret, "[已隐藏]"), item);
-  });
+export function hubSecrets(hub: Hub | null, extra: readonly (string | undefined)[] = []) {
+  return [hub?.owner, hub?.source?.key, ...(hub?.secrets ?? []), ...extra].filter((key): key is string => !!key);
 }

@@ -5,7 +5,8 @@ import { dataHome } from "./router-rule-config.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import type { FeishuChatStatus } from "../shared/types.ts";
 import type { RouterRun } from "../shared/router.ts";
-import type { Hub } from "./hub.ts";
+import { hubSecrets, type Hub } from "./hub.ts";
+import { redactKnown } from "./router-context.ts";
 import type { createRouter } from "./router-dispatch.ts";
 import { RouterError } from "./router.ts";
 import { digest } from "./router-rule-config.ts";
@@ -23,10 +24,7 @@ const connectionErrors = {
 
 function publicSummary(input: string | null | undefined, secrets: (string | undefined)[], limit: number) {
   if (!input) return "";
-  let text = input;
-  for (const secret of secrets.filter((value): value is string => !!value).sort((a, b) => b.length - a.length)) {
-    text = text.replaceAll(secret, "[已隐藏]");
-  }
+  let text = redactKnown(input, secrets.filter((value): value is string => !!value));
   text = text.replace(/-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|$)/g, "[已隐藏]")
     .replace(/(?:\bBearer\s+\S+|\b[a-z0-9_-]*(?:key|secret|token|password|credential)[a-z0-9_-]*\s*[:=]\s*[^\r\n]+|(?:密钥|令牌|口令|密码|凭据)\s*[：:]\s*[^\r\n]+)/gi, "[已隐藏]")
     .replace(/\b[A-Z_][A-Z0-9_]{2,}\s*=\s*[^\r\n]+/g, "[已隐藏]")
@@ -80,7 +78,7 @@ function continuationRun(facts: Fact[], run: number): RouterRun | undefined {
 
 export function createFeishuChat(options: {
   home: string; router: ReturnType<typeof createRouter>; loadHub(): Promise<Hub>;
-  modelKey?(): Promise<string | undefined>; pollMs?: number; reconnectMs?: number;
+  modelKey?(): Promise<string | undefined>; eventKeys?(): string[]; pollMs?: number; reconnectMs?: number;
 }) {
   const stop = new AbortController();
   const state: FeishuChatStatus = { entry: "disabled", receive: "unverified", error: null };
@@ -97,7 +95,7 @@ export function createFeishuChat(options: {
     const records = await openFeishuRecords(options.home);
     const inflight = new Set<string>();
     const signal = stop.signal;
-    const secrets = async (hub: Hub | null) => [hub?.owner, hub?.source?.key, ...(hub?.secrets ?? []), await options.modelKey?.()];
+    const secrets = async (hub: Hub | null) => hubSecrets(hub, [await options.modelKey?.(), ...options.eventKeys?.() ?? []]);
 
     async function receive(message: FeishuMessage) {
       const current = (await config()).config;

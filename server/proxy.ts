@@ -9,7 +9,8 @@ import type { AddressInfo } from "node:net";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { Buffer } from "node:buffer";
-import { redact, safeFact } from "./hub.ts";
+import { hubSecrets, safeFact } from "./hub.ts";
+import { redactData } from "./router-context.ts";
 import type { Hub } from "./hub.ts";
 import { pickProjectFolder } from "./project-folder-picker.ts";
 import { RouterError } from "./router.ts";
@@ -30,9 +31,9 @@ class RequestError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-function json(res: ServerResponse, status: number, value: unknown, hub?: Hub) {
+function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
-  res.end(hub ? redact(value, hub) : JSON.stringify(value));
+  res.end(JSON.stringify(value));
 }
 
 async function readBody(req: IncomingMessage, max: number) {
@@ -109,7 +110,7 @@ function stateForBrowser(value: Row, hub: Hub) {
   };
 }
 
-async function pipeFacts(upstream: Response, res: ServerResponse, signal: AbortSignal, hub: Hub) {
+async function pipeFacts(upstream: Response, res: ServerResponse, signal: AbortSignal, secrets: () => Promise<string[]>) {
   if (!upstream.body) throw new Error("Missing stream");
   res.writeHead(200, { "content-type": "text/event-stream", "x-accel-buffering": "no" });
   res.flushHeaders();
@@ -120,13 +121,15 @@ async function pipeFacts(upstream: Response, res: ServerResponse, signal: AbortS
       const { done, value } = await reader.read();
       if (done) break;
       buffer += value;
+      let privateValues: string[] | undefined;
       let end = buffer.indexOf("\n\n");
       while (end !== -1) {
         const line = buffer.slice(0, end).split("\n").find((item) => item.startsWith("data: "));
         buffer = buffer.slice(end + 2);
         if (line) {
           const fact = safeFact(JSON.parse(line.slice(6)));
-          if (!res.write("id: " + fact.seq + "\nevent: fact\ndata: " + redact(fact, hub) + "\n\n")) {
+          privateValues ??= await secrets();
+          if (!res.write("id: " + fact.seq + "\nevent: fact\ndata: " + JSON.stringify(redactData(fact, privateValues)) + "\n\n")) {
             await once(res, "drain", { signal });
           }
         }
@@ -151,6 +154,7 @@ export function createConsole(options: {
   const sessions = new Map<string, Session>();
   const cookie = (id: string) => COOKIE + "=" + id + "; Path=/; Max-Age=" + SESSION_AGE + "; HttpOnly; SameSite=Strict";
   const remove = (id: string) => { sessions.get(id)?.stop.abort(); sessions.delete(id); };
+  const credentials = async (hub?: Hub) => options.routerMemory?.secrets(hub) ?? hubSecrets(hub ?? null);
   const server = createServer(async (req, res) => {
     res.setHeader("cache-control", "no-store");
     res.setHeader("x-content-type-options", "nosniff");
@@ -158,6 +162,10 @@ export function createConsole(options: {
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("content-security-policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self'; img-src 'self' data:");
     const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+    async function reply(status: number, value: unknown, hub?: Hub) {
+      const safe = redactData(value, await credentials(hub));
+      if (!res.destroyed) json(res, status, safe);
+    }
     try {
       if (req.headers.host !== new URL(origin).host || !req.url?.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) {
         throw new RequestError(403, "请用终端显示的本机地址打开控制台。");
@@ -174,7 +182,7 @@ export function createConsole(options: {
           throw new RequestError(403, "事件入口仅接受本机签名转发。");
         }
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
-        return json(res, 202, options.routerMemory.receiveEvent(req.headers, await readBody(req, 256 * 1024)));
+        return await reply(202, options.routerMemory.receiveEvent(req.headers, await readBody(req, 256 * 1024)));
       }
       if ((req.headers.origin && req.headers.origin !== origin) ||
           (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin") ||
@@ -207,7 +215,7 @@ export function createConsole(options: {
         if (typeof csrf !== "string" || !equal(csrf, session.csrf)) throw new RequestError(403, "页面验证已失效，请刷新后重试。");
       }
       if (req.method === "GET" && url.pathname === "/api/feishu/status" && !url.search) {
-        return json(res, 200, options.feishuStatus?.() ?? { entry: "disabled", receive: "unverified", error: null });
+        return await reply(200, options.feishuStatus?.() ?? { entry: "disabled", receive: "unverified", error: null });
       }
       if (req.method === "POST" && url.pathname === "/api/router/projects/pick-folder" && !url.search) {
         if (req.socket.remoteAddress !== "127.0.0.1" && req.socket.remoteAddress !== "::ffff:127.0.0.1") {
@@ -219,7 +227,7 @@ export function createConsole(options: {
         const signal = AbortSignal.any([gone.signal, session.stop.signal,
           AbortSignal.timeout(Math.max(1, session.until - Date.now()))]);
         const directory = await (options.pickFolder ?? pickProjectFolder)(signal);
-        if (!res.destroyed) json(res, 200, { directory });
+        if (!res.destroyed) await reply(200, { directory });
         return;
       }
       const conversations = "/api/router/conversations";
@@ -231,7 +239,7 @@ export function createConsole(options: {
         const signal = AbortSignal.any([gone.signal, session.stop.signal]);
         const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal);
         res.setHeader("cache-control", "no-store");
-        if (!res.destroyed) json(res, 200, result);
+        if (!res.destroyed) await reply(200, result);
         return;
       }
       if (url.pathname === "/api/router/event-sources" && !url.search && (req.method === "GET" || req.method === "POST")) {
@@ -247,7 +255,7 @@ export function createConsole(options: {
           }
         }
         res.setHeader("cache-control", "no-store");
-        return json(res, 200, options.routerMemory.eventSettings(body));
+        return await reply(200, options.routerMemory.eventSettings(body));
       }
       const settingsPath = "/api/router/config";
       const readSettings = req.method === "GET" && url.pathname === settingsPath;
@@ -266,7 +274,7 @@ export function createConsole(options: {
           : await options.routerSettings.read();
         if (!res.destroyed) {
           res.setHeader("etag", result.revision);
-          json(res, 200, "tested" in result ? { settings: result.settings, tested: result.tested } : result.settings);
+          await reply(200, "tested" in result ? { settings: result.settings, tested: result.tested } : result.settings);
         }
         return;
       }
@@ -304,7 +312,7 @@ export function createConsole(options: {
             ? await options.router.changeProject(url.pathname.endsWith("/remove") ? "remove" : "create", body, signal)
             : await options.router(body, signal, url.pathname.endsWith("/task") ? "direct" : "auto");
         }
-        if (!res.destroyed) json(res, 200, result);
+        if (!res.destroyed) await reply(200, result);
         return;
       }
       const target = route(req.method, url, req);
@@ -316,6 +324,9 @@ export function createConsole(options: {
       let hub: Hub;
       try { hub = await options.loadHub(); }
       catch { throw new RequestError(503, "无法读取本机中台配置。请检查 config.json 的本人密钥和回环地址。"); }
+      if (body && JSON.stringify(redactData(body, await credentials(hub))) !== JSON.stringify(body)) {
+        throw new RequestError(400, "提交包含本机凭据，请移除后重试。");
+      }
       const gone = new AbortController();
       res.on("close", () => gone.abort());
       const sessionTime = AbortSignal.timeout(Math.max(1, session.until - Date.now()));
@@ -329,18 +340,18 @@ export function createConsole(options: {
         });
         if (target.stream && upstream.ok && upstream.headers.get("content-type")?.startsWith("text/event-stream")) {
           clearTimeout(deadline);
-          return await pipeFacts(upstream, res, active, hub);
+          return await pipeFacts(upstream, res, active, () => credentials(hub));
         }
         const value = await upstream.json();
         if (!upstream.ok) {
           if (upstream.status === 401) throw new RequestError(502, "中台拒绝了本机配置中的本人密钥。");
           if (upstream.status >= 500) throw new RequestError(502, "中台暂时无法完成请求。");
-          return json(res, upstream.status, { error: typeof value?.error === "string" ? value.error : "中台拒绝了请求。" }, hub);
+          return await reply(upstream.status, { error: typeof value?.error === "string" ? value.error : "中台拒绝了请求。" }, hub);
         }
         if (target.stream) throw new Error("Invalid stream response");
         if (target.historyRun) {
           const history = routerHistory(target.historyRun, value as Fact[]);
-          if (!history || !target.chain) return json(res, 200, history, hub);
+          if (!history || !target.chain) return await reply(200, history, hub);
           const chain = await routerChain(history, value as Fact[], async (id) => {
             try {
               const response = await fetch(hub.url + "/v1/runs/" + id + "/why", {
@@ -368,9 +379,9 @@ export function createConsole(options: {
               } catch { /* The historical view still shows which links could not be read. */ }
             }
           }
-          return json(res, 200, { history, chain }, hub);
+          return await reply(200, { history, chain }, hub);
         }
-        return json(res, upstream.status, target.why ? (value as Row[]).map((fact) => safeFact(fact, true)) : target.path.startsWith("/v1/state") ? stateForBrowser(value, hub) : value, hub);
+        return await reply(upstream.status, target.why ? (value as Row[]).map((fact) => safeFact(fact, true)) : target.path.startsWith("/v1/state") ? stateForBrowser(value, hub) : value, hub);
       } catch (error) {
         if (error instanceof RequestError) throw error;
         if (res.headersSent) { res.end(); return; }
@@ -382,7 +393,11 @@ export function createConsole(options: {
       if (res.destroyed || res.headersSent) return;
       if (!req.complete) res.setHeader("connection", "close");
       const safe = error instanceof RequestError || error instanceof RouterError;
-      json(res, safe ? error.status : 500, { error: safe ? error.message : "控制台暂时无法处理请求。" });
+      if (safe) {
+        try { return await reply(error.status, { error: error.message }); }
+        catch { /* A failed credential read must never expose the original error. */ }
+      }
+      json(res, 500, { error: "控制台暂时无法处理请求。" });
     }
   });
   return server;
