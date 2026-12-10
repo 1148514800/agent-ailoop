@@ -23,7 +23,7 @@ import { localAgent, scanAgents } from "./local-agents.ts";
 import { dshCatalog } from "./dsh-catalog.ts";
 import { antigravityCatalog } from "./local-agents.ts";
 import { isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
-import { classify, parseRequirements, RouterError } from "./router.ts";
+import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
 import { configSnapshot, dataHome, digest, eventPrefix, loadRules, parseRouterRules, replaceConfig, metadataFile, PROJECT_PREFIX,
@@ -85,9 +85,9 @@ async function hubRequest<T>(hub: Hub, path: string, key: string, signal: AbortS
   } catch (error) {
     if (error instanceof RouterError) throw error;
     if (submission) throw new DispatchUnknown();
-    if (path.startsWith("/v1/events?key=")) throw new RouterError(502, "暂时无法确认上次提交是否已记录。请保留原请求并重试。");
-    if (path.startsWith("/v1/events/")) throw new RouterError(502, "事件已记录，暂时无法读取关联轮次。请保留原请求并重试。");
-    throw new RouterError(502, "无法核对中台规则，任务未提交。");
+    if (path.startsWith("/v1/events?key=")) throw new PreDispatchRetry("暂时无法确认上次提交是否已记录。请保留原请求并重试。");
+    if (path.startsWith("/v1/events/")) throw new PreDispatchRetry("事件已记录，暂时无法读取关联轮次。请保留原请求并重试。");
+    throw new PreDispatchRetry("暂时无法核对中台规则，任务未提交。");
   }
 }
 
@@ -135,9 +135,10 @@ async function activeState(hub: Hub, signal: AbortSignal) {
   return active;
 }
 
-async function guardRevision(hub: Hub, rules: Rules, signal: AbortSignal) {
+async function guardRevision(hub: Hub, rules: Rules, signal: AbortSignal, waitForReload = false) {
   const active = await activeState(hub, signal);
   if (active.rulesRevision !== rulesRevision(rules)) {
+    if (waitForReload) throw new PreDispatchRetry("等待中台加载已核对的本机规则。");
     throw new RouterError(409, "中台当前生效的规则与本机文件不一致。请确认规则路径并等待中台加载。任务未提交。");
   }
   return active;
@@ -186,11 +187,14 @@ export function createRouter(options: {
       .map((id) => [id, publicExecution(executionConfig(rules, id)!, secrets)])) };
   }
 
-  async function projects(signal: AbortSignal, inventoryOnly = false) {
+  async function projects(signal: AbortSignal, inventoryOnly = false, strict = false) {
     const [rules, hub, metadata] = await Promise.all([
       loadRules(), loadSource(), configSnapshot(metadataFile(rulesFile())).then(readProjectMetadata),
     ]);
-    const revisionError = inventoryOnly ? undefined : await guardRevision(hub, rules, signal).then(() => undefined, (error: RouterError) => error.message);
+    const revisionError = inventoryOnly ? undefined : await guardRevision(hub, rules, signal, strict).then(() => undefined, (error: RouterError) => {
+      if (strict) throw error;
+      return error.message;
+    });
     const secrets = await safeSecrets(hub);
     const entries = rules.rules.flatMap((rule): RouterProject[] => {
       const id = rule.name === "ai-router" ? "default" : rule.name.startsWith(PROJECT_PREFIX) ? rule.name.slice(PROJECT_PREFIX.length) : "";
@@ -374,7 +378,7 @@ export function createRouter(options: {
           const dispatch = async (rules: Rules) => {
             checkScope(rules);
             const baseRoute = await validateProject(rules, projectId, source.name);
-            const active = await guardRevision(hub, rules, signal);
+            const active = await guardRevision(hub, rules, signal, !!remote?.expectedPlan);
             const plans = matchingPlans((await readPlans()).entries, rules, projectId);
             const selectedPlan = requirements && choosePlan(plans, requirements, saved?.profile ?? choice, !!probe);
             if (selectedPlan) {
@@ -596,7 +600,7 @@ export function createRouter(options: {
     const found = await hubRequest<{ event: number; source: string } | undefined>(
       hub, "/v1/events?key=router-" + link.requestId, hub.source.key, signal,
     );
-    if (!found) return null;
+    if (!found) return link.eventId === null ? null : mismatch();
     if (found.source !== hub.source.name || !Number.isSafeInteger(found.event) || found.event < 1 ||
         (link.eventId !== null && found.event !== link.eventId)) return mismatch();
     const outcome = await hubRequest<EventOutcome>(hub, "/v1/events/" + found.event, hub.source.key, signal);
@@ -640,6 +644,7 @@ export function createRouter(options: {
           complete: !!stage.use, executionMatches: current.executionMatches, subscriptionRequests: current.subscriptionRequests, subscriptionBefore: current.subscriptionBefore, stages: [stage.id] } };
     }
     await upstream.body?.cancel();
+    if (upstream.status === 401 || upstream.status === 403) return mismatch();
     if (upstream.status !== 404) return null;
     // Older Hubs can still display a bounded historical report. Upgrading the Hub is
     // required before the Console can authorize a task action from this snapshot.
@@ -685,7 +690,7 @@ export function createRouter(options: {
     let path = "/v1/runs/" + root + "/control";
     let body: object | undefined;
     if (post) {
-      const active = operation === "stop" ? null : await guardRevision(hub, await loadRules(), signal);
+      const active = operation === "stop" ? null : await guardRevision(hub, await loadRules(), signal, true);
       body = operation === "stop" ? { anchor, anchorKey, key, kind: operation } :
         { anchor, anchorKey, key, kind: operation, from: proof.stage, session: operation === "fresh" ? null : proof.nativeSession,
           revision: active?.rulesRevision, instruction };
@@ -700,7 +705,7 @@ export function createRouter(options: {
       if (!response.ok) {
         await response.body?.cancel();
         if (!body && response.status === 404) return null;
-        if (body && response.status < 500) throw new RouterError(409, response.status === 404
+        if (body && [400, 401, 403, 404, 409, 413, 415, 422].includes(response.status)) throw new RouterError(409, response.status === 404
           ? "中台不支持此操作或任务身份已变更。请更新中台并核对原任务。"
           : "中台已拒绝操作。请核对原任务、会话与执行配置。");
         throw new Error();

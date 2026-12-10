@@ -1,5 +1,5 @@
 import { DispatchUnknown, type MemoryLink, type MemoryTaskProof, type RouterHandler } from "./router-dispatch.ts";
-import { RouterError } from "./router.ts";
+import { PreDispatchRetry, RouterError } from "./router.ts";
 import { LOCAL_AGENT_KINDS } from "../shared/router.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import type { RouterTaskAction, TaskActionKind, TaskControls } from "../shared/router-controls.ts";
@@ -56,7 +56,7 @@ export function createTaskControl(options: {
     const link = memoryLink(record, origin);
     if (!link && verify) throw new RouterError(409, "原任务缺少可核对的中台绑定。");
     const snapshot = link && await options.router.memoryTask(link, signal, detailed, undefined, proposalsBefore, verify).catch((error) => {
-      if (verify && error instanceof RouterError && error.status === 409) throw error;
+      if (verify && error instanceof RouterError && !(error instanceof PreDispatchRetry)) throw error;
       return null;
     });
     return { link, snapshot, origin };
@@ -111,9 +111,10 @@ export function createTaskControl(options: {
       if (!recovering && options.permits && !options.permits(action.requestId)) {
         return db.finishAction(action.requestId, "discarded", "事件来源授权已撤销。");
       }
-      const { snapshot, link, origin } = await state(record, target, signal, action.kind === "restart_task");
+      const { snapshot, link, origin } = await state(record, target, signal, action.kind === "restart_task", undefined, true);
       if (!link || !snapshot?.proof) return recovering
-        ? db.finishAction(action.requestId, "unknown", "暂时无法核对原操作。") : action;
+        ? db.finishAction(action.requestId, "unknown", "暂时无法核对原操作。")
+        : db.finishAction(action.requestId, "queued", "暂时无法核对原任务，等待恢复。");
       const proof = snapshot.proof;
       if (recovering) {
         const receipt = await options.router.memoryControl(link, proof, action.kind, action.hubKey, "", signal);
@@ -128,6 +129,11 @@ export function createTaskControl(options: {
       if (action.kind === "follow_up" ? !access.canFollowUp : action.kind === "resume_task" ? !access.canResume :
           action.kind === "restart_task" ? !access.canRestart : false) {
         return db.finishAction(action.requestId, "blocked", "当前状态不支持该操作，请核对原任务。");
+      }
+      const preflight = JSON.stringify(action.kind === "cancel_task" ? [proof.root, proof.anchor, proof.anchorKey] :
+        [proof.root, proof.anchor, proof.anchorKey, proof.stage, proof.nativeSession, proof.use]);
+      if (!db.pinAction(action.requestId, preflight)) {
+        return db.finishAction(action.requestId, "blocked", "原任务阶段或原生会话已变化，请重新确认操作。");
       }
       const clipped = async (value: string, max: number) => [...await options.clean(value)].slice(0, max).join("");
       const instruction = action.kind === "restart_task" ? [
@@ -145,6 +151,9 @@ export function createTaskControl(options: {
     } catch (error) {
       if (!(error instanceof DispatchUnknown) && !posted && (action.status === "posting" || action.status === "unknown")) {
         return db.finishAction(action.requestId, "unknown", "暂时无法核对原操作。");
+      }
+      if (!posted && error instanceof PreDispatchRetry) {
+        return db.finishAction(action.requestId, "queued", error.message);
       }
       if (error instanceof RouterError && !(error instanceof DispatchUnknown)) {
         return db.finishAction(action.requestId, "blocked", await options.clean(error.message));
@@ -177,7 +186,7 @@ export function createTaskControl(options: {
       if (await options.clean(instruction) !== instruction) throw new RouterError(400, "操作文本包含可能的凭据。");
       await options.project(record);
       const { snapshot } = await state(record, target, signal, false, undefined, true);
-      if (!snapshot?.proof) throw new RouterError(503, "暂时无法核对原任务，待中台恢复后继续核对。");
+      if (!snapshot?.proof) throw new PreDispatchRetry("暂时无法核对原任务，待中台恢复后继续核对。");
       const access = accessFor(record, target, snapshot, db.actions(id));
       if (kind === "follow_up" ? !access.canFollowUp : kind === "resume_task" ? !access.canResume :
           kind === "restart_task" ? !access.canRestart : !access.canStop) {

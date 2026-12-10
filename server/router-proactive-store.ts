@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProactiveActivity, ProactiveInput, ProactivePolicy, ProactiveSignal } from "../shared/router-proactive.ts";
 import type { GithubCIEvent } from "../shared/router-events.ts";
+import type { MemorySource } from "../shared/router-global.ts";
 import type { Grant, OperationData } from "./router-global-store.ts";
 
 type Tx = <T>(work: () => T) => T;
 type Pin = Grant & { configuration?: string; name?: string; access?: string; source: string; hub: string; planProof: string; sessionRevision: number };
 export type Policy = ProactivePolicy & { pin: Pin; since: number };
-type Activity = Omit<ProactiveActivity, "signal"> & { revision: number; generation: number; payload: string };
+type Activity = Omit<ProactiveActivity, "signal" | "sources"> & { revision: number; generation: number; payload: string; event_id: string | null };
 type PolicyRow = Omit<Policy, keyof ProactiveInput | "pin"> & { config: string; binding: string };
 type Settings = { enabled: number; parallel: number; generation: number; since: number };
 const minute = 60_000;
@@ -34,6 +35,33 @@ export const proactiveSchema = `
   CREATE INDEX router_proactive_budget ON router_proactive_activity(policy,day,model,automatic);
   CREATE INDEX router_proactive_state ON router_proactive_activity(status,created);
   PRAGMA user_version=8;
+`;
+
+export const proactiveReliabilitySchema = `
+  ALTER TABLE router_events ADD COLUMN proactive_claim TEXT REFERENCES router_proactive_activity(id);
+  ALTER TABLE router_subscriptions ADD COLUMN conflict_event TEXT REFERENCES router_events(id);
+  ALTER TABLE router_proactive_activity ADD COLUMN event_id TEXT REFERENCES router_events(id);
+  ALTER TABLE router_proactive_activity ADD COLUMN sources TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE router_proactive_activity ADD COLUMN model_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE router_task_actions ADD COLUMN preflight TEXT;
+  ALTER TABLE router_task_actions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX router_proactive_event ON router_proactive_activity(event_id);
+  CREATE INDEX router_proactive_pending_policy ON router_proactive_activity(status,policy,created);
+  UPDATE router_proactive_activity
+    SET event_id=(SELECT id FROM router_events WHERE id=substr(trigger,8))
+    WHERE signal='ci_failure' AND trigger LIKE 'github:%';
+  UPDATE router_proactive_activity AS a SET trigger='notice:'||policy||':'||event_id
+    WHERE event_id IS NOT NULL AND EXISTS (SELECT 1 FROM router_proactive_policy p
+      WHERE p.id=a.policy AND p.revision=a.revision AND json_extract(p.config,'$.mode')='notify');
+  UPDATE router_proactive_activity SET model_at=created WHERE model>0;
+  UPDATE router_events AS e
+    SET proactive_claim=(SELECT a.id FROM router_proactive_activity a JOIN router_messages m ON m.request_id=a.id
+      WHERE a.event_id=e.id AND (m.status IN ('checking','unknown','done') OR
+        (m.status='blocked' AND a.status='coordinated')))
+    WHERE e.reason='已交由主动工作策略处理。';
+  UPDATE router_events SET allow_history=1 WHERE reason='已交由主动工作策略处理。' AND proactive_claim IS NULL
+    AND path='filter' AND status='ignored' AND task IS NULL AND action IS NULL AND model_called=0;
+  PRAGMA user_version=9;
 `;
 
 export function clockDay(now: number, timezone: string) {
@@ -70,16 +98,36 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
     db.prepare(`UPDATE router_proactive_activity AS a SET status='cancelled',reason='主动授权已暂停或变更。'
       WHERE ${filter} AND status IN ('new','deciding','proposed')`).run(...args);
   };
-  const reserve = (selected: Policy, signal: ProactiveSignal, trigger: string, payload: unknown, now: number) => {
+  const reserve = (selected: Policy, signal: ProactiveSignal, trigger: string, payload: unknown, now: number, eventId: string | null = null) => {
     const master = settings();
-    return db.prepare(`INSERT OR IGNORE INTO router_proactive_activity(id,policy,revision,generation,trigger,signal,created,status,payload,day)
-      VALUES(?,?,?,?,?,?,?,'new',?,?)`).run(randomUUID(), selected.id, selected.revision, master.generation, trigger, signal,
-        now, JSON.stringify(payload), clockDay(now, selected.timezone)).changes > 0;
+    return db.prepare(`INSERT OR IGNORE INTO router_proactive_activity(id,policy,revision,generation,trigger,signal,created,status,payload,day,event_id)
+      VALUES(?,?,?,?,?,?,?,'new',?,?,?)`).run(randomUUID(), selected.id, selected.revision, master.generation, trigger, signal,
+        now, JSON.stringify(payload), clockDay(now, selected.timezone), eventId).changes > 0;
   };
-  const consumed = (selected: Policy, now: number) => db.prepare(`SELECT coalesce(sum(model),0) AS model,coalesce(sum(automatic),0) AS tasks
-    FROM router_proactive_activity WHERE policy=? AND day=?`).get(selected.id, clockDay(now, selected.timezone)) as { model: number; tasks: number };
+  function consumed(selected: Policy, now: number) {
+    const today = clockDay(now, selected.timezone);
+    const rows = db.prepare(`SELECT model_at,issued,model,automatic,day FROM router_proactive_activity
+      WHERE policy=? AND (model>0 OR automatic>0) AND (day=? OR model_at>=? OR issued>=?)`)
+      .all(selected.id, today, now - 172_800_000, now - 172_800_000);
+    return rows.reduce<{ model: number; tasks: number }>((total, row) => ({
+      model: total.model + Number(!!row.model && (row.day === today || clockDay(Number(row.model_at), selected.timezone) === today)),
+      tasks: total.tasks + Number(!!row.automatic && (row.day === today || clockDay(Number(row.issued), selected.timezone) === today)),
+    }), { model: 0, tasks: 0 });
+  }
+  function claim(id: string, now = Date.now()) {
+    const item = activity(id);
+    if (!item) return true;
+    const selected = live(item, now);
+    if (!selected || item.status !== "coordinated" || !db.prepare(`SELECT 1 FROM router_sessions
+      WHERE id=? AND archived IS NULL AND policy='smart' AND policy_revision=?`).get(selected.session, selected.pin.sessionRevision)) return false;
+    if (!item.event_id) return true;
+    return db.prepare(`UPDATE router_events SET proactive_claim=? WHERE id=? AND proactive_claim IS NULL
+      AND project=? AND source_revision=? AND allow_history=1 AND path='filter' AND status='ignored'
+      AND received>=? AND json_extract(event,'$.occurred')>=?`).run(id, item.event_id, selected.project, selected.pin.source,
+      now - 86_400_000, now - 86_400_000).changes === 1;
+  }
   return {
-    policy, policies, settings, activity,
+    policy, policies, settings, activity, claim,
     authorized(id: string) { const item = activity(id); return !item || !!live(item, Date.now()); },
     master(enabled: boolean, parallel: number, now = Date.now()) {
       tx(() => {
@@ -135,19 +183,25 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
           return;
         }
         if (selected.signal === "ci_failure") {
-          const rows = db.prepare(`SELECT id,event FROM router_events WHERE repo=? AND project=? AND source_revision=?
-            AND allow_history=1 AND path='filter' AND status='ignored' AND received>? AND received>=?
+          const pending = Number(db.prepare("SELECT count(*) AS n FROM router_proactive_activity WHERE policy=? AND status='new'").get(selected.id)!.n);
+          const slots = Math.min(16, 32 - pending);
+          if (slots <= 0) return;
+          const observation = selected.mode === "notify";
+          const prefix = observation ? "notice:" + selected.id + ":" : "github:";
+          const rows = db.prepare(`SELECT id,event FROM router_events e WHERE repo=? AND project=? AND source_revision=?
+            AND ((allow_history=1 AND path='filter' AND status='ignored' AND proactive_claim IS NULL)
+              OR (?=1 AND path='fast' AND status IN ('waiting','confirm')))
+            AND NOT EXISTS (SELECT 1 FROM router_proactive_activity a WHERE a.trigger=?||e.id)
+            AND received>? AND received>=?
             AND json_extract(event,'$.occurred')>=?
             AND json_extract(event,'$.conclusion') IN ('failure','timed_out','startup_failure','action_required')
             AND (? IS NULL OR json_extract(event,'$.workflow')=?)
             AND (?='' OR json_extract(event,'$.branch')=?)
-            ORDER BY received,id LIMIT 16`).all(selected.repo, selected.project, selected.pin.source, since, now - 86_400_000,
-              Math.max(since, now - 86_400_000), selected.workflow, selected.workflow, selected.branch, selected.branch);
+            ORDER BY received,id LIMIT ?`).all(selected.repo, selected.project, selected.pin.source, +observation, prefix, since, now - 86_400_000,
+              Math.max(since, now - 86_400_000), selected.workflow, selected.workflow, selected.branch, selected.branch, slots);
           for (const row of rows) {
             const event = JSON.parse(String(row.event)) as GithubCIEvent;
-            if (reserve(selected, "ci_failure", "github:" + row.id, event, now)) {
-              db.prepare("UPDATE router_events SET allow_history=0,reason='已交由主动工作策略处理。' WHERE id=?").run(row.id);
-            }
+            reserve(selected, "ci_failure", prefix + row.id, event, now, event.id);
           }
           return;
         }
@@ -169,14 +223,15 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
       });
     },
     pending() {
-      return (db.prepare("SELECT * FROM router_proactive_activity WHERE status='new' ORDER BY created,rowid LIMIT 16").all() as Activity[]);
+      return (db.prepare(`SELECT a.*,row_number() OVER (PARTITION BY policy ORDER BY created,rowid) AS position
+        FROM router_proactive_activity a WHERE status='new' ORDER BY position,created,id LIMIT 16`).all() as unknown as Activity[]);
     },
     change,
     remaining(id: string, now = Date.now()) {
       const selected = policy(id);
       return selected ? Math.max(0, selected.models - consumed(selected, now).model) : 0;
     },
-    startModel(id: string, now = Date.now()) {
+    startModel(id: string, now = Date.now(), sources: MemorySource[] = []) {
       return tx(() => {
         const item = activity(id);
         const selected = item && live(item, now);
@@ -185,8 +240,8 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
           change(id, "new", "blocked", "今日主动模型判断已达上限。");
           return false;
         }
-        db.prepare("UPDATE router_proactive_activity SET model=1,day=?,status='deciding' WHERE id=?")
-          .run(clockDay(now, selected.timezone), id);
+        db.prepare("UPDATE router_proactive_activity SET model=1,day=?,model_at=?,sources=?,status='deciding' WHERE id=?")
+          .run(clockDay(now, selected.timezone), now, JSON.stringify(sources), id);
         return true;
       });
     },
@@ -230,13 +285,17 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
     recent() {
       return db.prepare(`SELECT a.id,a.policy,a.signal,a.created,a.model,a.automatic,a.turn,a.objective,
         coalesce(op.origin_session, null) AS conversation, t.id AS task,m.run_id AS run,
-        CASE WHEN op.status IS NULL THEN a.status WHEN op.status<>'approved' THEN op.status
+        CASE WHEN a.status='superseded' THEN a.status WHEN op.status IS NULL THEN a.status WHEN op.status<>'approved' THEN op.status
           WHEN m.status='done' THEN CASE WHEN q.task IS NULL THEN coalesce(p.status,'accepted') ELSE 'accepted' END WHEN m.status IN ('checking','unknown') THEN 'unknown'
           WHEN m.status IN ('cancelled','blocked') THEN m.status ELSE 'queued' END AS status,
-        coalesce(nullif(m.answer,''),nullif(op.reason,''),a.reason) AS reason
+        coalesce(nullif(m.answer,''),nullif(op.reason,''),a.reason) AS reason,
+        original.session_id AS "exactSession", e.task AS "exactTask", a.sources,
+        CASE WHEN op.status='approved' AND (m.status IS NULL OR m.status='ready') AND op.check_after>0 THEN 1 ELSE 0 END AS recovering
         FROM router_proactive_activity a LEFT JOIN router_global_operations op ON op.id=a.id
+        LEFT JOIN router_events e ON e.id=a.event_id LEFT JOIN router_tasks original ON original.id=e.task
         LEFT JOIN router_messages m ON m.request_id=a.id LEFT JOIN router_tasks t ON t.origin=m.request_id
-        LEFT JOIN router_task_snapshot p ON p.task=t.id LEFT JOIN router_task_refresh q ON q.task=t.id ORDER BY a.created DESC,a.rowid DESC LIMIT 80`).all() as unknown as ProactiveActivity[];
+        LEFT JOIN router_task_snapshot p ON p.task=t.id LEFT JOIN router_task_refresh q ON q.task=t.id ORDER BY a.created DESC,a.rowid DESC LIMIT 80`).all().map(({ sources, ...row }) =>
+          ({ ...row, sources: JSON.parse(String(sources)) })) as unknown as ProactiveActivity[];
     },
   };
 }

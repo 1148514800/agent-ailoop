@@ -1,3 +1,4 @@
+import type { MemorySource } from "./router-global.ts";
 export type ProactiveMode = "notify" | "propose" | "auto";
 export const proactiveSignals = ["ci_failure", "timer", "failed", "review", "approval", "done", "unknown"] as const;
 export type ProactiveSignal = typeof proactiveSignals[number];
@@ -15,6 +16,7 @@ export type ProactiveActivity = {
   id: string; policy: string; signal: ProactiveSignal; created: number; status: string;
   reason: string; objective: string; model: number; automatic: number; turn: string | null;
   task?: string; run?: number; conversation?: string;
+  exactSession?: string; exactTask?: string; sources?: MemorySource[]; recovering?: number;
 };
 export type ProactivePage = {
   enabled: boolean; parallel: number; policies: ProactivePolicy[]; activity: ProactiveActivity[];

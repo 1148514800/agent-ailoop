@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { rmSync } from "node:fs";
 const requireCleanup = (path: string) => rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 import { tmpdir } from "node:os";
@@ -31,9 +31,11 @@ const config = async () => ({ endpoint: new URL("http://127.0.0.1:1"), key: "iso
 const offline = async () => { throw Error("offline"); };
 const signal = new AbortController().signal;
 
-async function sandbox(t: TestContext) {
-  const home = await mkdtemp(join(tmpdir(), "ailoop-v080-"));
-  t.after(() => { process.once("exit", () => { try { requireCleanup(home); } catch {} }); });
+const sandboxes: string[] = [];
+process.once("exit", () => { for (const directory of sandboxes) requireCleanup(directory); });
+async function sandbox(_context: TestContext) {
+  const home = await mkdtemp(join(tmpdir(), "ailoop-v081-"));
+  sandboxes.push(home);
   return home;
 }
 function policy(session: string, patch: Partial<ProactiveInput> = {}): ProactiveInput {
@@ -83,11 +85,45 @@ test("signed CI filtering gives exact subscriptions priority and reserves one st
   assert.throws(() => githubCI(routes, { ...github(13, clock).headers, "x-hub-signature-256": "invalid" }, github(13, clock).body), { status: 403 });
   db.proactive.collect(selected, clock + 100, hub);
   db.proactive.collect(competing, clock + 100, hub);
-  const [item, extra] = db.proactive.pending();
-  assert.equal(extra, undefined);
-  assert.equal(JSON.parse(item.payload).run, 13);
+  const observed = db.proactive.pending();
+  assert.equal(observed.length, 4);
+  assert.deepEqual(observed.map((item) => JSON.parse(item.payload).run).sort(), [12, 12, 13, 13]);
   assert.equal(db.events.get(repo + ":12:1")?.path, "fast");
-  assert.equal(db.events.get(repo + ":13:1")?.reason, "已交由主动工作策略处理。");
+  assert.equal(db.events.get(repo + ":13:1")?.reason, "没有有效的精确订阅。");
+});
+
+test("a busy notification policy cannot starve another policy or replay prior batches", async (t) => {
+  const home = await sandbox(t);
+  let db = openRouterMemory(home);
+  t.after(() => db.close());
+  const session = db.create(null, null, null, ["game"]);
+  const now = Date.now();
+  db.proactive.master(true, 2, now - 2000);
+  const large = db.proactive.save(policy(session.id), pin, undefined, undefined, now - 2000)!;
+  const small = db.proactive.save(policy(session.id, { workflow: 24 }), pin, undefined, undefined, now - 1000)!;
+  const routes = new Map([[repo, { project: "game", secret, slow: false }]]);
+  for (let run = 1; run <= 71; run++) {
+    const { headers, body } = github(run, now, "main", run === 71 ? 24 : 23);
+    const event = githubCI(routes, headers, body, now).event!;
+    db.events.record(event, "game", false, undefined, pin.source);
+  }
+  const processed = new Set<string>();
+  for (let batch = 0; batch < 22; batch++) {
+    for (const item of [large, small]) db.proactive.collect(item, now + 100, hub);
+    const pending = db.proactive.pending().slice(0, 4);
+    if (batch === 0) assert.ok(pending.some(({ policy: id }) => id === small.id));
+    for (const item of pending) {
+      assert.equal(processed.has(item.event_id!), false);
+      processed.add(item.event_id!);
+      assert.equal(db.proactive.change(item.id, "new", "notified", "fixture"), true);
+    }
+    if (batch === 4) {
+      db.close();
+      db = openRouterMemory(home);
+    }
+  }
+  assert.equal(processed.size, 71);
+  assert.deepEqual(db.proactive.pending(), []);
 });
 
 test("timer coalesces elapsed slots, survives reopen and ignores slots that passed during pause", async (t) => {
@@ -309,7 +345,11 @@ test("additive v7 migration preserves task and session IDs and keeps proactive w
   db.close();
   const path = join(home, "router-memory", "router-memory.sqlite");
   const previous = new DatabaseSync(path);
-  previous.exec(`DROP TABLE router_proactive_activity; DROP TABLE router_proactive_policy; DROP TABLE router_proactive_settings;
+  previous.exec(`ALTER TABLE router_events DROP COLUMN proactive_claim;
+    ALTER TABLE router_subscriptions DROP COLUMN conflict_event;
+    ALTER TABLE router_task_actions DROP COLUMN preflight;
+    ALTER TABLE router_task_actions DROP COLUMN retry_count;
+    DROP TABLE router_proactive_activity; DROP TABLE router_proactive_policy; DROP TABLE router_proactive_settings;
     ALTER TABLE router_global_operations DROP COLUMN retry_count; PRAGMA user_version=7`);
   previous.close();
   db = openRouterMemory(home);
@@ -321,9 +361,80 @@ test("additive v7 migration preserves task and session IDs and keeps proactive w
   } finally { db.close(); }
   const integrity = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(integrity.prepare("PRAGMA user_version").get()?.user_version, 8);
+    assert.equal(integrity.prepare("PRAGMA user_version").get()?.user_version, 9);
     assert.equal(integrity.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
   } finally { integrity.close(); }
+});
+
+test("v8 upgrade restores notice-only history, preserves unknown claims and leaves the rollback copy intact", async (t) => {
+  const home = await sandbox(t);
+  let db = openRouterMemory(home);
+  const global = db.create(null, null, null, ["game"]);
+  db.global.configure(global.id, ["game"], [binding], true, 0);
+  const owner = db.create("game", scope, identity);
+  const task = complete(db, owner.id, 33);
+  const now = Date.now();
+  db.proactive.master(true, 2, now - 2000);
+  const notice = db.proactive.save(policy(global.id, { workflow: 23 }), pin, undefined, undefined, now - 2000)!;
+  const auto = db.proactive.save(policy(global.id, { mode: "auto", workflow: 24 }), pin, undefined, undefined, now - 1000)!;
+  const routes = new Map([[repo, { project: "game", secret, slow: false }]]);
+  const record = (run: number, workflow: number) => {
+    const { headers, body } = github(run, now, "main", workflow);
+    const event = githubCI(routes, headers, body, now).event!;
+    db.events.record(event, "game", false, undefined, pin.source);
+    return event.id;
+  };
+  const observed = record(56, 23);
+  const dispatched = record(57, 24);
+  db.proactive.collect(notice, now + 100, hub);
+  db.proactive.collect(auto, now + 100, hub);
+  const activities = db.proactive.pending();
+  const notified = activities.find(({ policy: id }) => id === notice.id)!;
+  const unknown = activities.find(({ policy: id }) => id === auto.id)!;
+  db.proactive.change(notified.id, "new", "notified", "已发送通知");
+  const operation: OperationData = { project: "game", plan: "只读", objective: "只读检查",
+    input: { kind: "execute", project_ref: "game", objective: "只读检查", needs_plan: false,
+      requirements: { type: "coding", complexity: "complex", tools: [] } } };
+  assert.equal(db.proactive.stage(unknown.id, operation, "new"), true);
+  db.global.newOrigin(db.global.get(unknown.id)!, binding, "{}", hub);
+  assert.ok(db.startDispatch(unknown.id, 0));
+  db.complete(unknown.id, null, null, null);
+  const key = db.turn(unknown.id)?.dispatchId;
+  db.close();
+  const path = join(home, "router-memory", "router-memory.sqlite");
+  const previous = new DatabaseSync(path);
+  previous.exec(`UPDATE router_events SET allow_history=0,reason='已交由主动工作策略处理。';
+    UPDATE router_proactive_activity SET trigger='github:'||event_id;
+    DROP INDEX router_proactive_event; DROP INDEX router_proactive_pending_policy;
+    ALTER TABLE router_events DROP COLUMN proactive_claim;
+    ALTER TABLE router_subscriptions DROP COLUMN conflict_event;
+    ALTER TABLE router_proactive_activity DROP COLUMN event_id;
+    ALTER TABLE router_proactive_activity DROP COLUMN sources;
+    ALTER TABLE router_proactive_activity DROP COLUMN model_at;
+    ALTER TABLE router_task_actions DROP COLUMN preflight;
+    ALTER TABLE router_task_actions DROP COLUMN retry_count;
+    PRAGMA user_version=8`);
+  previous.close();
+  const backup = join(home, "v8-backup.sqlite");
+  await copyFile(path, backup);
+  db = openRouterMemory(home);
+  try {
+    assert.equal(db.turn(task.requestId)?.runId, 33);
+    assert.equal(db.turn(unknown.id)?.dispatchId, key);
+    db.proactive.collect(notice, now + 100, hub);
+    assert.equal(db.proactive.recent().length, 2);
+  } finally { db.close(); }
+  const migrated = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(migrated.prepare("SELECT allow_history FROM router_events WHERE id=?").get(observed)?.allow_history, 1);
+    assert.equal(migrated.prepare("SELECT proactive_claim FROM router_events WHERE id=?").get(dispatched)?.proactive_claim, unknown.id);
+  } finally { migrated.close(); }
+  const rollback = new DatabaseSync(backup, { readOnly: true });
+  try {
+    assert.equal(rollback.prepare("PRAGMA user_version").get()?.user_version, 8);
+    assert.equal(rollback.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+    assert.equal(rollback.prepare("SELECT allow_history FROM router_events WHERE id=?").get(observed)?.allow_history, 0);
+  } finally { rollback.close(); }
 });
 
 test("the native read-only adapter rejects a custom command and drops model-generated scheduling receipts", async () => {
@@ -343,12 +454,29 @@ test("the native read-only adapter rejects a custom command and drops model-gene
   assert.doesNotMatch(result.text ?? "", /agent-autoloop|later/);
 });
 
-test("one bounded model decision becomes an idempotent human-confirmed proposal", async (t) => {
+for (const result of ["confirmed", "revoked", "directory-replaced"] as const) test("bounded model decision with " + result, async (t) => {
   const home = await sandbox(t);
   const db = openRouterMemory(home);
   t.after(() => db.close());
   const global = db.create(null, null, null, ["game"]);
   db.global.configure(global.id, ["game"], [binding], true, 0);
+  const same = db.create("game", scope, identity);
+  const archived = db.create("game", scope, identity);
+  const foreign = db.create("other", scope, "other-directory");
+  const previous = db.create("game", scope, "replaced-directory");
+  const createHistory = (session: string, text: string) => {
+    const request = randomUUID();
+    const { entry } = db.begin(session, request, request, text, true);
+    db.decide(request, entry.lease, "ready", null, "{}", hub);
+    return db.complete(request, 28, 28, null);
+  };
+  createHistory(same.id, "CI 合法诊断");
+  createHistory(same.id, "gardening-unrelated-fixture");
+  createHistory(archived.id, "CI archived-only-marker");
+  createHistory(foreign.id, "CI foreign-only-marker");
+  createHistory(previous.id, "CI replaced-only-marker");
+  db.archive(archived.id, true);
+  db.global.saveConstraint(same.id, "CI 工作约束：只核对");
   const now = Date.now();
   db.proactive.master(true, 2, now - 2000);
   db.proactive.save(policy(global.id, { mode: "propose", goal: "old synthetic " + secret }), pin, undefined, undefined, now - 2000);
@@ -356,11 +484,15 @@ test("one bounded model decision becomes an idempotent human-confirmed proposal"
   const event = githubCI(new Map([[repo, { secret, project: "game", slow: false }]]), headers, body).event!;
   db.events.record(event, "game", false, undefined, pin.source);
   let requests = 0;
+  let modelInput = "";
+  let currentIdentity = identity;
   const model = createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
-    assert.ok(!raw.includes(secret));
+    modelInput = raw;
     requests++;
+    if (result === "revoked") db.global.configure(global.id, [], [], false, 1);
+    if (result === "directory-replaced") currentIdentity = "new-directory";
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ action: "propose_task", reason: "合规 " + secret }) } }] }));
   });
   model.listen(0, "127.0.0.1");
@@ -369,17 +501,23 @@ test("one bounded model decision becomes an idempotent human-confirmed proposal"
   assert.ok(addr && typeof addr === "object");
   try {
     const proactive = createProactive({
-      db: () => db, router: { memoryProject: async () => identity } as unknown as RouterHandler,
+      db: () => db, router: { memoryProject: async () => currentIdentity } as unknown as RouterHandler,
       events: { source: () => ({ project: "game", revision: pin.source }) } as unknown as ReturnType<typeof import("../server/router-events.ts").createRouterEvents>,
       secrets: async () => [secret], config: async () => ({ ...await config(), endpoint: new URL("http://127.0.0.1:" + addr.port) }),
       hub: () => hub,
     });
     await proactive.tick(signal);
     const [item] = db.proactive.recent();
-    assert.equal(item.status, "proposed", JSON.stringify({ requests, item }));
+    assert.equal(item.status, result === "confirmed" ? "proposed" : "cancelled", JSON.stringify({ requests, item }));
     assert.equal(requests, 1);
+    assert.ok(!modelInput.includes(secret));
+    assert.match(modelInput, /CI 合法诊断/);
+    assert.match(modelInput, /CI 工作约束/);
+    assert.doesNotMatch(modelInput, /archived-only-marker|foreign-only-marker|replaced-only-marker|gardening-unrelated-fixture/);
+    assert.ok(item.sources?.some((source) => source.session === same.id && source.kind === "task"));
     assert.ok(!item.reason.includes(secret));
     assert.equal(db.global.pending().length, 0);
+    if (result !== "confirmed") return;
     await proactive.confirm(item.id, true);
     await proactive.confirm(item.id, true);
     assert.deepEqual(db.global.pending(), [item.id]);
@@ -389,4 +527,213 @@ test("one bounded model decision becomes an idempotent human-confirmed proposal"
     model.closeAllConnections();
     model.close();
   }
+});
+
+test("observing signed CI cannot consume a later exact subscription", async (t) => {
+  const home = await sandbox(t);
+  const db = openRouterMemory(home);
+  t.after(() => db.close());
+  const global = db.create(null, null, null, ["game"]);
+  const owner = db.create("game", scope, identity);
+  db.setPolicy(owner.id, "smart");
+  const task = complete(db, owner.id, 17);
+  const now = Date.now();
+  db.proactive.master(true, 2, now - 2000);
+  const selected = db.proactive.save(policy(global.id), pin, undefined, undefined, now - 2000)!;
+  const { headers, body } = github(97, now);
+  const event = githubCI(new Map([[repo, { secret, project: "game", slow: false }]]), headers, body).event!;
+  db.events.record(event, "game", false, undefined, pin.source);
+  db.proactive.collect(selected, now + 100, hub);
+  const [activity] = db.proactive.pending();
+  db.proactive.change(activity.id, "new", "notified", "已发送通知");
+  const subscription = db.events.create(task.requestId, repo, event.sha, now + 60_000, 1, { run: event.run, historyHours: 1 }, pin.source);
+  assert.equal(subscription.status, "consumed");
+  assert.equal(db.events.get(event.id)?.task, task.requestId);
+});
+
+for (const phase of ["classifying", "proposed", "approved", "unknown"] as const) {
+  test("exact subscription arbitrates against proactive state " + phase, async (t) => {
+    const home = await sandbox(t);
+    let db = openRouterMemory(home);
+    t.after(() => db.close());
+    const global = db.create(null, null, null, ["game"]);
+    db.global.configure(global.id, ["game"], [binding], true, 0);
+    const owner = db.create("game", scope, identity);
+    db.setPolicy(owner.id, "smart");
+    const task = complete(db, owner.id, 41);
+    const now = Date.now();
+    db.proactive.master(true, 4, now - 2000);
+    const selected = db.proactive.save(policy(global.id, { mode: "propose" }), pin, undefined, undefined, now - 2000)!;
+    const other = db.proactive.save(policy(global.id, { mode: "auto" }), pin, undefined, undefined, now - 2000)!;
+    const { headers, body } = github(193, now);
+    const event = githubCI(new Map([[repo, { secret, project: "game", slow: false }]]), headers, body).event!;
+    db.events.record(event, "game", false, undefined, pin.source);
+    db.proactive.collect(selected, now + 100, hub);
+    db.proactive.collect(other, now + 100, hub);
+    const [activity, duplicate] = db.proactive.pending();
+    assert.equal(duplicate, undefined);
+    assert.ok(db.proactive.startModel(activity.id));
+    if (phase !== "classifying") assert.ok(db.proactive.change(activity.id, "deciding", "proposed", "fixture"));
+    if (phase === "approved" || phase === "unknown") {
+      const data: OperationData = { project: "game", plan: "只读", objective: "只读检查",
+        input: { kind: "execute", project_ref: "game", objective: "只读检查", needs_plan: false,
+          requirements: { type: "coding", complexity: "complex", tools: [] } } };
+      assert.ok(db.proactive.stage(activity.id, data, "proposed"));
+      db.global.newOrigin(db.global.get(activity.id)!, binding, "{}", hub);
+      if (phase === "unknown") {
+        assert.ok(db.startDispatch(activity.id, 0));
+        db.complete(activity.id, null, null, null);
+      }
+    }
+    const subscribe = () => db.events.create(task.requestId, repo, event.sha, now + 60_000, 1,
+      { run: event.run, historyHours: 1 }, pin.source);
+    const expected = phase === "unknown" ? "conflict" : "consumed";
+    assert.equal(subscribe().status, expected);
+    const key = db.turn(activity.id)?.dispatchId;
+    db.close();
+    db = openRouterMemory(home);
+    assert.equal(subscribe().status, expected);
+    assert.equal(db.events.record(event, "game", false, undefined, pin.source).duplicate, true);
+    assert.equal(db.proactive.activity(activity.id)?.model, 1);
+    assert.equal(db.proactive.change(activity.id, "deciding", "proposed", "late"), false);
+    assert.equal(db.startDispatch(activity.id, 0), false);
+    if (phase === "unknown") {
+      assert.equal(db.events.get(event.id)?.task, null);
+      assert.equal(db.events.list(task.requestId, "game").events[0].status, "conflict");
+      assert.equal(db.turn(activity.id)?.dispatchId, key);
+    } else {
+      assert.equal(db.events.get(event.id)?.task, task.requestId);
+      assert.equal(db.proactive.recent()[0].status, "superseded");
+      assert.deepEqual(db.global.pending(), []);
+    }
+  });
+}
+
+for (const mode of ["chat", "workbench", "history"] as const) {
+  test("scope revoked while checking directories for " + mode, async (t) => {
+    const home = await sandbox(t);
+    const db = openRouterMemory(home);
+    t.after(() => db.close());
+    const global = db.create(null, null, null, ["game", "other"]);
+    const other = db.create("other", scope, "other-identity");
+    complete(db, other.id, 528);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const router = {
+      projects: async () => ({ projects: [{ id: "game", scope }, { id: "other", scope }] }),
+      memoryProject: async (id: string) => {
+        if (id === "other") { enter(); await barrier; }
+        return id === "other" ? "other-identity" : identity;
+      },
+    } as unknown as RouterHandler;
+    const memory = createRouterMemory({ home, router, config, loadHub: offline, modelKeys: async () => [] });
+    const endpoint = "http://localhost/api/router/conversations/";
+    const request = randomUUID();
+    try {
+      const pending = mode === "chat" ? memory.route("POST", new URL(endpoint + global.id + "/messages"),
+        { requestId: request, content: "查询所有任务" }, signal) : memory.route("GET",
+        new URL(endpoint + "global-tasks?scope=" + global.id + (mode === "history" ? "&binding=history" : "")), {}, signal);
+      await entered;
+      if (mode === "history") db.archive(global.id, true);
+      else assert.ok(db.global.configure(global.id, ["game"], [], false, 0));
+      release();
+      if (mode === "chat") {
+        assert.match(JSON.stringify(await pending), /授权已变更/);
+        assert.doesNotMatch(JSON.stringify(db.turn(request)), /项目结果 528/);
+        assert.deepEqual(db.global.sources(request), []);
+      } else await assert.rejects(pending, { status: 409 });
+    } finally { release(); await memory.close(); }
+  });
+}
+
+for (const sameSession of [true, false]) test("confirmed queue retries only the original native session: " + sameSession, async (t) => {
+  const { createTaskControl } = await import("../server/router-task-control.ts");
+  const { PreDispatchRetry } = await import("../server/router.ts");
+  const home = await sandbox(t);
+  const db = openRouterMemory(home);
+  const owner = db.create("game", scope, identity);
+  db.setPolicy(owner.id, "smart");
+  const task = complete(db, owner.id, 42);
+  const id = randomUUID();
+  const keys: string[] = [];
+  let available = false;
+  let nativeSession = "native";
+  let posts = 0;
+  const router = {
+    memoryTask: async () => ({ status: "done", proof: { complete: true, use: "codex", nativeSession } }),
+    memoryControl: async (_link: unknown, _proof: unknown, _kind: unknown, key: string, _input: unknown, _signal: unknown,
+      beforePost?: () => Promise<boolean>) => {
+      keys.push(key);
+      if (!available) throw new PreDispatchRetry("fixture offline");
+      assert.ok(await beforePost?.());
+      posts++;
+      return { event: 2, run: 2 };
+    },
+  } as unknown as RouterHandler;
+  const controller = createTaskControl({ database: () => db, project: async () => ({}), clean: async (value) => value, router });
+  try {
+    await controller.add(db.session(owner.id)!, task.requestId, "resume_task", id, "", false, signal);
+    assert.equal(db.action(id)?.status, "queued");
+    assert.equal(db.pending().length, 0);
+    available = true;
+    if (!sameSession) nativeSession = "replaced-native";
+    await controller.review(db.session(owner.id)!, id, undefined, signal);
+    assert.equal(db.action(id)?.status, sameSession ? "accepted" : "blocked");
+    assert.equal(posts, Number(sameSession));
+    assert.deepEqual(keys, Array(sameSession ? 2 : 1).fill(db.action(id)!.hubKey));
+  } finally { await controller.close(); db.close(); }
+});
+
+test("a revoked timer cannot publish a summary after directory validation resumes", async (t) => {
+  const home = await sandbox(t);
+  const db = openRouterMemory(home);
+  t.after(() => db.close());
+  const global = db.create(null, null, null, ["game"]);
+  const now = Date.now() - 4_000_000;
+  db.proactive.master(true, 2, now);
+  const selected = db.proactive.save(policy(global.id, { signal: "timer" }), { ...pin, sessionRevision: 0 }, undefined, undefined, now)!;
+  let checks = 0;
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const barrier = new Promise<void>((resolve) => { release = resolve; });
+  const proactive = createProactive({
+    db: () => db, router: { memoryProject: async () => {
+      if (++checks === 2) { enter(); await barrier; }
+      return identity;
+    } } as unknown as RouterHandler,
+    events: {} as ReturnType<typeof import("../server/router-events.ts").createRouterEvents>, config,
+    secrets: async () => [], hub: () => hub,
+  });
+  const ticking = proactive.tick(signal);
+  await entered;
+  db.proactive.setStatus(selected.id, selected.revision, "revoked");
+  release();
+  await ticking;
+  assert.equal(db.proactive.recent()[0].status, "cancelled");
+  assert.equal(db.proactive.recent()[0].model, 0);
+});
+
+test("editing the timezone does not reset a model charge already counted today", async (t) => {
+  const home = await sandbox(t);
+  const db = openRouterMemory(home);
+  t.after(() => db.close());
+  const global = db.create(null, null, null, ["game"]);
+  const now = Date.UTC(2026, 11, 10, 19);
+  const initial = policy(global.id, { mode: "propose", timezone: "Asia/Shanghai", expires: now + 86_400_000 });
+  db.proactive.master(true, 2, now - 2000);
+  const selected = db.proactive.save(initial, pin, undefined, undefined, now - 2000)!;
+  const delivery = github(911, now);
+  const event = githubCI(new Map([[repo, { secret, project: "game", slow: false }]]), delivery.headers, delivery.body, now).event!;
+  const clock = Date.now;
+  try {
+    Date.now = () => now;
+    db.events.record(event, "game", false, undefined, pin.source);
+  } finally { Date.now = clock; }
+  db.proactive.collect(selected, now, hub);
+  assert.ok(db.proactive.startModel(db.proactive.pending()[0].id, now));
+  assert.ok(db.proactive.save({ ...initial, timezone: "Pacific/Honolulu" }, pin, selected.id, selected.revision, now));
+  assert.equal(db.proactive.remaining(selected.id, now), 0);
 });

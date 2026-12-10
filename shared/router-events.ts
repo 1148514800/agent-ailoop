@@ -15,10 +15,11 @@ export type CISelector = { workflow?: number; run?: number; attempt?: number; hi
 
 export type TaskSubscription = CISelector & {
   id: string; repo: string; sha: string; expires: number;
-  status: "active" | "revoked" | "consumed" | "expired";
+  status: "active" | "revoked" | "consumed" | "expired" | "conflict";
 };
 
 export type RouterEventRecord = GithubCIEvent & {
   path: "filter" | "fast" | "slow";
+  proactive?: { session: string; task: string | null; run: number | null };
   status: string; reason: string; modelCalled: boolean; runId: number | null;
 };

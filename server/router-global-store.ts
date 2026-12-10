@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import type { GlobalOperationInput, GlobalScope } from "../shared/router-global.ts";
+import type { GlobalOperationInput, GlobalScope, MemorySource } from "../shared/router-global.ts";
 import type { TaskSnapshot } from "./router-fact-store.ts";
 import type { StoredTurn } from "./router-memory-store.ts";
 
@@ -17,7 +17,6 @@ export const globalSchema = `
   CREATE INDEX router_global_operations_session ON router_global_operations(session,status);
 `;
 
-export type MemorySource = { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" };
 export type Grant = { id: string; scope: string; identity: string };
 export type OperationData = {
   input: GlobalOperationInput; project: string; objective: string; plan: string;
@@ -220,20 +219,20 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
       return db.prepare(sql + `SELECT * FROM matching WHERE updated<? OR (updated=? AND sequence<?)
         ORDER BY updated DESC,sequence DESC LIMIT ?`).all(...args, updated, updated, input.before, input.limit) as IndexRow[];
     },
-    ranked(input: RegistryQuery, terms: string[], named: string[], dates?: [number, number]) {
+    ranked(input: RegistryQuery, terms: string[], named: string[], dates?: [number, number], relatedOnly = false) {
       const { sql, args } = registry(input);
       return db.prepare(sql + `, ranked AS (
         SELECT *,coalesce((SELECT sum(
           (CASE WHEN instr(lower(objective),value)>0 THEN 4 ELSE 0 END)
           +(CASE WHEN instr(lower(coalesce(json_extract(snapshot,'$.summary'),'')),value)>0 THEN 3 ELSE 0 END)
-          +(CASE WHEN instr(lower(title),value)>0 THEN 2 ELSE 0 END)
-          +(CASE WHEN instr(lower(project),value)>0 THEN 1 ELSE 0 END)
+          +(CASE WHEN ?=0 AND instr(lower(title),value)>0 THEN 2 ELSE 0 END)
+          +(CASE WHEN ?=0 AND instr(lower(project),value)>0 THEN 1 ELSE 0 END)
           ) FROM json_each(?)),0) AS matches,
           (project IN (SELECT value FROM json_each(?))) AS named
         FROM matching WHERE (? IS NULL OR updated>=? AND updated<? OR created>=? AND created<?))
         SELECT * FROM ranked WHERE matches>0 OR named OR current IN (${currentStates})
         ORDER BY (matches+named*8) DESC,(current IN (${currentStates})) DESC,updated DESC,sequence DESC LIMIT 16`)
-        .all(...args, JSON.stringify(terms), JSON.stringify(named), dates?.[0] ?? null, dates?.[0] ?? null, dates?.[1] ?? null,
+        .all(...args, Number(relatedOnly), Number(relatedOnly), JSON.stringify(terms), JSON.stringify(named), dates?.[0] ?? null, dates?.[0] ?? null, dates?.[1] ?? null,
           dates?.[0] ?? null, dates?.[1] ?? null) as IndexRow[];
     },
     stats(input: RegistryQuery) {
