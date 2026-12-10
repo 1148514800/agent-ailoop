@@ -18,7 +18,7 @@ export type GlobalTask = {
   status: TaskStatus | "unverified"; stale: boolean; root: number | null; stage: number | null;
   updated: number; finished: number | null; assistant: string; plan: string; summary: string;
   approvals: number; waiting: number; proposals: number; related: string | null;
-  canFollowUp: boolean; canResume: boolean; canStop: boolean;
+  historicalBinding?: boolean; canFollowUp: boolean; canResume: boolean; canStop: boolean;
 };
 export type GlobalTaskStats = {
   total: number; projects: number; visibleProjects: number; runningProjects: number;

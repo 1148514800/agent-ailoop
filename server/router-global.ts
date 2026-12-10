@@ -108,7 +108,7 @@ export function taskPage(store: Store, input: Parameters<Store["global"]["rows"]
   const last = items.at(-1);
   return { items: items.map((row) => {
     const owner = store.session(row.session);
-    return taskView(row, input.identity ?? null, secrets, owner?.policy === "smart" && owner.archived === null && !store.inFlight(row.id) && !store.pendingStop(row.id));
+    return { ...taskView(row, input.identity ?? null, secrets, !input.history && owner?.policy === "smart" && owner.archived === null && !store.inFlight(row.id) && !store.pendingStop(row.id)), ...(input.history && { historicalBinding: true }) };
   }), next: rows.length > input.limit && last ? last.updated + ":" + last.sequence : null, connected: !!input.identity,
     projectIds: input.projects, stats: { ...stats, visibleProjects: input.projects?.length ?? stats.projects } };
 }
@@ -157,8 +157,8 @@ export function globalRecall(store: Store, projects: string[], session: string, 
     return name.length >= 2 && phrase.includes(name);
   }));
   const dates = memoryDates(message);
-  const explicit = refs.map((ref) => store.global.explicit(ref, projects)).filter((row): row is RegistryRow => !!row && matchesBinding(row));
-  const set = [...new Map([...explicit, ...runs.flatMap((run) => store.global.run(run, projects, identity)).filter(matchesBinding),
+  const explicit = refs.map((ref) => store.global.explicit(ref, projects, bindings)).filter((row): row is RegistryRow => !!row && matchesBinding(row));
+  const set = [...new Map([...explicit, ...runs.flatMap((run) => store.global.run(run, projects, identity, bindings)).filter(matchesBinding),
     ...store.global.ranked(base, memoryTerms(message), specific.map(({ id }) => id), dates),
     ...(!dates ? store.global.rows(base) : [])].map((row) => [row.id, row])).values()].slice(0, 8);
   const history = store.global.recall(projects, session, memoryTerms(message), bindings, dates);

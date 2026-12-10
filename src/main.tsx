@@ -1,3 +1,4 @@
+import { ProactiveWork, RouterInbox } from "./router-proactive.tsx";
 import { GlobalWorkbench } from "./router-global.tsx";
 import type { RouterConversation } from "../shared/router-memory.ts";
 import { useCallback, useEffect, useState } from "react";
@@ -162,6 +163,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const freshConversation = () => { setConversationReset((value) => value + 1); navigate("#router"); };
   const openConversation = (id: string, task?: string) => navigate("#router?conversation=" + encodeURIComponent(id) +
     (task ? "&task=" + encodeURIComponent(task) : ""));
+  const proactive = !independent && route.query.get("global") === "proactive";
+  const inbox = !independent && route.query.get("global") === "inbox";
   const globalTasks = !independent && route.query.get("global") === "tasks";
   async function newGlobalConversation() {
     try {
@@ -191,6 +194,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         <button type="button" className="rail-command rail-new" onClick={freshConversation}>
           <SquarePen size={16} /><span>新建会话</span></button>
         <button type="button" className="rail-command" onClick={() => navigate("#router?global=tasks")}>全局任务</button>
+        <button type="button" className="rail-command" onClick={() => navigate("#router?global=proactive")}>主动工作</button>
+        <a className="rail-command" href="#router?global=inbox" onClick={() => setMobileNav(false)}>待处理事项</a>
         <button type="button" className="rail-command rail-new" disabled={routerPending} onClick={freshTask}>
         <SquarePen size={16} /><span>新建任务</span></button>
       <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
@@ -233,7 +238,9 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} csrf={csrf} projects={work.projects} revision={state?.seq ?? 0}
           scope={route.query.get("scope") ?? undefined}
           open={openConversation} create={() => void newGlobalConversation()} />}
-        {pid === "router" && !independent && !globalTasks && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
+        {pid === "router" && proactive && <ProactiveWork csrf={csrf} projects={work.projects} open={openConversation} />}
+        {pid === "router" && inbox && <RouterInbox csrf={csrf} cards={state?.cards ?? []} />}
+        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
           open={openConversation} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>

@@ -65,7 +65,9 @@ export function githubCI(routes: ReadonlyMap<string, Route>, headers: IncomingHt
   const headRepo = run.head_repository?.full_name;
   const filtered = typeof headRepo !== "string" || headRepo.toLowerCase() !== repo ? "提交来源仓库不在授权范围内。" :
     occurred < now - day || occurred > now + 60_000 ? "事件已过期或时间无效。" : undefined;
+  const branch = typeof run.head_branch === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,149}$/.test(run.head_branch) ? run.head_branch : undefined;
   const event: GithubCIEvent = {
+    ...(branch && { branch }),
     id: repo + ":" + run.id + ":" + run.run_attempt, type: "workflow_run.completed", repo,
     sha: run.head_sha, ...(positive(run.workflow_id) && { workflow: run.workflow_id }), run: run.id, attempt: run.run_attempt, conclusion: run.conclusion, occurred,
   };
@@ -222,6 +224,10 @@ export function createRouterEvents(options: {
         auto: Number(body.auto), revision: randomUUID(), changed: Date.now() }, body.expected);
       control.start();
       return { ok: true };
+    },
+    source(repo: string) {
+      const route = configured().get(repo);
+      return route && { project: route.project, revision: sourceRevision(route) };
     },
     permits(request: string) {
       const store = db().events;

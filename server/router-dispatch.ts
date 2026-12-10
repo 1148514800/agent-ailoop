@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
+import { eventRule, typeMatches, type Rule } from "../agent-autoloop/kernel/rules.ts";
 import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
@@ -22,7 +22,7 @@ import { routerRecords } from "./router-records.ts";
 import { localAgent, scanAgents } from "./local-agents.ts";
 import { dshCatalog } from "./dsh-catalog.ts";
 import { antigravityCatalog } from "./local-agents.ts";
-import { choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -186,11 +186,11 @@ export function createRouter(options: {
       .map((id) => [id, publicExecution(executionConfig(rules, id)!, secrets)])) };
   }
 
-  async function projects(signal: AbortSignal) {
+  async function projects(signal: AbortSignal, inventoryOnly = false) {
     const [rules, hub, metadata] = await Promise.all([
       loadRules(), loadSource(), configSnapshot(metadataFile(rulesFile())).then(readProjectMetadata),
     ]);
-    const revisionError = await guardRevision(hub, rules, signal).then(() => undefined, (error: RouterError) => error.message);
+    const revisionError = inventoryOnly ? undefined : await guardRevision(hub, rules, signal).then(() => undefined, (error: RouterError) => error.message);
     const secrets = await safeSecrets(hub);
     const entries = rules.rules.flatMap((rule): RouterProject[] => {
       const id = rule.name === "ai-router" ? "default" : rule.name.startsWith(PROJECT_PREFIX) ? rule.name.slice(PROJECT_PREFIX.length) : "";
@@ -221,7 +221,18 @@ export function createRouter(options: {
     })) };
   }
 
-  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; expectedPlan?: string; posting?(): void }) {
+  const executionVersion = (rule: Rule, rules: Rules) => digest(JSON.stringify([rule, rules.agents[rule.to], rules.askFirst]));
+  async function proactiveBinding(projectId: string, profile: string) {
+    const [rules, hub, { entries }] = await Promise.all([loadRules(), loadSource(), readPlans()]);
+    const selected = profile === "default" ? projectRule(rules, projectId)
+      : matchingPlans(entries, rules, projectId).find(({ plan }) => "plan:" + plan.id === profile)?.rule;
+    const agent = selected && rules.agents[selected.to];
+    if (!selected || !agent) throw new RouterError(409, "主动工作执行方案不可用。");
+    return { version: executionVersion(selected, rules), access: agent.access ?? "edit",
+      readOnly: isPlanChoice(profile) && isProactiveAgent(agent, hub) };
+  }
+
+  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; expectedPlan?: string; proactive?: { version: string; directory?: string }; posting?(): void }) {
     const { requestId, message, needsPlan, projectScope } = body;
     const choice = body.executionProfile === undefined ? "default" : body.executionProfile;
     const projectId = body.projectId === undefined && mode === "auto" ? "default" : body.projectId;
@@ -383,6 +394,15 @@ export function createRouter(options: {
             const selected = variant ?? projectRule(rules, projectId);
             const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
               : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
+            if (selectedPlan?.plan.proactiveOnly && !remote?.proactive?.directory) {
+              throw new RouterError(403, "该只读方案专供明确授权的自动派发使用。");
+            }
+            if (remote?.proactive?.directory && (!selectedPlan || !isProactiveAgent(rules.agents[selected.to], hub))) {
+              throw new RouterError(403, "自动派发只能使用已核对的本机 Codex 只读方案。");
+            }
+            if (remote?.proactive && executionVersion(selected, rules) !== remote.proactive.version) {
+              throw new RouterError(409, "主动任务授权的规则、Agent 或权限已变更。");
+            }
             const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
             if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
               throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
@@ -400,11 +420,15 @@ export function createRouter(options: {
             const revision = active.rulesRevision;
             // If a response was lost, the hub checks this same source and external ID before inserting anything.
             await remote?.authorize();
+            if (remote?.proactive?.directory && (typeof projectScope !== "string" ||
+                await memoryProject(projectId, projectScope) !== remote.proactive.directory)) {
+              throw new RouterError(409, "主动任务的项目目录身份已变更。");
+            }
             if (signal.aborted) throw new RouterError(408, "派发前已取消。");
             remote?.posting?.();
             const accepted = await hubRequest<{ event: number }>(hub, "/v1/events", source.key, signal, {
               source: source.name, revision, managed: !!remote?.decision,
-              body: { id: "router-" + id, type, subject: "task-" + id, summary: probe ? probe.summary : selectedPlan ? selectedPlan.plan.name + " · " + requirements?.type : "AI Router 提交的任务", detail: message },
+              body: { id: "router-" + id, type, subject: "task-" + id, summary: remote?.proactive?.directory ? "主动只读目录 " + remote.proactive.directory : probe ? probe.summary : selectedPlan ? selectedPlan.plan.name + " · " + requirements?.type : "AI Router 提交的任务", detail: message },
             });
             acceptedByHub = true;
             if (!Number.isSafeInteger(accepted?.event) || accepted.event < 1) {
@@ -465,7 +489,7 @@ export function createRouter(options: {
     const secrets = await safeSecrets(hub);
     const safe = (fields: string[]) => !fields.some((field) => secrets.some((key) => field.includes(key)));
     const agents = Object.entries(rules.agents).flatMap(([id, { use, name, access, worker }]) =>
-      LOCAL_AGENT_KINDS.some((kind) => kind === use) && (use !== "antigravity" || (access === "full" && worker === hub.localWorker)) && safe([id, name]) ? [{ id, use, name, access }] : []);
+      (LOCAL_AGENT_KINDS.some((kind) => kind === use) || isProactiveAgent(rules.agents[id], hub)) && (use !== "antigravity" || (access === "full" && worker === hub.localWorker)) && safe([id, name]) ? [{ id, use, name, access }] : []);
     const [dshModels, agyModels] = await Promise.all([dshCatalog(), Promise.all(agents
       .filter(({ use }) => use === "antigravity")
       .map(async ({ id }) => {
@@ -560,24 +584,29 @@ export function createRouter(options: {
     return identity;
   }
 
-  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean, before?: number, proposalsBefore?: number): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
+  async function memoryTask(link: MemoryLink, signal: AbortSignal, detailed: boolean, before?: number, proposalsBefore?: number, verify = false): Promise<(RouterTaskMemory & { proof?: MemoryTaskProof }) | null> {
+    const mismatch = () => {
+      if (verify) throw new RouterError(409, "原任务的中台、规则或执行事实与记录不匹配。");
+      return null;
+    };
     const hub = await loadSource();
-    if (memoryHubIdentity(hub) !== link.hubIdentity) return null;
+    if (memoryHubIdentity(hub) !== link.hubIdentity) return mismatch();
     const saved = await routerRecords(join(dataHome(), "router-requests"), link.requestId).request();
-    if (!saved?.rule || saved.target !== hub.url + "/" + hub.source.name) return null;
+    if (!saved?.rule || saved.target !== hub.url + "/" + hub.source.name) return mismatch();
     const found = await hubRequest<{ event: number; source: string } | undefined>(
       hub, "/v1/events?key=router-" + link.requestId, hub.source.key, signal,
     );
-    if (!found || found.source !== hub.source.name || !Number.isSafeInteger(found.event) || found.event < 1 ||
-        (link.eventId !== null && found.event !== link.eventId)) return null;
+    if (!found) return null;
+    if (found.source !== hub.source.name || !Number.isSafeInteger(found.event) || found.event < 1 ||
+        (link.eventId !== null && found.event !== link.eventId)) return mismatch();
     const outcome = await hubRequest<EventOutcome>(hub, "/v1/events/" + found.event, hub.source.key, signal);
-    if (outcome.event !== found.event) return null;
+    if (outcome.event !== found.event) return mismatch();
     const run = outcome.runs.find(({ rule }) => rule === saved.rule);
     if (!run) {
-      if (link.runId !== null || outcome.routed.length || outcome.paused.some((rule) => rule !== saved.rule)) return null;
+      if (link.runId !== null || outcome.routed.length || outcome.paused.some((rule) => rule !== saved.rule)) return mismatch();
       return { eventId: found.event, runId: null, status: outcome.paused.includes(saved.rule) ? "paused" : "unmatched", summary: "", approvals: [] };
     }
-    if (link.runId !== null && link.runId !== run.run) return null;
+    if (link.runId !== null && link.runId !== run.run) return mismatch();
     const anchorKey = "router-" + link.requestId;
     const params = new URLSearchParams({ anchor: String(found.event), anchorKey });
     if (detailed) params.set("reports", "1");
@@ -591,7 +620,7 @@ export function createRouter(options: {
       const current = await upstream.json() as ReturnType<typeof taskProjection>;
       const project = routerProjectOf(current.rule, [{ type: current.type, subject: current.subject }]);
       if (!project || current.source !== hub.source.name || current.root !== run.run || current.anchor !== found.event ||
-          current.key !== anchorKey || current.rule !== saved.rule || projectScopeOf(project, current.cwd) !== link.projectScope) return null;
+          current.key !== anchorKey || current.rule !== saved.rule || projectScopeOf(project, current.cwd) !== link.projectScope) return mismatch();
       const privateValues = await safeSecrets(hub);
       const clean = (value: string, max: number) => [...redactText(value, privateValues)].slice(0, max).join("");
       const { stage } = current;
@@ -689,15 +718,15 @@ export function createRouter(options: {
     }
   }
 
-  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string) =>
-    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan });
+  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string, proactive?: { version: string; directory?: string }) =>
+    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan, proactive });
 
   const memoryTarget = async () => memoryHubIdentity(await loadSource());
 
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;

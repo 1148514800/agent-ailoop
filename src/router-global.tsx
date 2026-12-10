@@ -9,6 +9,7 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
 }) {
   const [project, setProject] = useState("");
   const [state, setState] = useState("");
+  const [history, setHistory] = useState(false);
   const [search, setSearch] = useState("");
   const [before, setBefore] = useState<string | null>(null);
   const [page, setPage] = useState<GlobalTaskPage | null>(null);
@@ -20,7 +21,7 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
   }, []);
   useEffect(() => {
     const abort = new AbortController();
-    const params = new URLSearchParams({ project, state, search, ...(before && { before }), ...(scope && { scope }) });
+    const params = new URLSearchParams({ project, state, search, ...(history && { binding: "history" }), ...(before && { before }), ...(scope && { scope }) });
     const timer = window.setTimeout(() => {
       void api<GlobalTaskPage>("/router/conversations/global-tasks?" + params, { csrf, signal: abort.signal })
         .then((data) => { setPage(data); setError(""); }, (failure) => {
@@ -28,7 +29,7 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
         });
     }, 180);
     return () => { abort.abort(); clearTimeout(timer); };
-  }, [csrf, project, state, search, before, revision, scope, tick]);
+  }, [csrf, project, state, search, before, revision, scope, tick, history]);
 
   return <section className="conversation-panel" aria-label="全局任务工作台">
     <header><h1>全局任务</h1><button onClick={create}>新建全局会话</button></header>
@@ -41,6 +42,7 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
         <option value="running">执行中</option><option value="event">等待外部事件</option><option value="unverified">状态待核对</option>
         {Object.entries(taskLabels).map(([id, name]) => <option value={id} key={id}>{name}</option>)}
       </select></label>
+      <label>项目绑定 <select value={history ? "history" : "current"} onChange={(e) => { setHistory(e.target.value === "history"); setBefore(null); }}><option value="current">当前绑定</option><option value="history">历史绑定</option></select></label>
       <label>搜索 <input value={search} onChange={(e) => { setSearch(e.target.value); setBefore(null); }} placeholder="任务目标、结果或 T 编号" /></label>
     </div>
     {error && <p role="alert">{error}</p>}
@@ -55,7 +57,7 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
     </p>}
     <div className="global-task-list">
       {page?.items.map((task) => <article className="conversation-turn" key={task.id}>
-        <button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
+        <button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
         <p>{task.objective}</p>
         <small>{task.status === "unverified" ? "状态待核对 · 上次记录 " + new Date(task.updated).toLocaleString() : taskLabels[task.status]}
           {task.approvals > 0 && " · 等待审批 " + task.approvals}
