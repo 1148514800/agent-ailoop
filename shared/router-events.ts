@@ -1,4 +1,5 @@
 export type GithubCIEvent = {
+  branch?: string;
   id: string;
   type: "workflow_run.completed";
   repo: string;

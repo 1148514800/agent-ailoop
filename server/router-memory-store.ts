@@ -1,3 +1,5 @@
+import type { InboxItem } from "../shared/router-proactive.ts";
+import { proactiveSchema, proactiveStore } from "./router-proactive-store.ts";
 import { globalSchema, globalStore } from "./router-global-store.ts";
 import { randomUUID } from "node:crypto";
 import { lstatSync, openSync, closeSync } from "node:fs";
@@ -76,12 +78,13 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 7) return;
-      if (version === 6) { db.exec(reliabilitySchema); return; }
-      if (version === 5) { db.exec(factSchema + globalSchema + reliabilitySchema); return; }
-      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema); return; }
-      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema); return; }
-      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema); return; }
+      if (version === 8) return;
+      if (version === 7) { db.exec(proactiveSchema); return; }
+      if (version === 6) { db.exec(reliabilitySchema + proactiveSchema); return; }
+      if (version === 5) { db.exec(factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
+      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
+      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
+      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
       if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
@@ -119,7 +122,7 @@ export function openRouterMemory(home: string) {
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
       `);
-      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema);
+      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema);
     });
   } catch (error) {
     db.close();
@@ -129,6 +132,8 @@ export function openRouterMemory(home: string) {
   const events = eventStore(db, transaction);
   const facts = factStore(db, transaction);
   const global = globalStore(db, transaction);
+  const proactive = proactiveStore(db, transaction);
+  proactive.recover();
   const session = (id: string) => db.prepare("SELECT " + sessions + " FROM router_sessions WHERE id=?").get(id) as Session | undefined;
   const turn = (id: string) => db.prepare("SELECT " + turns + " FROM router_messages WHERE request_id=?").get(id) as StoredTurn | undefined;
   const task = (id: string) => db.prepare("SELECT " + taskColumns + " FROM router_tasks WHERE id=?").get(id) as StoredTask | undefined;
@@ -159,7 +164,7 @@ export function openRouterMemory(home: string) {
   }
   return {
     close: () => db.close(),
-    events, facts, global,
+    events, facts, global, proactive,
     session,
     turn,
     task,
@@ -168,6 +173,54 @@ export function openRouterMemory(home: string) {
     inFlight,
     actions(id: string) {
       return db.prepare("SELECT " + actionColumns + " FROM router_task_actions WHERE task_id=? ORDER BY sequence DESC LIMIT 12").all(id) as StoredAction[];
+    },
+    proactiveSessions() {
+      return (db.prepare(`SELECT s.id,s.title,g.scope FROM router_sessions s JOIN router_global_sessions g ON g.session=s.id
+        WHERE s.archived IS NULL ORDER BY s.updated DESC LIMIT 50`).all() as { id: string; title: string; scope: string }[])
+        .map(({ scope, ...row }) => ({ ...row, projects: JSON.parse(scope) as string[] }));
+    },
+    inbox(hub: string | null) {
+      const taskHref = "'#router?conversation='||t.session_id||'&task='||m.request_id";
+      const pending = db.prepare(`
+        SELECT id,kind AS "group",title,href FROM (
+          SELECT 'sub:'||p.task||':'||p.run||':'||p.position AS id,'confirm' AS kind,
+            '订阅提议 · T'||m.sequence AS title,${taskHref} AS href,m.created AS at
+          FROM router_subscription_proposals p JOIN router_tasks t ON t.id=p.task JOIN router_messages m ON t.origin=m.request_id
+          JOIN router_sessions s ON s.id=t.session_id
+          WHERE p.status='pending' AND p.expires>? AND s.archived IS NULL AND s.policy_revision=p.revision AND EXISTS
+            (SELECT 1 FROM router_active_proposal_sources r WHERE r.repo=json_extract(p.request,'$.repo')
+              AND r.revision=p.source_revision AND (r.project IS NULL OR r.project=s.project_id))
+          UNION ALL
+          SELECT 'global:'||g.id,CASE WHEN g.status='proposed' THEN 'confirm' WHEN g.status='blocked' THEN 'exception' ELSE 'unknown' END,
+            '全局协调 · '||json_extract(g.data,'$.project'),'#router?conversation='||g.session,m.created
+          FROM router_global_operations g JOIN router_messages m ON m.request_id=g.turn
+          LEFT JOIN router_messages issued ON issued.request_id=g.id
+          WHERE g.status IN ('proposed','blocked') OR issued.status IN ('unknown','checking')
+          UNION ALL
+          SELECT 'control:'||a.request_id,CASE a.status WHEN 'confirm' THEN 'confirm' WHEN 'blocked' THEN 'exception' ELSE 'unknown' END,
+            '任务控制 · T'||m.sequence,${taskHref},m.created
+          FROM router_task_actions a JOIN router_tasks t ON t.id=a.task_id JOIN router_messages m ON t.origin=m.request_id
+          WHERE a.status IN ('confirm','blocked','unknown','posting')
+          UNION ALL
+          SELECT 'event:'||e.id||':'||t.id,'confirm','事件关联 · T'||m.sequence,${taskHref},e.received
+          FROM router_events e JOIN json_each(e.candidate_revisions) c JOIN router_tasks t ON t.id=c.key
+          JOIN router_messages m ON t.origin=m.request_id JOIN router_sessions s ON s.id=t.session_id
+          WHERE e.status='confirm' AND s.archived IS NULL AND s.policy_revision=c.value AND EXISTS
+            (SELECT 1 FROM router_active_proposal_sources r WHERE r.repo=e.repo AND r.revision=e.source_revision
+              AND (r.project IS NULL OR r.project=s.project_id))
+          UNION ALL
+          SELECT 'snapshot:'||t.id,CASE p.status WHEN 'unknown' THEN 'unknown' ELSE 'exception' END,
+            '任务状态 · T'||m.sequence,${taskHref},p.updated
+          FROM router_task_snapshot p JOIN router_tasks t ON t.id=p.task JOIN router_messages m ON t.origin=m.request_id
+          WHERE m.hub_identity=? AND p.status IN ('failed','review','unknown') AND NOT EXISTS
+            (SELECT 1 FROM router_task_refresh q WHERE q.task=t.id)
+        ) ORDER BY at DESC LIMIT 100`).all(Date.now(), hub) as InboxItem[];
+      return [...pending, ...proactive.recent().flatMap((row): InboxItem[] => {
+        const group = row.status === "proposed" ? "confirm" : row.status === "unknown" ? "unknown" :
+          ["blocked", "failed", "review"].includes(row.status) ? "exception" :
+          ["notified", "done"].includes(row.status) ? "notification" : undefined;
+        return group ? [{ id: row.id, group, title: row.objective || row.reason, href: "#router?global=proactive" }] : [];
+      })];
     },
     pending() {
       return db.prepare(`SELECT ${actionColumns} FROM router_task_actions AS a WHERE status IN ('queued','posting','unknown')

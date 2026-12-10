@@ -176,7 +176,13 @@ test("exact global commands query three projects without calling the model or Hu
   for (const project of projects) register(db, db.create(project, scope, project).id, 1, project + " target");
   const session = db.create(null, null, null, projects);
   db.close();
-  const memory = createRouterMemory({ home: dir, router: {} as RouterHandler, config: async () => { throw Error("unexpected model"); },
+  const memory = createRouterMemory({ home: dir, router: {
+    projects: async (_signal: AbortSignal, inventoryOnly: boolean) => {
+      assert.ok(inventoryOnly, "a direct query uses only the local catalog");
+      return { projects: projects.map((id) => ({ id, name: id, rule: id, scope })) };
+    },
+    memoryProject: async (id: string) => id,
+  } as unknown as RouterHandler, config: async () => { throw Error("unexpected model"); },
     loadHub: async () => { throw Error("offline"); }, modelKeys: async () => [] });
   try {
     const result = await memory.route("POST", new URL("http://localhost/api/router/conversations/" + session.id + "/messages"),

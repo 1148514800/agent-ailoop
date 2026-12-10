@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export async function fixture(home, { taskControls = false } = {}) {
+export async function fixture(home, { taskControls = false, proactiveCodex = false } = {}) {
   const original = resolve(process.env.AUTOLOOP_SOURCE ?? join(import.meta.dirname, "../agent-autoloop"));
   const rulesFile = join(home, "rules.json");
   const secondProject = join(home, "game-box");
@@ -17,6 +17,7 @@ export async function fixture(home, { taskControls = false } = {}) {
     timezone: "Asia/Shanghai",
     sources: { local: { name: "本地事件" } },
     agents: {
+      ...(proactiveCodex && { "codex-proactive": { name: "Codex 主动只读", use: "codex-proactive", worker: "studio-mac", access: "read", timeout: 2 } }),
       codex: { name: "Codex", use: "codex", worker: "studio-mac" },
       "router-codex": { name: "项目 Codex", use: "codex", worker: "router-worker" },
       dsh: { name: "测试 DeepSeek Harness", use: "dsh", worker: "studio-mac" },

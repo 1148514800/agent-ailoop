@@ -54,6 +54,7 @@ export type ExecutionPlan = {
   id: string; name: string; agentId: string; model: string; effort: string; tasks: TaskType[];
   complexity: TaskRequirements["complexity"] | "any"; projects: string[]; enabled: boolean; priority: number;
   capabilities: ToolCapability[];
+  proactiveOnly?: boolean;
   provider?: DshProvider;
 };
 

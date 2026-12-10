@@ -74,11 +74,18 @@ export function planRule(entry: Entry, rules: Rules, project: string) {
   return expected;
 }
 
+export function isProactiveAgent(agent: Rules["agents"][string] | undefined, hub: Hub) {
+  return process.platform === "darwin" && !!agent && agent.use === "codex-proactive" && agent.access === "read" &&
+    !!hub.localWorker && agent.worker === hub.localWorker && !agent.program && !agent.command &&
+    Number.isInteger(agent.timeout) && agent.timeout! > 0 && agent.timeout! <= 15;
+}
+
 export function matchingPlans(entries: Entry[], rules: Rules, project: string) {
   return entries.flatMap((entry) => {
     if (!entry.plan.enabled || !entry.plan.projects.includes(project)) return [];
     const rule = planRule(entry, rules, project);
-    const plan = { ...entry.plan, capabilities: entry.verified?.[project] ?? [] };
+    const plan = { ...entry.plan, capabilities: entry.verified?.[project] ?? [],
+      ...(rules.agents[entry.plan.agentId]?.use === "codex-proactive" && { proactiveOnly: true }) };
     return rule ? [{ plan, rule }] : [];
   });
 }
@@ -94,7 +101,7 @@ export function choosePlan<T extends { plan: ExecutionPlan }>(entries: readonly 
   }
   if (choice === "auto") {
     const score = (plan: ExecutionPlan) => (plan.complexity === requirements.complexity ? 2 : plan.complexity === "any" ? 1 : 0);
-    const found = entries.filter(({ plan }) => satisfiesTools(plan) && plan.tasks.includes(requirements.type))
+    const found = entries.filter(({ plan }) => !plan.proactiveOnly && satisfiesTools(plan) && plan.tasks.includes(requirements.type))
       .sort((a, b) => score(b.plan) - score(a.plan) || b.plan.priority - a.plan.priority || a.plan.id.localeCompare(b.plan.id))[0];
     if (found) return found;
   }
@@ -138,13 +145,14 @@ export function planManagement(deps: {
         throw new RouterError(400, "方案包含本机凭据。");
       }
       const agent = Object.hasOwn(rules.agents, agentId) && rules.agents[agentId];
-      if (!agent || !LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) ||
+      if (!agent || !(LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) || isProactiveAgent(agent, hub)) ||
           (agent.use !== "dsh" && provider !== undefined) ||
           (agent.use === "dsh" && provider === undefined && (model || effort)) ||
           (agent.use !== "dsh" && effort && !(agent.use === "codex" ? CODEX_EFFORTS.includes(effort as typeof CODEX_EFFORTS[number])
             : ["low", "medium", "high", "xhigh", "max"].includes(effort)))) {
         throw new RouterError(400, "Agent 不支持所选模型或推理配置。");
       }
+      if (agent.use === "codex-proactive" && effort) throw new RouterError(400, "主动只读助手使用模型默认的思考强度。");
       if (agent.use === "antigravity") {
         if (agent.worker !== hub.localWorker || agent.access !== "full") {
           throw new RouterError(409, "Antigravity 方案需绑定已明确授权完全访问的本机 Worker。");

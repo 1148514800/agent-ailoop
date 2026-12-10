@@ -50,11 +50,15 @@ export function createTaskControl(options: {
   let active: Promise<void> | undefined;
   const stop = new AbortController();
 
-  async function state(record: MemorySession, target: StoredTask, signal: AbortSignal, detailed: boolean, proposalsBefore?: number) {
+  async function state(record: MemorySession, target: StoredTask, signal: AbortSignal, detailed: boolean, proposalsBefore?: number, verify = false) {
     const store = options.database();
     const origin = store.turn(target.origin)!;
     const link = memoryLink(record, origin);
-    const snapshot = link && await options.router.memoryTask(link, signal, detailed, undefined, proposalsBefore).catch(() => null);
+    if (!link && verify) throw new RouterError(409, "原任务缺少可核对的中台绑定。");
+    const snapshot = link && await options.router.memoryTask(link, signal, detailed, undefined, proposalsBefore, verify).catch((error) => {
+      if (verify && error instanceof RouterError && error.status === 409) throw error;
+      return null;
+    });
     return { link, snapshot, origin };
   }
 
@@ -172,8 +176,8 @@ export function createTaskControl(options: {
       if (record.policy !== "smart" || record.archived !== null) throw new RouterError(403, "会话须启用智能执行。");
       if (await options.clean(instruction) !== instruction) throw new RouterError(400, "操作文本包含可能的凭据。");
       await options.project(record);
-      const { snapshot } = await state(record, target, signal, false);
-      if (!snapshot?.proof) throw new RouterError(409, "暂时无法核对原任务。");
+      const { snapshot } = await state(record, target, signal, false, undefined, true);
+      if (!snapshot?.proof) throw new RouterError(503, "暂时无法核对原任务，待中台恢复后继续核对。");
       const access = accessFor(record, target, snapshot, db.actions(id));
       if (kind === "follow_up" ? !access.canFollowUp : kind === "resume_task" ? !access.canResume :
           kind === "restart_task" ? !access.canRestart : !access.canStop) {

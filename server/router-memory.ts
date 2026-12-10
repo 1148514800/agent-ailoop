@@ -1,3 +1,4 @@
+import { createProactive, proactivePlan } from "./router-proactive.ts";
 import { classifyGlobal, globalRecall, planData, recallRows, selectGlobalPlan, statusLine, taskPage, taskView, visibleOperation } from "./router-global.ts";
 import { memoryDates } from "./router-memory-search.ts";
 import type { Grant, MemorySource } from "./router-global-store.ts";
@@ -26,7 +27,7 @@ import { validProject } from "./router-rule-config.ts";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX = Number.MAX_SAFE_INTEGER;
-type Prepared = { execution: ExecuteDecision; executionProfile?: string; proposal?: string; policyRevision?: number; planProof?: string };
+type Prepared = { execution: ExecuteDecision; executionProfile?: string; proposal?: string; policyRevision?: number; planProof?: string; configuration?: string };
 const requestId = (value: unknown) => {
   if (typeof value !== "string" || !UUID.test(value)) throw new RouterError(400, "请求编号无效。");
   return value;
@@ -74,14 +75,17 @@ export function createRouterMemory(options: {
     }
     return { projectId: record.projectId, projectScope: record.projectScope };
   };
+  let proactiveTick: Promise<void> | undefined;
   const control = createTaskControl({ database: db, router: options.router, project,
     clean: async (value) => cleanMemory(value, await secrets()), beforePoll: async (signal) => {
       facts.current();
+      proactiveTick ??= proactive.tick(signal).catch(() => {}).finally(() => { proactiveTick = undefined; });
       await Promise.allSettled([events.advance(signal), ...db().global.pending().map((id) => globalOperation(id, signal))]);
     },
     permits: (request) => events.permits(request) });
   const events = createRouterEvents({ db, control, project, config: options.config,
     routes, model: options.eventModel, secrets });
+  const proactive = createProactive({ db, router: options.router, events, secrets, config: options.config, hub: facts.current });
   const task = (record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal, detailed: boolean, before?: number) => {
     const link = memoryLink(record, row);
     return link ? options.router.memoryTask(link, signal, detailed, before).catch(() => null) : Promise.resolve(null);
@@ -132,7 +136,7 @@ export function createRouterMemory(options: {
       try {
         const authorize = async () => {
           const coordinated = database.global.get(row.requestId);
-          if (coordinated && !database.global.authorized(coordinated)) {
+          if (coordinated && (!database.global.authorized(coordinated) || !proactive.permits(row.requestId))) {
             throw new RouterError(403, "全局会话执行授权已变更。");
           }
           const live = database.session(record.id);
@@ -151,10 +155,12 @@ export function createRouterMemory(options: {
               throw new RouterError(403, "会话执行授权已变更，请重新发起任务。");
             }
             const coordinated = database.global.get(row.requestId);
-            if (coordinated && !database.global.authorized(coordinated)) throw new RouterError(403, "全局会话执行授权已变更。");
+            if (coordinated && (!database.global.authorized(coordinated) || !proactive.permits(row.requestId))) throw new RouterError(403, "全局会话执行授权已变更。");
             if (!database.startDispatch(row.requestId, prepared.policyRevision)) throw new DispatchUnknown();
             posted = true;
-          }, prepared.planProof,
+          }, prepared.planProof, prepared.configuration ? {
+            version: prepared.configuration, directory: database.proactive.activity(row.requestId)?.automatic === 1 ? record.directoryIdentity! : undefined,
+          } : undefined,
         );
         if (result.action !== "execute") throw new Error("Unexpected Router decision");
         accepted = true;
@@ -322,6 +328,15 @@ export function createRouterMemory(options: {
     return value as string[];
   }
 
+  const readBindings = async (items: Pick<RouterProject, "id" | "scope" | "error">[]) => {
+    const verified = await Promise.all(items.map(async ({ id, scope: bound, error }) => {
+      if (!bound || error) return null;
+      const identity = await options.router.memoryProject(id, bound).catch(() => null);
+      return identity ? { id, scope: bound, identity } : null;
+    }));
+    return verified.filter((item): item is Grant => !!item).sort((a, b) => a.id.localeCompare(b.id));
+  };
+
   async function globalMessage(record: MemorySession, row: StoredTurn, projects: string[], signal: AbortSignal, privateValues: string[]) {
     const database = db();
     const identity = facts.current();
@@ -336,8 +351,12 @@ export function createRouterMemory(options: {
     };
     checkScope();
     const scope = database.global.scope(record.id)!;
+    const catalog = projects.length ? (await options.router.projects(signal, true).catch(() => ({ projects: [] }))).projects
+      .filter(({ id }) => projects.includes(id)) : [];
+    checkScope();
+    const bindings = await readBindings(catalog);
     const query = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) =>
-      taskPage(database, { projects, identity, before: MAX, limit: 12, ...filters }, privateValues);
+      taskPage(database, { projects: bindings.map(({ id }) => id), bindings, identity, before: MAX, limit: 12, ...filters }, privateValues);
     const list = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) => {
       const { stats, items, next } = query(filters);
       const heading = `共 ${stats.total} 项 Task，本次显示 ${items.length} 项。${next ? "还有更多记录，可在此会话的全局任务中筛选并翻页。" : ""}`;
@@ -384,9 +403,9 @@ export function createRouterMemory(options: {
     const runs = mentionedRuns(row.content);
     if (exact) {
       const ref = exact[2].toUpperCase();
-      const found = ref.startsWith("T") ? database.global.explicit(Number(ref.slice(1)), projects) :
+      const found = ref.startsWith("T") ? database.global.explicit(Number(ref.slice(1)), projects, bindings) :
         (() => {
-          const entries = database.global.run(Number(ref.replace(/^RUN\s*#?\s*/, "")), projects, identity);
+          const entries = database.global.run(Number(ref.replace(/^RUN\s*#?\s*/, "")), projects, identity, bindings);
           return entries.length === 1 ? entries[0] : undefined;
         })();
       if (!found) return finish("当前项目范围内没有可核对的该任务。请使用任务卡片的 T 编号。");
@@ -407,9 +426,6 @@ export function createRouterMemory(options: {
       database.global.propose(record.id, row.requestId, row.lease, record.policyRevision, [{ ...operation, hubIdentity }]);
       return renderTurn(database.turn(row.requestId)!);
     }
-    const catalog = projects.length ? (await options.router.projects(signal).catch(() => ({ projects: [] }))).projects
-      .filter(({ id }) => projects.includes(id)) : [];
-    checkScope();
     const projectQuery = /^(?:查询|查看)\s*(.+?)\s*项目(?:的)?任务[。？?]?$/u.exec(row.content);
     if (projectQuery) {
       const asked = projectQuery[1].trim().toLowerCase();
@@ -422,15 +438,6 @@ export function createRouterMemory(options: {
     const config = await options.config();
     privateValues.push(config.key, ...eventKeys());
     if (cleanMemory(row.content, privateValues) !== row.content) throw new RouterError(400, "消息包含本机凭据。");
-    const readBindings = async (items: Pick<RouterProject, "id" | "scope" | "error">[]) => {
-      const verified = await Promise.all(items.map(async ({ id, scope: bound, error }) => {
-        if (!bound || error) return null;
-        const identity = await options.router.memoryProject(id, bound).catch(() => null);
-        return identity ? { id, scope: bound, identity } : null;
-      }));
-      return verified.filter((item): item is Grant => !!item).sort((a, b) => a.id.localeCompare(b.id));
-    };
-    const bindings = await readBindings(catalog);
     privateValues.push(...await secrets());
     if (cleanMemory(row.content, privateValues) !== row.content) throw new RouterError(400, "消息包含本机凭据。");
     const bindingProof = JSON.stringify(bindings);
@@ -491,7 +498,7 @@ export function createRouterMemory(options: {
     if (decision.action === "query") {
       const currentIdentity = facts.current();
       const chosen = context.tasks.filter(({ ref }) => decision.task_refs.includes(ref))
-        .map(({ ref }) => database.global.explicit(Number(ref.slice(1)), visible.map(({ id }) => id)))
+        .map(({ ref }) => database.global.explicit(Number(ref.slice(1)), visible.map(({ id }) => id), bindings))
         .filter((item) => item && bindings.some(({ id, scope, identity }) => item.project === id && item.scope === scope && item.directoryIdentity === identity));
       remember(availableSources);
       return finish(chosen.length ? chosen.map((item) => statusLine(taskView(item!, currentIdentity, privateValues, false))).join("\n\n") :
@@ -508,7 +515,7 @@ export function createRouterMemory(options: {
       if (!selected) throw new RouterError(403, "协调目标超出会话授权范围。");
       if (target && ((!explicit.length && !runs.length && recall.rows.filter(({ project }) => project === target.project).length > 1) ||
           ((explicit.length > 0 || runs.length > 0) && !explicit.includes(target.sequence) &&
-            !runs.some((run) => database.global.run(run, projects, identity).some(({ id }) => id === target.id))))) {
+            !runs.some((run) => database.global.run(run, projects, identity, bindings).some(({ id }) => id === target.id))))) {
         throw new RouterError(409, "有多个任务可能符合，请给出原任务的 T 编号。");
       }
       const operation = planData(input, selected, target, target ? database.session(target.session)?.policyRevision : undefined);
@@ -531,10 +538,7 @@ export function createRouterMemory(options: {
     if (coordinating.has(id) || signal.aborted) return;
     coordinating.add(id);
     try { await processGlobalOperation(id, signal); }
-    finally {
-      db().global.defer(id);
-      coordinating.delete(id);
-    }
+    finally { coordinating.delete(id); }
   }
 
   async function processGlobalOperation(id: string, signal: AbortSignal) {
@@ -551,12 +555,13 @@ export function createRouterMemory(options: {
     }
     if (origin && ["checking", "unknown", "done"].includes(origin.status)) {
       await settle(session(origin.sessionId), origin, signal);
+      database.global.defer(id);
       return;
     }
     if (origin && origin.status !== "ready") return;
     try {
       const binding = database.global.authorized(op);
-      if (!binding) throw new RouterError(403, "会话或原任务的授权已变更。");
+      if (!binding || !proactive.permits(id)) throw new RouterError(403, "会话或原任务的授权已变更。");
       if (await options.router.memoryProject(binding.id, binding.scope) !== binding.identity) {
         throw new RouterError(409, "项目目录身份已更改。");
       }
@@ -573,13 +578,15 @@ export function createRouterMemory(options: {
       }
       const candidate = (await options.router.projects(signal)).projects.find((item) => item.id === binding.id && item.scope === binding.scope);
       if (candidate?.error) throw new RouterError(503, "暂时无法核对执行方案，稍后自动继续。");
-      if (!candidate || selectGlobalPlan(candidate, input.requirements).planProof !== op.data.planProof) {
+      const activity = database.proactive.activity(id);
+      const currentPlan = candidate && (activity ? proactivePlan(candidate, op.data.profile!) : selectGlobalPlan(candidate, input.requirements));
+      if (!currentPlan || currentPlan.planProof !== op.data.planProof) {
         throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
       }
       const execution: ExecuteDecision = { action: "execute", answer: "", needs_plan: input.needs_plan, requirements: input.requirements };
       signal.throwIfAborted();
       const owner = origin ? origin.sessionId : database.global.newOrigin(op, binding,
-        JSON.stringify({ execution, executionProfile: op.data.profile, policyRevision: 0, planProof: op.data.planProof }), confirmedHub);
+        JSON.stringify({ execution, executionProfile: op.data.profile, policyRevision: 0, planProof: op.data.planProof, configuration: op.data.configuration }), confirmedHub);
       if (owner) await settle(session(owner), database.turn(id)!, signal, true);
     } catch (error) {
       if (!signal.aborted && error instanceof RouterError && error.status < 500 && error.status !== 408) {
@@ -594,6 +601,49 @@ export function createRouterMemory(options: {
     const parts = url.pathname.slice("/api/router/conversations".length).split("/").filter(Boolean);
     const pageSize = 30;
     const cursor = url.searchParams.get("before");
+    if (parts[0] === "proactive") {
+      const database = db();
+      const store = database.proactive;
+      if (parts.length === 1 && method === "GET") {
+        const settings = store.settings();
+        const policies = store.policies().map(({ pin, since: _since, ...view }) => ({ ...view, access: pin.access, planName: pin.name }));
+        return redactData({ enabled: !!settings.enabled, parallel: settings.parallel, policies,
+          activity: store.recent(), sessions: database.proactiveSessions() }, await secrets());
+      }
+      if (parts.length === 2 && parts[1] === "settings" && method === "POST") {
+        requireFields(body, "enabled", "parallel");
+        if (typeof body.enabled !== "boolean" || !Number.isInteger(body.parallel) || Number(body.parallel) < 1 || Number(body.parallel) > 8) {
+          throw new RouterError(400, "主动工作并发上限应为 1 到 8。");
+        }
+        store.master(body.enabled, Number(body.parallel));
+        control.start();
+        return { ok: true };
+      }
+      if (parts.length === 2 && parts[1] === "policy" && method === "POST") {
+        const saved = await proactive.save(body, signal, body.id === undefined ? undefined : requestId(body.id));
+        control.start();
+        facts.start();
+        return saved;
+      }
+      if (parts.length === 3 && parts[1] === "policy" && method === "POST") {
+        requireFields(body, "status", "revision");
+        if ((body.status !== "active" && body.status !== "paused" && body.status !== "revoked") ||
+            !store.setStatus(requestId(parts[2]), Number(body.revision), body.status)) throw new RouterError(409, "策略状态已变更。");
+        control.start();
+        return { ok: true };
+      }
+      if (parts.length === 3 && parts[1] === "activity" && method === "POST") {
+        requireFields(body, "approved");
+        if (typeof body.approved !== "boolean") throw new RouterError(400, "请选择确认或拒绝。");
+        const result = await proactive.confirm(requestId(parts[2]), body.approved);
+        control.start();
+        return result;
+      }
+      throw new RouterError(404, "主动工作操作无效。");
+    }
+    if (parts.length === 1 && parts[0] === "inbox" && method === "GET") {
+      return redactData(db().inbox(facts.current()), await secrets());
+    }
     if (parts.length === 1 && parts[0] === "global-tasks" && method === "GET") {
       const state = url.searchParams.get("state") ?? "";
       const project = url.searchParams.get("project") ?? "";
@@ -613,7 +663,10 @@ export function createRouterMemory(options: {
       }
       facts.start();
       control.start();
-      return taskPage(db(), { projects, project: project || undefined, identity: facts.current(), state, before, updatedBefore, limit: 20,
+      const catalog = (await options.router.projects(signal, true)).projects.filter(({ id }) => !projects || projects.includes(id));
+      const bindings = await readBindings(catalog);
+      const history = url.searchParams.get("binding") === "history";
+      return taskPage(db(), { projects: history ? projects : bindings.map(({ id }) => id), bindings, history, project: project || undefined, identity: facts.current(), state, before, updatedBefore, limit: 20,
         search: (url.searchParams.get("search") ?? "").slice(0, 100) }, privateValues);
     }
     if (!parts.length && method === "GET") {
@@ -776,6 +829,7 @@ export function createRouterMemory(options: {
     },
     async close() {
       await Promise.all([facts.close(), control.close()]);
+      await proactiveTick;
       closing = true;
       await Promise.allSettled(active);
       store?.close();

@@ -222,7 +222,7 @@ export function PlanDialog({ projects, act, close, changed }: {
         {agent?.use === "antigravity" && <AntigravityFields key={agent.id + ":" + editing}
           plan={plan?.agentId === agentId ? plan : undefined} catalog={data.antigravityCatalogs?.[agent.id]} busy={busy} />}
         {agent && agent.use !== "dsh" && agent.use !== "antigravity" && <div key={agent.id}>
-          <ModelPicker initial={plan?.agentId === agentId ? plan.model : ""} models={agent.use === "codex" ? catalog : []}
+          <ModelPicker initial={plan?.agentId === agentId ? plan.model : ""} models={agent.use === "codex" || agent.use === "codex-proactive" ? catalog : []}
             defaultLabel={agent.use === "codex" ? undefined : "继承 Claude Code 默认"} disabled={busy} />
           <label className="field">思考强度<select name="effort" defaultValue={plan?.agentId === agentId ? plan.effort : ""} disabled={busy}>
             <option value="">继承 CLI 默认</option>
