@@ -345,7 +345,8 @@ test("additive v7 migration preserves task and session IDs and keeps proactive w
   db.close();
   const path = join(home, "router-memory", "router-memory.sqlite");
   const previous = new DatabaseSync(path);
-  previous.exec(`ALTER TABLE router_events DROP COLUMN proactive_claim;
+  previous.exec(`DROP INDEX router_watchdog_conflicts;
+    ALTER TABLE router_events DROP COLUMN proactive_claim;
     ALTER TABLE router_subscriptions DROP COLUMN conflict_event;
     ALTER TABLE router_task_actions DROP COLUMN preflight;
     ALTER TABLE router_task_actions DROP COLUMN retry_count;
@@ -405,7 +406,7 @@ test("v8 upgrade restores notice-only history, preserves unknown claims and leav
   const previous = new DatabaseSync(path);
   previous.exec(`UPDATE router_events SET allow_history=0,reason='已交由主动工作策略处理。';
     UPDATE router_proactive_activity SET trigger='github:'||event_id;
-    DROP INDEX router_proactive_event; DROP INDEX router_proactive_pending_policy;
+    DROP INDEX router_proactive_event; DROP INDEX router_proactive_pending_policy; DROP INDEX router_watchdog_conflicts;
     ALTER TABLE router_events DROP COLUMN proactive_claim;
     ALTER TABLE router_subscriptions DROP COLUMN conflict_event;
     ALTER TABLE router_proactive_activity DROP COLUMN event_id;

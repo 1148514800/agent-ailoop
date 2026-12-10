@@ -75,12 +75,15 @@ export function createRouterMemory(options: {
     }
     return { projectId: record.projectId, projectScope: record.projectScope };
   };
+  let coordinatorAt: number | null = null;
+  let proactiveAt: number | null = null;
   let proactiveTick: Promise<void> | undefined;
   const control = createTaskControl({ database: db, router: options.router, project,
     clean: async (value) => cleanMemory(value, await secrets()), beforePoll: async (signal) => {
       facts.current();
-      proactiveTick ??= proactive.tick(signal).catch(() => {}).finally(() => { proactiveTick = undefined; });
+      proactiveTick ??= proactive.tick(signal).then(() => { proactiveAt = Date.now(); }).catch(() => {}).finally(() => { proactiveTick = undefined; });
       await Promise.allSettled([events.advance(signal), ...db().global.pending().map((id) => globalOperation(id, signal))]);
+      coordinatorAt = Date.now();
     },
     permits: (request) => events.permits(request) });
   const events = createRouterEvents({ db, control, project, config: options.config,
@@ -823,6 +826,37 @@ export function createRouterMemory(options: {
 
   return {
     eventKeys, secrets,
+    supervision() {
+      const database = db();
+      return { ...database.supervision(), at: Date.now(), database: true,
+        coordinator: coordinatorAt, proactive: proactiveAt, facts: facts.supervision() };
+    },
+    async reviewForSupervision(id: string, signal: AbortSignal, unknownOnly = false) {
+      const database = db();
+      const action = database.action(id);
+      if (action && (["posting","unknown"].includes(action.status) || !unknownOnly && action.status === "queued")) {
+        const target = database.task(action.taskId);
+        if (target) return (await control.review(session(target.sessionId), id, undefined, signal)).status;
+      }
+      const origin = database.turn(id);
+      if (origin && ["checking","unknown"].includes(origin.status)) {
+        return (await settle(session(origin.sessionId), origin, signal)).status;
+      }
+      if (unknownOnly) return "unchanged";
+      const coordination = database.global.get(id);
+      if (coordination?.status === "approved") {
+        await globalOperation(id, signal);
+        return database.turn(id)?.status ?? database.global.get(id)?.status ?? "unknown";
+      }
+      return "unchanged";
+    },
+    pauseForSupervision(generation: number) {
+      const settings = db().proactive.settings();
+      if (!settings.enabled) return "paused";
+      if (settings.generation !== generation) return "changed";
+      db().proactive.master(false, settings.parallel);
+      return "paused";
+    },
     receiveEvent: events.receive,
     eventSettings: events.settings,
     start() {

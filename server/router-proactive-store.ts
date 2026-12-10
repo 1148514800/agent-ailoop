@@ -227,6 +227,16 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
         FROM router_proactive_activity a WHERE status='new' ORDER BY position,created,id LIMIT 16`).all() as unknown as Activity[]);
     },
     change,
+    supervisionBudget(selected: Policy, now = Date.now()) {
+      const counted = consumed(selected, now);
+      const reserved = db.prepare(`SELECT
+        coalesce(sum(CASE WHEN a.model=1 AND a.status IN ('deciding','unknown') THEN 1 ELSE 0 END),0) AS unknownModels,
+        coalesce(sum(CASE WHEN a.automatic=1 AND (m.status IS NULL OR m.status IN ('ready','checking','unknown'))
+          AND op.status='approved' THEN 1 ELSE 0 END),0) AS unknownTasks
+        FROM router_proactive_activity a LEFT JOIN router_messages m ON m.request_id=a.id
+        LEFT JOIN router_global_operations op ON op.id=a.id WHERE a.policy=? AND a.created>=?`).get(selected.id, now - 172800000)!;
+      return { ...counted, unknownModels: Number(reserved.unknownModels), unknownTasks: Number(reserved.unknownTasks) };
+    },
     remaining(id: string, now = Date.now()) {
       const selected = policy(id);
       return selected ? Math.max(0, selected.models - consumed(selected, now).model) : 0;

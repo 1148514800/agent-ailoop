@@ -71,7 +71,7 @@ const routerMemory: ReturnType<typeof createRouterMemory> = createRouterMemory({
   config: routerSettings.config, modelKeys: () => localRouterKeys(root) });
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root), eventKeys: routerMemory.eventKeys });
 const server = createConsole({
-  loadHub, router, routerSettings, routerMemory, frontend: serve, feishuStatus: feishu.status,
+  loadHub, router, routerSettings, routerMemory, frontend: serve, feishuStatus: feishu.status, watchdogHome: dataHome(),
   instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,
 });
 server.on("error", (error: NodeJS.ErrnoException) => {

@@ -104,3 +104,11 @@ Windows 和 macOS 用户可双击仓库根目录的启动脚本。浏览器打�
 在「主动工作」活动记录里可以展开模型引用的历史来源，也可以进入认领同一事件的原订阅任务。「事件订阅」中若显示已有主动执行认领，可打开原操作查看报告，再决定是否在原任务中补充处理。等待恢复表示中台尚未完成提交前核对，结果待核对表示系统正在查询原操作的回执。
 
 [v0.8.1 验收与数据库回退](V0.8.1_REPORT.md)
+
+## 启动独立 Watchdog
+
+先正常启动 Hub 和 Console，再另开本机终端执行 `npm run watchdog`。在控制台侧栏选择「系统监督」。Console 离线时，可从另一个终端运行 `npm run watchdog -- status`，或用 `npm run watchdog -- incidents 'state=resolved&severity=warning'` 查异常。前台 Watchdog 可按 Ctrl+C 退出。
+
+Watchdog 默认监听 `127.0.0.1:4176`。可通过环境变量 `AUTOLOOP_WATCHDOG_PORT` 和 `AUTOLOOP_CONSOLE_PORT` 指定端口。Console 与 Watchdog 应使用相同的 `AGENT_AUTOLOOP_HOME` 和 Watchdog 端口。独立数据位于该目录的 `watchdog/`。
+
+[监督架构与有限干预授权](WATCHDOG_ARCHITECTURE.md)
