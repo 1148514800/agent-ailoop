@@ -322,10 +322,33 @@ try {
       headers: { "content-type": "application/json", "x-github-event": "workflow_run", "x-github-delivery": randomUUID(),
         "x-hub-signature-256": "sha256=" + createHmac("sha256", eventSecret).update(body).digest("hex") } });
   };
+  const scoped = await page.request.post(base + "/api/router/conversations", { headers, data: { globalProjects: ["game-box"] } });
+  assert.ok(scoped.ok(), await scoped.text());
+  const notificationScope = await scoped.json();
+  const proactiveRoot = base + "/api/router/conversations/proactive";
+  const notify = await page.request.post(proactiveRoot + "/policy", { headers, data: {
+    session: notificationScope.id, name: "先观察签名测试事件", goal: "验证精确订阅补匹配", project: "game-box",
+    mode: "notify", signal: "ci_failure", repo: "fixture/project", workflow: 23, branch: "",
+    interval: 60, timezone: "UTC", models: 0, tasks: 0, cooldown: 10, expires: Date.now() + 86_400_000,
+  } });
+  assert.ok(notify.ok(), await notify.text());
+  const notificationPolicy = await notify.json();
+  const enabled = await page.request.post(proactiveRoot + "/settings", { headers, data: { enabled: true, parallel: 2 } });
+  assert.ok(enabled.ok(), await enabled.text());
   assert.equal((await (await ciPost(99, 22)).json()).duplicate, false);
   assert.equal((await (await ciPost(100, 23)).json()).duplicate, false);
   assert.equal((await (await ciPost(100, 23)).json()).duplicate, true);
   assert.equal((await hub.claimRouter(true)).job, null);
+  await page.goto(base + "/#router?global=proactive");
+  await page.getByRole("region", { name: "主动工作", exact: true }).getByText(/Run #100/).waitFor();
+  assert.equal(calls.length, modelCount);
+  const revoked = await page.request.post(proactiveRoot + "/policy/" + notificationPolicy.id, {
+    headers, data: { status: "revoked", revision: 1 },
+  });
+  assert.ok(revoked.ok(), await revoked.text());
+  const paused = await page.request.post(proactiveRoot + "/settings", { headers, data: { enabled: false, parallel: 2 } });
+  assert.ok(paused.ok(), await paused.text());
+  await page.goto(original);
   await stop();
   await start(Number(new URL(base).port));
   await page.reload();

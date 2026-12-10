@@ -11,8 +11,8 @@ const signalNames: Record<ProactiveInput["signal"], string> = {
 };
 const modeNames = { notify: "仅通知", propose: "提议 · 需确认", auto: "自动派发 · 只读" };
 const states: Record<string, string> = {
-  active: "已启用", paused: "已暂停", revoked: "已撤销", new: "待处理", deciding: "正在分类", unknown: "结果待核对",
-  notified: "已通知", proposed: "待确认", rejected: "已拒绝", ignored: "已忽略", blocked: "未能派发", cancelled: "已撤回",
+  active: "已启用", paused: "已暂停", revoked: "已撤销", new: "已观察，待处理", deciding: "正在分类", unknown: "结果待核对",
+  superseded: "精确订阅已认领 · 主动操作已撤回", notified: "已通知", proposed: "待确认", rejected: "已拒绝", ignored: "已忽略", blocked: "未能派发", cancelled: "已撤回",
   queued: "排队中", accepted: "已接收", claimed: "执行中", approval: "等待审批", done: "已完成", failed: "执行失败", review: "需人工核对",
   continuing: "等待审批续办", retry: "等待重试", stopping: "正在停止", nothing: "无需处理", unmatched: "事件未匹配",
 };
@@ -150,7 +150,14 @@ export function ProactiveWork({ csrf, projects, open }: { csrf: string; projects
       {page.activity.length === 0 && <p>暂无主动活动。</p>}
       {page.activity.map((item) => <article key={item.id} className="conversation-turn">
         <h3>{signalNames[item.signal]} · {states[item.status] ?? item.status}</h3>
-        <p>{item.reason}</p>{item.objective && <p>{item.objective}</p>}
+        <p>{item.reason}</p>
+        {item.recovering === 1 && <p>临时故障，等待恢复</p>}
+        {item.exactSession && item.exactTask && <button onClick={() => open(item.exactSession!, item.exactTask)}>查看原订阅任务</button>}
+        {!!item.sources?.length && <details><summary>模型召回来源</summary><ul>
+          {item.sources.map((source, index) => <li key={index}>
+            <button onClick={() => open(source.session)}>{source.ref}</button>
+          </li>)}
+        </ul></details>}{item.objective && <p>{item.objective}</p>}
         <small>{new Date(item.created).toLocaleString()} · 模型 {item.model} 次 · 自动任务 {item.automatic} 个</small>
         {item.status === "proposed" && <div className="global-filters">
           <p>{(() => {

@@ -145,12 +145,12 @@ export function recallRows(store: Store, projects: string[], session: string, me
 }
 
 export function globalRecall(store: Store, projects: string[], session: string, message: string,
-  identity: string | null, knownProjects: RouterProject[], secrets: string[], bindings?: import("./router-global-store.ts").Grant[]) {
+  identity: string | null, knownProjects: RouterProject[], secrets: string[], bindings?: import("./router-global-store.ts").Grant[], relatedOnly = false) {
   const base = { projects, before: Number.MAX_SAFE_INTEGER, limit: 8, identity, autoRecall: true, bindings };
   const refs = mentionedTasks(message);
   const runs = mentionedRuns(message);
-  const matchesBinding = (row: RegistryRow) => !bindings || bindings.some((b) =>
-    row.project === b.id && row.scope === b.scope && row.directoryIdentity === b.identity);
+  const matchesBinding = (row: RegistryRow) => (!relatedOnly || store.session(row.session)?.archived === null) &&
+    (!bindings || bindings.some((b) => row.project === b.id && row.scope === b.scope && row.directoryIdentity === b.identity));
   const phrase = normalizedProject(message);
   const specific = knownProjects.filter((item) => [item.id, item.name].some((word) => {
     const name = normalizedProject(word);
@@ -159,8 +159,8 @@ export function globalRecall(store: Store, projects: string[], session: string, 
   const dates = memoryDates(message);
   const explicit = refs.map((ref) => store.global.explicit(ref, projects, bindings)).filter((row): row is RegistryRow => !!row && matchesBinding(row));
   const set = [...new Map([...explicit, ...runs.flatMap((run) => store.global.run(run, projects, identity, bindings)).filter(matchesBinding),
-    ...store.global.ranked(base, memoryTerms(message), specific.map(({ id }) => id), dates),
-    ...(!dates ? store.global.rows(base) : [])].map((row) => [row.id, row])).values()].slice(0, 8);
+    ...store.global.ranked(base, memoryTerms(message), specific.map(({ id }) => id), dates, relatedOnly),
+    ...(!dates && !relatedOnly ? store.global.rows(base) : [])].map((row) => [row.id, row])).values()].slice(0, 8);
   const history = store.global.recall(projects, session, memoryTerms(message), bindings, dates);
   return { rows: set, tasks: set.map((row) => taskView(row, identity, secrets, false)), history, specific };
 }

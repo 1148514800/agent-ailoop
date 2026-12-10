@@ -4,7 +4,7 @@ import type { RouterEventRecord, TaskSubscription } from "../shared/router-event
 import { api, messageOf } from "./data.ts";
 
 const states: Record<string, string> = {
-  active: "等待 CI 完成", consumed: "已消费", revoked: "已撤销", expired: "已过期", waiting: "等待交付",
+  conflict: "已有主动执行认领", active: "等待 CI 完成", consumed: "已消费", revoked: "已撤销", expired: "已过期", waiting: "等待交付",
   queued: "排队等待原任务", accepted: "中台已接收", posting: "正在提交", unknown: "等待核对回执",
   blocked: "交付受阻", discarded: "已撤回", ignored: "已过滤", confirm: "等待确认",
   notified: "仅通知", model_unknown: "模型结果未确认", model_error: "模型分类失败", unclassified: "等待分类",
@@ -97,6 +97,9 @@ export function TaskSubscriptions({ route, csrf, canSubscribe, rootRun, currentS
           {" · "}{event.modelCalled ? "已调用模型" : "无模型调用"} · {states[event.status] ?? event.status}</small>
         <p>{event.reason}{event.runId && <> · <a href={"#router/" + rootRun + "?details=" + event.runId}>Run #{event.runId}</a>
           {event.runId === currentStage && currentStatus && " · " + currentStatus}</>}</p>
+        {event.proactive && <a href={event.proactive.task
+          ? "#router?conversation=" + event.proactive.session + "&task=" + event.proactive.task
+          : "#router?global=proactive"}>{event.proactive.run ? "查看主动 Run #" + event.proactive.run : "核对主动操作"}</a>}
         {event.status === "confirm" && canSubscribe && <div className="conversation-control-buttons">
           <button type="button" disabled={busy} onClick={() => void submit({ event: event.id, approve: true })}>确认交付给本任务</button>
           <button type="button" disabled={busy} onClick={() => void submit({ event: event.id, approve: false })}>忽略事件</button>

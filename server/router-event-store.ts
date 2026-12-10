@@ -118,6 +118,12 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
     return subs.filter((sub) => ids.has(sub.id));
   };
   function assign(id: string, sub: Subscription) {
+    db.prepare(`UPDATE router_global_operations SET status='cancelled',reason='精确订阅已优先认领。' WHERE status='approved'
+      AND id IN (SELECT id FROM router_proactive_activity WHERE event_id=? AND trigger LIKE 'github:%')`).run(id);
+    db.prepare(`UPDATE router_messages SET status='cancelled' WHERE status='ready'
+      AND request_id IN (SELECT id FROM router_proactive_activity WHERE event_id=? AND trigger LIKE 'github:%')`).run(id);
+    db.prepare(`UPDATE router_proactive_activity SET status='superseded',reason='精确订阅已优先认领。'
+      WHERE event_id=? AND trigger LIKE 'github:%' AND status IN ('new','deciding','proposed','coordinated')`).run(id);
     db.prepare("UPDATE router_subscriptions SET status='consumed' WHERE id=? AND status='active'").run(sub.id);
     db.prepare(`UPDATE router_events SET task=?,subscription=?,action=?,status='waiting',allow_history=0,
       candidate_revisions=?,reason='订阅已命中，等待安全的交付时点。' WHERE id=?`)
@@ -129,7 +135,7 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
     const { workflow = null, run = null, attempt = null, historyHours = 0 } = selector;
     const now = Date.now();
     const existing = db.prepare(`SELECT id,repo,sha,expires,status,workflow,run,attempt,historyHours FROM router_subscriptions
-      WHERE task=? AND repo=? AND sha=? AND status IN ('active','consumed') AND expires>? AND revision=?
+      WHERE task=? AND repo=? AND sha=? AND status IN ('active','consumed','conflict') AND expires>? AND revision=?
         AND workflow IS ? AND run IS ? AND attempt IS ? AND (source_revision=? OR source_revision='')`)
       .get(task, repo, sha, now, revision, workflow, run, attempt, source);
     if (existing) return existing;
@@ -141,13 +147,17 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
       VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)`).run(id, task, repo, sha, expires, revision, workflow, run, attempt, historyHours, source);
     if (historyHours) {
       const since = now - historyHours * 3_600_000;
-      const historical = db.prepare(`SELECT id FROM router_events WHERE repo=? AND project=? AND source_revision=? AND allow_history=1
+      const historical = db.prepare(`SELECT id,proactive_claim FROM router_events WHERE repo=? AND project=? AND source_revision=? AND (allow_history=1 OR proactive_claim IS NOT NULL)
         AND received>=? AND task IS NULL AND action IS NULL AND model_called=0
         AND status IN ('ignored','unclassified')
         AND json_extract(event,'$.sha')=? AND json_extract(event,'$.occurred')>=?
         AND (? IS NULL OR json_extract(event,'$.workflow')=?) AND (? IS NULL OR json_extract(event,'$.run')=?)
         AND (? IS NULL OR json_extract(event,'$.attempt')=?)
         ORDER BY received,rowid LIMIT 1`).get(repo, project, source, since, sha, since, workflow, workflow, run, run, attempt, attempt);
+      if (historical?.proactive_claim) {
+        db.prepare("UPDATE router_subscriptions SET status='conflict',conflict_event=? WHERE id=?").run(historical.id, id);
+        return { id, repo, sha, expires, status: "conflict" };
+      }
       if (historical) {
         assign(String(historical.id), { id, task, repo, sha, expires, revision, status: "active" });
         update(String(historical.id), "waiting", "已补匹配早于订阅到达的事件。");
@@ -378,11 +388,20 @@ export function eventStore(db: DatabaseSync, transaction: <T>(work: () => T) => 
       const subscriptions = db.prepare(`SELECT id,repo,sha,expires,workflow,run,attempt,historyHours,
         CASE WHEN status='active' AND expires<=? THEN 'expired' ELSE status END AS status
         FROM router_subscriptions WHERE task=? ORDER BY rowid DESC LIMIT 30`).all(Date.now(), task) as TaskSubscription[];
-      const records = db.prepare(`SELECT ${columns} FROM router_events WHERE project=? ORDER BY received DESC,rowid DESC LIMIT 60`)
-        .all(project) as StoredEvent[];
-      const events = records.filter((row) => row.task === task || (!row.task && (row.path === "filter" || Object.hasOwn(revisionsOf(row), task))))
-        .slice(0, 20).map((row): RouterEventRecord => {
+      const records = db.prepare(`SELECT ${columns} FROM router_events WHERE project=? AND (id IN (SELECT conflict_event FROM router_subscriptions WHERE task=?)
+          OR task=? OR (task IS NULL AND (path='filter' OR EXISTS
+            (SELECT 1 FROM json_each(candidate_revisions) WHERE key=?))))
+        ORDER BY (id IN (SELECT conflict_event FROM router_subscriptions WHERE task=?)) DESC,received DESC,rowid DESC LIMIT 20`)
+        .all(project, task, task, task, task) as StoredEvent[];
+      const events = records.map((row): RouterEventRecord => {
           const action = row.action ? db.prepare("SELECT status,message,run_id FROM router_task_actions WHERE request_id=?").get(row.action) : undefined;
+          const claim = db.prepare(`SELECT op.origin_session AS session,t.id AS task,m.run_id AS run
+            FROM router_events e JOIN router_global_operations op ON op.id=e.proactive_claim
+            JOIN router_messages m ON m.request_id=op.id LEFT JOIN router_tasks t ON t.origin=m.request_id
+            WHERE e.id=? AND EXISTS (SELECT 1 FROM router_subscriptions WHERE task=? AND conflict_event=e.id)`)
+            .get(row.id, task) as { session: string; task: string | null; run: number | null } | undefined;
+          if (claim) return { ...packed(row), path: row.path, modelCalled: false, status: "conflict",
+            reason: "此事件已有主动执行认领，请核对原操作及结果。", runId: null, proactive: claim };
           return { ...packed(row), path: row.path, modelCalled: !!row.modelCalled,
             status: action ? String(action.status) : row.status === "confirm" && !own(task, revisionsOf(row)[task]) ? "discarded" : row.status,
             reason: action?.message ? String(action.message) : row.reason, runId: action ? action.run_id as number | null : null };

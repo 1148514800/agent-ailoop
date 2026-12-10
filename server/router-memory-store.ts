@@ -1,5 +1,5 @@
 import type { InboxItem } from "../shared/router-proactive.ts";
-import { proactiveSchema, proactiveStore } from "./router-proactive-store.ts";
+import { proactiveReliabilitySchema, proactiveSchema, proactiveStore } from "./router-proactive-store.ts";
 import { globalSchema, globalStore } from "./router-global-store.ts";
 import { randomUUID } from "node:crypto";
 import { lstatSync, openSync, closeSync } from "node:fs";
@@ -78,13 +78,14 @@ export function openRouterMemory(home: string) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 8) return;
-      if (version === 7) { db.exec(proactiveSchema); return; }
-      if (version === 6) { db.exec(reliabilitySchema + proactiveSchema); return; }
-      if (version === 5) { db.exec(factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
-      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
-      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
-      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema); return; }
+      if (version === 9) return;
+      if (version === 8) { db.exec(proactiveReliabilitySchema); return; }
+      if (version === 7) { db.exec(proactiveSchema + proactiveReliabilitySchema); return; }
+      if (version === 6) { db.exec(reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
+      if (version === 5) { db.exec(factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
+      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
+      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
+      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
       if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
@@ -122,7 +123,7 @@ export function openRouterMemory(home: string) {
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
       `);
-      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema);
+      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema);
     });
   } catch (error) {
     db.close();
@@ -229,7 +230,8 @@ export function openRouterMemory(home: string) {
         ORDER BY checked,sequence LIMIT 16`).all(Date.now()) as StoredAction[];
     },
     deferAction(request: string) {
-      db.prepare("UPDATE router_task_actions SET checked=? WHERE request_id=?").run(Date.now() + 5000, request);
+      db.prepare(`UPDATE router_task_actions SET checked=?+min(60000,2000*(1<<retry_count)),retry_count=min(5,retry_count+1)
+        WHERE request_id=? AND status IN ('queued','posting','unknown')`).run(Date.now(), request);
     },
     saveAction(id: string, request: string, kind: TaskActionKind, instruction: string, confirm: boolean, revision?: number) {
       return transaction(() => {
@@ -267,6 +269,10 @@ export function openRouterMemory(home: string) {
           .run(accept ? "queued" : "discarded", Number(accept), request);
         return action(request)!;
       });
+    },
+    pinAction(request: string, proof: string) {
+      return db.prepare(`UPDATE router_task_actions SET preflight=?
+        WHERE request_id=? AND status='queued' AND (preflight IS NULL OR preflight=?)`).run(proof, request, proof).changes === 1;
     },
     startAction(request: string) {
       return transaction(() => {
@@ -374,9 +380,19 @@ export function openRouterMemory(home: string) {
       return turn(request)!;
     },
     startDispatch(request: string, revision?: number) {
-      return db.prepare(`UPDATE router_messages SET status='checking' WHERE request_id=? AND status IN ('ready','blocked','cancelled')
-        AND (? IS NULL OR EXISTS (SELECT 1 FROM router_sessions WHERE id=router_messages.session_id AND policy='smart'
-          AND archived IS NULL AND policy_revision=?))`).run(request, revision ?? null, revision ?? null).changes === 1;
+      return transaction(() => {
+        const current = turn(request);
+        if (!current || !["ready", "blocked", "cancelled"].includes(current.status) ||
+            (revision !== undefined && !sessionCanAct(current.sessionId, revision))) return false;
+        if (!proactive.claim(request)) {
+          db.prepare(`UPDATE router_global_operations SET status='cancelled',reason='事件执行权或主动授权已变化。'
+            WHERE id=? AND status='approved'`).run(request);
+          db.prepare(`UPDATE router_messages SET status='cancelled' WHERE request_id=? AND status='ready'`).run(request);
+          return false;
+        }
+        db.prepare("UPDATE router_messages SET status='checking' WHERE request_id=?").run(request);
+        return true;
+      });
     },
     rejectDispatch(request: string, status: "blocked" | "cancelled", answer: string) {
       db.prepare(`UPDATE router_messages SET status=?,answer=? WHERE request_id=? AND status IN ('ready','checking','blocked','cancelled')`)

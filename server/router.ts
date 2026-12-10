@@ -13,6 +13,10 @@ export class RouterError extends Error {
   }
 }
 
+export class PreDispatchRetry extends RouterError {
+  constructor(message: string) { super(503, message); }
+}
+
 export type RouterModelConfig = { endpoint: URL; key: string; model: string };
 export type TaskQuery = { action: "query_task"; task_ref: string } | { action: "query_task"; task_refs: string[] };
 export type Coordination = { action: "follow_up" | "resume_task"; task_ref: string; instruction: string } |

@@ -3,6 +3,7 @@ import type { TaskRequirements } from "./router.ts";
 import type { TaskStatus } from "./router-progress.ts";
 
 export type GlobalScope = { projects: string[]; execution: string[] };
+export type MemorySource = { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" };
 export type GlobalOperationInput =
   | { kind: "execute"; project_ref: string; objective: string; needs_plan: boolean; requirements: TaskRequirements }
   | { kind: "resume_task" | "follow_up"; task_ref: string; instruction: string }
