@@ -233,7 +233,7 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
         CASE WHEN op.status IS NULL THEN a.status WHEN op.status<>'approved' THEN op.status
           WHEN m.status='done' THEN CASE WHEN q.task IS NULL THEN coalesce(p.status,'accepted') ELSE 'accepted' END WHEN m.status IN ('checking','unknown') THEN 'unknown'
           WHEN m.status IN ('cancelled','blocked') THEN m.status ELSE 'queued' END AS status,
-        coalesce(nullif(m.answer,''),CASE WHEN q.task IS NULL THEN nullif(json_extract(p.data,'$.summary'),'') END,nullif(op.reason,''),a.reason) AS reason
+        coalesce(nullif(m.answer,''),nullif(op.reason,''),a.reason) AS reason
         FROM router_proactive_activity a LEFT JOIN router_global_operations op ON op.id=a.id
         LEFT JOIN router_messages m ON m.request_id=a.id LEFT JOIN router_tasks t ON t.origin=m.request_id
         LEFT JOIN router_task_snapshot p ON p.task=t.id LEFT JOIN router_task_refresh q ON q.task=t.id ORDER BY a.created DESC,a.rowid DESC LIMIT 80`).all() as unknown as ProactiveActivity[];
