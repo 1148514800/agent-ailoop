@@ -4,6 +4,8 @@ import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { rmSync } from "node:fs";
+const requireCleanup = (path: string) => rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -31,7 +33,7 @@ const signal = new AbortController().signal;
 
 async function sandbox(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), "ailoop-v080-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  t.after(() => { process.once("exit", () => { try { requireCleanup(home); } catch {} }); });
   return home;
 }
 function policy(session: string, patch: Partial<ProactiveInput> = {}): ProactiveInput {
