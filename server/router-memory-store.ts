@@ -1,3 +1,4 @@
+import { watchdogSnapshot } from "./watchdog-snapshot.ts";
 import type { InboxItem } from "../shared/router-proactive.ts";
 import { proactiveReliabilitySchema, proactiveSchema, proactiveStore } from "./router-proactive-store.ts";
 import { globalSchema, globalStore } from "./router-global-store.ts";
@@ -27,6 +28,11 @@ const sessions = `id,title,project_id AS projectId,scope AS projectScope,identit
 const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch_id AS dispatchId,digest,content,allow_execution AS allowExecution,
   answer,status,lease,decision,hub_identity AS hubIdentity,event_id AS eventId,run_id AS runId,created`;
 
+const supervisionIndexes = `
+  CREATE INDEX IF NOT EXISTS router_watchdog_messages ON router_messages(status) WHERE status IN ('checking','unknown','blocked');
+  CREATE INDEX IF NOT EXISTS router_watchdog_conflicts ON router_subscriptions(conflict_event) WHERE conflict_event IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS router_watchdog_issued ON router_proactive_activity(policy,issued) WHERE automatic=1;
+`;
 const reliabilitySchema = `
   ALTER TABLE router_task_refresh ADD COLUMN proposal_before INTEGER;
   INSERT OR IGNORE INTO router_task_refresh(task,version,due,priority,observed)
@@ -125,6 +131,7 @@ export function openRouterMemory(home: string) {
       `);
       db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema);
     });
+    db.exec(supervisionIndexes);
   } catch (error) {
     db.close();
     throw error;
@@ -164,6 +171,7 @@ export function openRouterMemory(home: string) {
       WHERE task_id=? AND request_id<>? AND status IN ('queued','confirm')`).run(id, except);
   }
   return {
+    supervision: () => watchdogSnapshot(db, proactive),
     close: () => db.close(),
     events, facts, global, proactive,
     session,

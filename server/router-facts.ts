@@ -98,6 +98,11 @@ export function consumeRouterFacts(load: () => Promise<Hub>, store: () => Return
         }
       })();
     },
+    supervision() {
+      const cursor = store().cursor();
+      return { active: !!online && cursor?.identity === online.identity && cursor.seq >= online.head,
+        identity: cursor?.identity ?? null, sequence: cursor?.seq ?? null };
+    },
     current() {
       if (online) {
         reconcile();

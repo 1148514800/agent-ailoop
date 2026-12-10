@@ -1,3 +1,4 @@
+import { watchdogAuthorizes, watchdogGrant, watchdogProxy } from "./watchdog.ts";
 import { consoleIdentityHeader } from "./console-identity.ts";
 import { currentRouterStage, routerChain, routerHistory } from "./router-history.ts";
 import type { Fact } from "../shared/types.ts";
@@ -149,6 +150,7 @@ export function createConsole(options: {
   pickFolder?: typeof pickProjectFolder;
   feishuStatus?: () => FeishuChatStatus;
   instance?: string;
+  watchdogHome?: string;
   frontend?(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
 }) {
   const sessions = new Map<string, Session>();
@@ -184,6 +186,34 @@ export function createConsole(options: {
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
         return await reply(202, options.routerMemory.receiveEvent(req.headers, await readBody(req, 256 * 1024)));
       }
+      if (url.pathname.startsWith("/api/internal/watchdog/")) {
+        const home = options.watchdogHome;
+        const memory = options.routerMemory;
+        if (!home || !memory || url.search || req.headers.origin || req.headers["sec-fetch-site"] ||
+          req.socket.remoteAddress !== "127.0.0.1" || !watchdogAuthorizes(home, req.headers.authorization)) {
+          throw new RequestError(403, "监督接口仅接受受保护的本机请求。");
+        }
+        const path = url.pathname.slice("/api/internal/watchdog/".length);
+        if (path === "sample" && req.method === "GET") {
+          const router = await options.routerSettings?.config().then(() => "configured", () => "unknown") ?? "unknown";
+          try { return await reply(200, { ...memory.supervision(), router }); }
+          catch { return json(res, 200, { database: false, at: Date.now(), router, coordinator: null, proactive: null,
+            facts: { active: false, identity: null, sequence: null } }); }
+        }
+        if (req.method === "POST") {
+          const body = await readObject(req);
+          if (path === "pause" && Number.isSafeInteger(body.generation) && body.operation === "pause:" + body.generation &&
+            watchdogGrant(home, String(body.operation), "pause")) {
+            return json(res, 200, { state: memory.pauseForSupervision(Number(body.generation)) });
+          }
+          if ((path === "review" || path === "receipt") && typeof body.id === "string" && /^[a-f0-9-]{36}$/.test(body.id) &&
+            typeof body.operation === "string" && /^(review|receipt):[a-f0-9-]{36}$/.test(body.operation) && body.operation.startsWith(path + ":") &&
+            watchdogGrant(home, body.operation, path, body.id)) {
+            return json(res, 200, { state: await memory.reviewForSupervision(body.id, AbortSignal.timeout(5000), path === "receipt") });
+          }
+        }
+        throw new RequestError(403, "监督操作未获授权。");
+      }
       if ((req.headers.origin && req.headers.origin !== origin) ||
           (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin") ||
           (req.method === "POST" && req.headers.origin !== origin)) {
@@ -213,6 +243,15 @@ export function createConsole(options: {
       if (req.method === "POST") {
         const csrf = req.headers["x-console-csrf"];
         if (typeof csrf !== "string" || !equal(csrf, session.csrf)) throw new RequestError(403, "页面验证已失效，请刷新后重试。");
+      }
+      if (options.watchdogHome && (url.pathname === "/api/watchdog" || url.pathname.startsWith("/api/watchdog/")) &&
+          (req.method === "GET" || req.method === "POST")) {
+        const body = req.method === "POST" ? await readObject(req) : undefined;
+        let result;
+        try { result = await watchdogProxy(options.watchdogHome, url, body); }
+        catch { throw new RequestError(503, "Watchdog 不可用，请在本机启动监督服务。"); }
+        if (!result) throw new RequestError(404, "找不到监督接口。");
+        return await reply(result.status, result.value);
       }
       if (req.method === "GET" && url.pathname === "/api/feishu/status" && !url.search) {
         return await reply(200, options.feishuStatus?.() ?? { entry: "disabled", receive: "unverified", error: null });

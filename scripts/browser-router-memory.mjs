@@ -48,7 +48,7 @@ const model = createServer(async (req, res) => {
   res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }));
 });
 
-let hub, browser, server;
+let hub, browser, server, watchdog;
 async function stop() {
   if (!server || server.exitCode !== null || server.signalCode !== null) return;
   const stopped = once(server, "exit");
@@ -501,16 +501,43 @@ try {
     const workerLogs = [];
     const worker = createWorker({ hub: hubClient(hub.url, local.worker.key), name: local.worker.name, wait: 0,
       log: (line) => workerLogs.push(line) });
+    let observe = async () => null;
+    if (process.env.AUTOLOOP_TEST_WATCHDOG_DURING_CODEX === "1") {
+      const { createWatchdog } = await import("../watchdog/service.ts");
+      const { readToken } = await import("../watchdog/settings.ts");
+      watchdog = createWatchdog({ home, consolePort: Number(new URL(base).port), allowPause: false });
+      watchdog.server.listen(0, "127.0.0.1");
+      await once(watchdog.server, "listening");
+      const guard = "http://127.0.0.1:" + watchdog.server.address().port;
+      const headers = { authorization: "Bearer " + readToken(home), "content-type": "application/json" };
+      observe = async () => (await fetch(guard + "/status", { headers })).json();
+      const previous = await observe();
+      watchdog.start();
+      assert.equal((await fetch(guard + "/settings", { headers, method: "POST",
+        body: JSON.stringify({ ...previous.settings, interval: 1000, failures: 1, recovery: 1 }) })).status, 200);
+    }
     assert.ok((await ciPost(601, 23, "d".repeat(40))).ok);
     const deadline = Date.now() + 100_000;
     let activity;
+    let observedRun = false;
     do {
       await worker.tick();
       activity = (await (await page.request.get(proactiveApi)).json()).activity.find(({ objective }) => objective.includes("Run 601"));
+      const readout = await observe();
+      if (readout && activity?.run) {
+        observedRun ||= readout.workers.some(({ state, runs }) => state === "busy" && runs.includes(activity.run));
+        assert.ok(!readout.incidents.some(({ kind, run }) => kind === "progress-unverified" && run === activity.run));
+      }
       if (activity?.status === "done") break;
       await new Promise((resolve) => setTimeout(resolve, 400));
     } while (Date.now() < deadline);
     assert.equal(activity?.status, "done", JSON.stringify({ status: activity?.status, worker: workerLogs }));
+    if (watchdog) {
+      assert.ok(observedRun, "Watchdog must see real Worker heartbeats for the actual Codex Run");
+      console.log("Watchdog 已观察到实际 Codex Run 的 Worker 心跳，未将正常执行误报为无进展。");
+      await watchdog.close();
+      watchdog = undefined;
+    }
     assert.equal(activity.automatic, 1);
     assert.equal(activity.model, 0);
     assert.ok(activity.task && activity.conversation && activity.run);
@@ -539,6 +566,7 @@ try {
   await panel.getByText(/目前无法核对该任务的真实状态或结果/).waitFor();
   console.log("通过。Chromium 验证持续会话、重启恢复、会话隔离、真实 Hub 任务卡片、幂等并发、全局协调及离线核对（模拟模型和回执）。");
 } finally {
+  await watchdog?.close();
   await browser?.close();
   await stop();
   await hub?.close();

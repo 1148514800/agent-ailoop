@@ -12,3 +12,8 @@ feishu-chat.sqlite*
 
 # Private Router conversation data
 router-memory.sqlite*
+
+# Local Watchdog state
+incidents.sqlite*
+instance.sqlite*
+/watchdog/token

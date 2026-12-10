@@ -646,3 +646,9 @@ dialog::backdrop { background: var(--overlay); }
 .global-operations label, .global-operations a { display: block; margin-top: .35rem; }
 .global-scope { padding: .4rem 0; }
 .global-scope fieldset { border: 1px solid var(--line); border-radius: .5rem; }
+
+.watchdog-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+}
