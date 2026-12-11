@@ -1,3 +1,5 @@
+import { pauseKinds, type PauseEvidence } from "../shared/watchdog.ts";
+import { rotateRunIds, duplicateDeliveries } from "./monitor.ts";
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { closeSync, lstatSync, openSync, writeFileSync } from "node:fs";
@@ -28,7 +30,7 @@ export async function watchdogBody(req: IncomingMessage) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
 }
 const fresh = (interval: number) => Math.max(60000, interval * 3);
-const dangerous = new Set(["event-claim","unsafe-access","cooldown","invalid-authorization","proactive-recursion","repeated-classification"]);
+const dangerous = new Set<string>(pauseKinds);
 const idPattern = /^[a-f0-9-]{36}$/;
 
 export function createWatchdog(options: { home: string; consolePort: number; allowPause: boolean; load?: typeof loadHub; log?(message: string): void }) {
@@ -67,6 +69,8 @@ export function createWatchdog(options: { home: string; consolePort: number; all
   let timer: ReturnType<typeof setTimeout> | undefined;
   let started = Date.now();
   let revision = 0;
+  let lastDeadline = 0;
+  let deadlineIdentity: string | undefined;
   let privateValues = [token];
   const requests = new Set<Promise<void>>();
   const queues = new Map<string, { marker: string; size: number; since: number }>();
@@ -100,24 +104,32 @@ export function createWatchdog(options: { home: string; consolePort: number; all
         !Array.isArray(state.agents) || !Array.isArray(state.cards) || !state.totals) return null;
       const feed = stream.observe(hub, state, stop.signal);
       return { state, feed, async deadlines() {
-        const candidates = state.runs.filter((run) => run.state === "claimed" && !run.stopping &&
-          run.claimedAt && at - Date.parse(run.claimedAt) >= 60000).sort((a,b) => a.id - b.id);
-        if (!feed.verified || feed.changed || !candidates.length) return [];
-        const oldest = candidates.slice(0, 3);
-        return (await Promise.all(oldest.map(async (run) => {
+        if (!feed.verified || feed.changed) return [];
+        if (deadlineIdentity !== feed.cursor.identity) { deadlineIdentity = feed.cursor.identity; lastDeadline = 0; }
+        const active = state.runs.filter((run) => run.state === "claimed" && !run.stopping &&
+          run.claimedAt && at - Date.parse(run.claimedAt) >= 60000);
+        const ids = rotateRunIds([...active.map(({ id }) => id), ...db.deadlines(feed.cursor.identity)], lastDeadline);
+        if (ids.length) lastDeadline = ids.at(-1)!;
+        return (await Promise.all(ids.map(async (id) => {
           const since = AbortSignal.any([stop.signal, AbortSignal.timeout(3500)]);
           try {
-            const facts = await fetch(hub.url + "/v1/runs/" + run.id + "/why", { redirect: "error", signal: since,
+            const observed = state.runs.find((run) => run.id === id);
+            if (observed && !["claimed","unknown"].includes(observed.state)) return { run: id, limit: 0 };
+            const facts = await fetch(hub.url + "/v1/runs/" + id + "/why", { redirect: "error", signal: since,
               headers: { authorization: "Bearer " + hub.owner } }).then((response) => jsonResponse<Fact[]>(response, 2 * 1024 * 1024));
             const rows = facts.flatMap(({ changes }) => changes);
-            const started = facts.find(({ type, changes }) => type === "started" && changes.some(({ table, row }) => table === "runs" && row?.id === run.id));
-            const saved = rows.find(({ table, row }) => table === "runs" && row?.id === run.id)?.row;
-            const config = rows.find(({ table, row }) => table === "config" && row?.version === saved?.rules_version)?.row?.value as
+            const saved = rows.findLast(({ table, row }) => table === "runs" && row?.id === id)?.row;
+            if (!saved || saved.state === "unknown") return null;
+            if (saved.state !== "claimed") return { run: id, limit: 0 };
+            const started = facts.findLast(({ type, changes }) => type === "started" && changes.some(({ table, row }) => table === "runs" && row?.id === id));
+            const config = rows.find(({ table, row }) => table === "config" && row?.version === saved.rules_version)?.row?.value as
               { agents?: Record<string, { timeout?: number }> } | undefined;
-            const minutes = config?.agents?.[run.agent]?.timeout;
-            const elapsed = started ? at - new Date(started.at).getTime() : 0;
-            return typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0 && elapsed > minutes * 60000
-              ? { run: run.id, limit: minutes * 60000 } : null;
+            const agent = config?.agents?.[String(saved.agent)];
+            if (!agent || !started) return null;
+            const minutes = agent.timeout ?? 180;
+            const elapsed = at - new Date(started.at).getTime();
+            if (!Number.isFinite(elapsed) || !Number.isFinite(minutes) || minutes <= 0) return null;
+            return { run: id, limit: elapsed > minutes * 60000 ? minutes * 60000 : 0 };
           } catch { return null; }
         }))).filter((entry) => entry !== null);
       } };
@@ -126,6 +138,8 @@ export function createWatchdog(options: { home: string; consolePort: number; all
     const [consoleResult, hubResult] = results;
     const findings: Finding[] = [];
     const coverage = new Set(["console", "hub"]);
+    const verified = new Set<string>();
+    let hubAnchor: PauseEvidence["hub"] | undefined;
     const panel = empty();
     panel.at = at;
     function status(component: string, state: ComponentHealth["state"], source: string, evidence: string) {
@@ -151,15 +165,18 @@ export function createWatchdog(options: { home: string; consolePort: number; all
       if (!feed.changed) {
         const view = inspectHub(state, feed.cursor.identity, at, settings, findings);
         Object.assign(panel, view);
-        for (const { event, runs } of feed.deliveries) {
-          const competing = state.runs.filter((run) => runs.includes(run.id) && run.state === "claimed");
-          if (competing.length > 1) findings.push({ component: "run", kind: "duplicate-delivery", reference: event,
-            run: competing[0].id, hub: feed.cursor.identity, severity: "critical", evidence: "同一 Hub 事件关联多个同时领取的 Run，请核对规则。", threshold: 1 });
+        if (feed.verified && feed.cursor.fingerprint) {
+          hubAnchor = { config: feed.cursor.config, sequence: feed.cursor.sequence, fingerprint: feed.cursor.fingerprint };
         }
-        for (const { run, limit } of await deadlines()) findings.push({ component: "deadline", kind: "execution-timeout",
-          reference: String(run), run, hub: feed.cursor.identity, severity: "warning",
-          evidence: "Hub 记录的开始时间超过该轮登记的 Agent 执行时限。", threshold: limit });
-        if (!state.runs.some(({ state: active }) => active === "claimed")) coverage.add("deadline");
+        for (const { event, rule, run } of duplicateDeliveries(state.runs, feed.deliveries)) {
+          findings.push({ component: "run", kind: "duplicate-delivery", reference: event + ":" + rule,
+            run, hub: feed.cursor.identity, severity: "critical", evidence: "同一 Hub 事件在同一规则下同时有多个已领取 Run。", threshold: 1 });
+        }
+        for (const { run, limit } of await deadlines()) {
+          if (limit) findings.push({ component: "deadline", kind: "execution-timeout", reference: String(run), run,
+            hub: feed.cursor.identity, severity: "warning", evidence: "Hub 开始时间超过该轮绑定的 Agent 执行时限。", threshold: limit });
+          else verified.add(["deadline",feed.cursor.identity,run].join(":"));
+        }
         ["run", "worker", "approval"].forEach((group) => coverage.add(group));
       }
     }
@@ -191,20 +208,23 @@ export function createWatchdog(options: { home: string; consolePort: number; all
     }
     if (selectedRevision !== revision || stop.signal.aborted) return;
     const safe = redactData(findings, privateValues);
-    const incidents = db.observe(safe, coverage, at, settings);
+    const incidents = db.observe(safe, coverage, at, settings, verified);
     for (const [name, value] of Object.entries(panel.health)) {
       if (current.health[name]?.state !== value.state) options.log?.(new Date(at).toISOString() + " " + name + " " + value.state);
     }
     current = redactData(panel, privateValues);
     const target = incidents.find(({ kind, reference, last }) => last === at && dangerous.has(kind) &&
       safe.some((item) => item.kind === kind && item.reference === reference));
-    if (target && settings.mode === "intervene" && options.allowPause && panel.supervision?.master.enabled &&
+    const evidenceVersion = panel.supervision?.active.find(({ id }) => id === target?.reference)?.version;
+    if (target && evidenceVersion && hubAnchor && settings.mode === "intervene" && options.allowPause && panel.supervision?.master.enabled &&
         panel.health.hub?.state === "healthy" && panel.health["hub-stream"]?.state === "healthy") {
       const { generation } = panel.supervision.master;
       const operation = "pause:" + generation;
-      if (db.reserve(operation, target.id, at, settings.cooldown, "保护主动工作", "本机启动授权及监督设置")) {
+      const evidence: PauseEvidence = { incident: target.id, kind: target.kind, reference: target.reference,
+        observed: target.last, generation, version: evidenceVersion, hub: hubAnchor };
+      if (db.reserve(operation, target.id, at, settings.cooldown, "保护主动工作", "本机启动授权及监督设置", evidence)) {
         try {
-          const result = await internal<{ state: string }>("pause", { generation, operation });
+          const result = await internal<{ state: string }>("pause", { operation, evidence });
           db.finish(operation, result.state === "paused" ? "completed" : "declined");
         } catch { /* The request may have arrived. Reconcile against the next observed master state. */ }
       }
@@ -224,7 +244,16 @@ export function createWatchdog(options: { home: string; consolePort: number; all
     }
     if (panel.supervision) {
       for (const entry of db.recoveries()) {
-        if (entry.state !== "checking" || !String(entry.operation).startsWith("pause:")) continue;
+        if (entry.state !== "checking" && entry.state !== "receipt-unknown") continue;
+        if (!String(entry.operation).startsWith("pause:")) {
+          if (panel.supervision.complete && (entry.incidentState === "resolved" ||
+            !panel.supervision.operations.some(({ id, key }) => id === entry.reference && key === entry.original))) {
+            db.finish(String(entry.operation), "no-longer-pending");
+          } else if (entry.state === "checking" && at - Number(entry.at) >= Math.max(30000, settings.interval * 2)) {
+            db.finish(String(entry.operation), "receipt-unknown");
+          }
+          continue;
+        }
         const generation = Number(String(entry.operation).slice(6));
         if (!panel.supervision.master.enabled && panel.supervision.master.generation === generation + 1) {
           db.finish(String(entry.operation), "observed-paused");

@@ -112,3 +112,9 @@ Windows 和 macOS 用户可双击仓库根目录的启动脚本。浏览器打�
 Watchdog 默认监听 `127.0.0.1:4176`。可通过环境变量 `AUTOLOOP_WATCHDOG_PORT` 和 `AUTOLOOP_CONSOLE_PORT` 指定端口。Console 与 Watchdog 应使用相同的 `AGENT_AUTOLOOP_HOME` 和 Watchdog 端口。独立数据位于该目录的 `watchdog/`。
 
 [监督架构与有限干预授权](WATCHDOG_ARCHITECTURE.md)
+
+## v1.0.0 RC 后台运行
+
+已有账户可用 `npm run service -- doctor` 检查目录、端口和组件，然后用 `npm run service -- start` 启动管理器。控制台的「设置 → 后台运行」显示就绪状态和最近恢复记录。登录自启动由用户显式设置。
+
+[安装与首次使用](INSTALLATION.md) · [服务管理](SERVICE_MANAGEMENT.md) · [备份与升级](BACKUP_AND_UPGRADE.md)

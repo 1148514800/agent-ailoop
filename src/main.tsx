@@ -1,3 +1,4 @@
+import { ServiceSettingsPanel } from "./service-settings.tsx";
 import { WatchdogDashboard } from "./watchdog.tsx";
 import { ProactiveWork, RouterInbox } from "./router-proactive.tsx";
 import { GlobalWorkbench } from "./router-global.tsx";
@@ -258,7 +259,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addProject} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel></div></>}<EventSourceSettings csrf={csrf} projects={work.projects} /></> : state ? <>
+            </Panel></div></>}<EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}

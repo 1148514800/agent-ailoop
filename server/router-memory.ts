@@ -1,3 +1,5 @@
+import { matchPauseEvidence } from "./watchdog.ts";
+import type { PauseEvidence } from "../shared/watchdog.ts";
 import { createProactive, proactivePlan } from "./router-proactive.ts";
 import { classifyGlobal, globalRecall, planData, recallRows, selectGlobalPlan, statusLine, taskPage, taskView, visibleOperation } from "./router-global.ts";
 import { memoryDates } from "./router-memory-search.ts";
@@ -850,12 +852,10 @@ export function createRouterMemory(options: {
       }
       return "unchanged";
     },
-    pauseForSupervision(generation: number) {
-      const settings = db().proactive.settings();
-      if (!settings.enabled) return "paused";
-      if (settings.generation !== generation) return "changed";
-      db().proactive.master(false, settings.parallel);
-      return "paused";
+    pauseForSupervision(evidence: PauseEvidence) {
+      const database = db();
+      return database.proactive.master(false, database.proactive.settings().parallel, Date.now(),
+        () => matchPauseEvidence(evidence, database.supervision())) ? "paused" : "changed";
     },
     receiveEvent: events.receive,
     eventSettings: events.settings,

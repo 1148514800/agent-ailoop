@@ -1,3 +1,4 @@
+import { managerRequest } from "../services/client.ts";
 import { spawnSync } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -111,6 +112,11 @@ async function buildConsole() {
 async function main() {
   const port = consolePort();
   const consoleUrl = "http://127.0.0.1:" + port + "/";
+  if (await managerRequest("/status").catch(() => null)) {
+    await managerRequest("/command", { action: "start" });
+    await exec("open", [consoleUrl]);
+    return;
+  }
   const checkConsole = () => consoleAt(consoleUrl);
   const consoleStatus = await checkConsole();
   if (consoleStatus === "other") throw new Error("控制台端口 " + port + " 已被占用或正在运行旧版本。请关闭对应进程后重试，或用 AUTOLOOP_CONSOLE_PORT 指定其他端口。");

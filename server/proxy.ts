@@ -1,4 +1,7 @@
-import { watchdogAuthorizes, watchdogGrant, watchdogProxy } from "./watchdog.ts";
+import { managerRequest } from "../services/client.ts";
+import { autoStartInstalled } from "../services/autostart.ts";
+import type { PauseEvidence } from "../shared/watchdog.ts";
+import { watchdogAuthorizes, watchdogGrant, watchdogProxy, verifyPauseHub, withPauseGrant } from "./watchdog.ts";
 import { consoleIdentityHeader } from "./console-identity.ts";
 import { currentRouterStage, routerChain, routerHistory } from "./router-history.ts";
 import type { Fact } from "../shared/types.ts";
@@ -202,9 +205,11 @@ export function createConsole(options: {
         }
         if (req.method === "POST") {
           const body = await readObject(req);
-          if (path === "pause" && Number.isSafeInteger(body.generation) && body.operation === "pause:" + body.generation &&
-            watchdogGrant(home, String(body.operation), "pause")) {
-            return json(res, 200, { state: memory.pauseForSupervision(Number(body.generation)) });
+          if (path === "pause" && typeof body.operation === "string" && body.evidence && typeof body.evidence === "object") {
+            const evidence = body.evidence as PauseEvidence;
+            const verified = await verifyPauseHub(options.loadHub, evidence);
+            const state = verified ? withPauseGrant(home, body.operation, evidence, () => memory.pauseForSupervision(evidence)) : "declined";
+            return json(res, 200, { state });
           }
           if ((path === "review" || path === "receipt") && typeof body.id === "string" && /^[a-f0-9-]{36}$/.test(body.id) &&
             typeof body.operation === "string" && /^(review|receipt):[a-f0-9-]{36}$/.test(body.operation) && body.operation.startsWith(path + ":") &&
@@ -243,6 +248,20 @@ export function createConsole(options: {
       if (req.method === "POST") {
         const csrf = req.headers["x-console-csrf"];
         if (typeof csrf !== "string" || !equal(csrf, session.csrf)) throw new RequestError(403, "页面验证已失效，请刷新后重试。");
+      }
+      if (options.watchdogHome && url.pathname === "/api/services" && !url.search) {
+        if (req.method === "GET") {
+          const service = await managerRequest("/status").catch(() => null);
+          return await reply(200, { service, login: autoStartInstalled() });
+        }
+        if (req.method === "POST") {
+          const body = await readObject(req);
+          if (Object.keys(body).length !== 2 || typeof body.recover !== "boolean" || typeof body.watchdog !== "boolean") {
+            throw new RequestError(400, "服务配置无效。");
+          }
+          const result = await managerRequest("/command", { action: "settings", ...body });
+          return await reply(200, result);
+        }
       }
       if (options.watchdogHome && (url.pathname === "/api/watchdog" || url.pathname.startsWith("/api/watchdog/")) &&
           (req.method === "GET" || req.method === "POST")) {

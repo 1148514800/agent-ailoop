@@ -72,7 +72,7 @@ const routerMemory: ReturnType<typeof createRouterMemory> = createRouterMemory({
 const feishu = createFeishuChat({ home: dataHome(), router, loadHub, modelKey: () => localRouterKey(root), eventKeys: routerMemory.eventKeys });
 const server = createConsole({
   loadHub, router, routerSettings, routerMemory, frontend: serve, feishuStatus: feishu.status, watchdogHome: dataHome(),
-  instance: process.platform === "win32" ? consoleIdentity(root, dataHome()) : undefined,
+  instance: consoleIdentity(root, dataHome()),
 });
 server.on("error", (error: NodeJS.ErrnoException) => {
   console.error(error.code === "EADDRINUSE" ? "端口已占用，请指定其他 AUTOLOOP_CONSOLE_PORT。" : "无法启动本地控制台。");

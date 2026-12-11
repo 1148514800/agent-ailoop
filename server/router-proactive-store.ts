@@ -129,16 +129,18 @@ export function proactiveStore(db: DatabaseSync, tx: Tx) {
   return {
     policy, policies, settings, activity, claim,
     authorized(id: string) { const item = activity(id); return !item || !!live(item, Date.now()); },
-    master(enabled: boolean, parallel: number, now = Date.now()) {
-      tx(() => {
+    master(enabled: boolean, parallel: number, now = Date.now(), authorize?: () => boolean) {
+      return tx(() => {
+        if (authorize && !authorize()) return false;
         const old = settings();
         if (!!old.enabled === enabled) {
           db.prepare("UPDATE router_proactive_settings SET parallel=?").run(parallel);
-          return;
+          return true;
         }
         db.prepare("UPDATE router_proactive_settings SET enabled=?,parallel=?,generation=generation+1,since=?").run(+enabled, parallel, now);
         if (!enabled) withdraw();
         else db.prepare(`UPDATE router_proactive_policy SET next=?+60000*json_extract(config,'$.interval') WHERE next IS NOT NULL`).run(now);
+        return true;
       });
     },
     save(config: ProactiveInput, pin: Pin, id?: string, revision?: number, now = Date.now()) {

@@ -23,6 +23,30 @@ export async function jsonResponse<T>(response: Response, limit = 8 * 1024 * 102
   } finally { await reader.cancel().catch(() => {}); }
 }
 
+export function supervisionIdentity(hub: Hub, state: Pick<State, "hubIdentity">) {
+  const config = hubFingerprint(hub) ?? createHash("sha256").update(hub.url + "\0" + hub.owner).digest("hex");
+  return state.hubIdentity ? createHash("sha256").update(config + "\0" + state.hubIdentity).digest("hex") : config;
+}
+export function rotateRunIds(ids: number[], previous: number, limit = 3) {
+  const ordered = [...new Set(ids)].sort((a, b) => a - b);
+  const start = ordered.findIndex((id) => id > previous);
+  return ordered.slice(Math.max(start, 0)).concat(start > 0 ? ordered.slice(0, start) : []).slice(0, limit);
+}
+export function duplicateDeliveries(runs: State["runs"], deliveries: {event: string; runs: number[]}[]) {
+  const byRun = new Map(runs.filter((run) => run.state === "claimed" && !run.stopping).map((run) => [run.id, run]));
+  return deliveries.flatMap(({ event, runs: ids }) => {
+    const rules = new Map<string, number[]>();
+    for (const id of ids) {
+      const run = byRun.get(id);
+      if (!run) continue;
+      const matches = rules.get(run.rule) ?? [];
+      matches.push(id);
+      rules.set(run.rule, matches);
+    }
+    return [...rules].filter(([, matches]) => matches.length > 1).map(([rule, matches]) => ({ event, rule, run: matches[0] }));
+  });
+}
+
 export type Cursor = { config: string; identity: string; sequence: number; fingerprint: string | null };
 export function watchStream(save: (cursor: Cursor) => void, previous: Cursor | null) {
   let cursor = previous;
@@ -58,8 +82,7 @@ export function watchStream(save: (cursor: Cursor) => void, previous: Cursor | n
   }
   return {
     observe(hub: Hub, state: State, signal: AbortSignal) {
-      const config = hubFingerprint(hub) ?? createHash("sha256").update(hub.url + "\0" + hub.owner).digest("hex");
-      const identity = state.hubIdentity ? createHash("sha256").update(config + "\0" + state.hubIdentity).digest("hex") : config;
+      const identity = supervisionIdentity(hub, state);
       if (!cursor || cursor.config !== identity || (target !== null ? state.seq < target : state.seq < cursor.sequence)) reset(identity, state.seq);
       target = state.seq;
       if (!active) {
@@ -151,6 +174,11 @@ export function inspectHub(state: State, hub: string, now: number, settings: Wat
         severity: "warning", evidence: age === null ? "登记后尚无 Hub 心跳。" : "Hub 记录的心跳已过期。",
         threshold: settings.heartbeat, wait: age === null ? settings.heartbeat : 0 });
     }
+  }
+  for (const run of state.runs) {
+    const timeout = typeof run.error === "string" && /^超过 (\d+) 分钟还没结束，已停止$/.exec(run.error);
+    if (run.attempts > 0 && timeout) findings.push({ component: "run", kind: "worker-timeout-reported", reference: String(run.id),
+      hub, run: run.id, severity: "warning", evidence: "Hub 已接收 Worker 的超时停止回执。", threshold: +timeout[1] * 60000 });
   }
   const approvals = state.cards.filter(({ kind, state }) => kind === "ask" && state === "open");
   for (const card of approvals) if (now - Date.parse(card.createdAt) >= settings.approval) {

@@ -1,6 +1,12 @@
+import { managerRequest } from "../services/client.ts";
 import { consolePort, services, stopService } from "./macos-services.ts";
 
 async function main() {
+  if (await managerRequest("/status").catch(() => null)) {
+    console.log(await managerRequest("/impact"));
+    await managerRequest("/command", { action: "stop" });
+    return;
+  }
   const { web, hub } = services(consolePort());
   const results = await Promise.allSettled([web, hub].map(async (service) => {
     if (await stopService(service)) console.log(service.label + "已关闭。");

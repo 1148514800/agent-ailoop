@@ -57,7 +57,7 @@ async function fixture(t: TestContext) {
   // Keep the fixture's node.exe and npm shim together so CI never installs real dependencies.
   const node = join(bin, "node.exe");
   await link(process.execPath, node).catch(() => copyFile(process.execPath, node));
-  for (const item of ["scripts", "server", "shared", "watchdog", "src", "public", "package.json", "package-lock.json", "index.html",
+  for (const item of ["scripts", "server", "shared", "watchdog", "services", "src", "public", "package.json", "package-lock.json", "index.html",
     "tsconfig.json", "启动控制台.bat", "agent-autoloop/bin", "agent-autoloop/cli", "agent-autoloop/host", "agent-autoloop/kernel",
     "agent-autoloop/worker", "agent-autoloop/protocol", "agent-autoloop/plugins"]) {
     await cp(join(root, item), join(workspace, item), { recursive: true });

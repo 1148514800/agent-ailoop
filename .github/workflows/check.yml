@@ -101,7 +101,19 @@ jobs:
           npx playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:browser -- --screenshots
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:watchdog-browser
           exit $LASTEXITCODE
+      - name: Verify Watchdog in Chromium on Unix
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
+          npm run test:watchdog-browser
+        shell: bash
       - name: Install Hub dependencies
         working-directory: agent-autoloop
         run: npm ci

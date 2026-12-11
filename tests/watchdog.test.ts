@@ -126,7 +126,7 @@ test("local supervision tracks SSE recovery and identity changes and protects pa
     res.end(JSON.stringify({ at: Date.now(), database: true, router: "configured", coordinator: Date.now(), proactive: Date.now(),
       facts: { active: true, identity: "fixture", sequence }, master: { enabled: paused ? 0 : 1, generation: paused ? 2 : 1, parallel: 2 },
       queues: [], operations: receiptPending ? [pending] : [], conflicts: [], policies: [], complete: true,
-      active: [{ id: "fixture-action", project: "fixture", state: "ready", violations: ["unsafe-access"] }] }));
+      active: [{ id: "fixture-action", project: "fixture", state: "ready", version: "fixture-proof", violations: ["unsafe-access"] }] }));
   });
   const start = async (server: typeof hub) => {
     server.listen(0, "127.0.0.1"); await once(server, "listening");
@@ -168,7 +168,7 @@ test("local supervision tracks SSE recovery and identity changes and protects pa
   await until((data) => data.health.console?.state === "unreachable" && data.health.hub.state === "healthy");
   consoleOnline = true;
   hubIdentity = "second-instance";
-  sequence = 0;
+  sequence = 1;
   for (const open of connections) open.end();
   await until((data) => data.identities.hub !== identity && data.health["hub-stream"].state === "healthy");
   assert.ok(streamOpens >= 2);
@@ -182,7 +182,6 @@ test("local supervision tracks SSE recovery and identity changes and protects pa
 
 test("Console rechecks revocation and master generation before accepting a pause", async (t) => {
   const { mkdir } = await import("node:fs/promises");
-  const { watchdogGrant } = await import("../server/watchdog.ts");
   const { createRouterMemory } = await import("../server/router-memory.ts");
   const dir = await mkdtemp(join(tmpdir(), "ailoop-pause-grant-"));
   await mkdir(join(dir,"watchdog"));
@@ -209,15 +208,11 @@ test("Console rechecks revocation and master generation before accepting a pause
   assert.equal(incidents.reserve(operation, incident.id, now, 1000, "fixture", "fixture"), true);
   incidents.configure({ ...config, mode: "intervene" });
   process.env.AUTOLOOP_WATCHDOG_ALLOW_PAUSE = "1";
-  assert.equal(watchdogGrant(dir, operation, "pause"), true);
   incidents.configure({ ...config, mode: "notify" });
-  assert.equal(watchdogGrant(dir, operation, "pause"), false);
-  assert.equal(memory.pauseForSupervision(generation - 1), "changed");
+  const evidence = { incident: incident.id, kind: "unsafe-access", reference: "missing",
+    observed: now, generation, version: "stale-proof", hub: { config: "fixture", sequence: 1, fingerprint: "fixture" } };
+  assert.equal(memory.pauseForSupervision(evidence), "changed");
   assert.equal(memory.supervision().master.enabled, 1);
-  incidents.configure({ ...config, mode: "intervene" });
-  assert.equal(watchdogGrant(dir, operation, "pause"), true);
-  assert.equal(memory.pauseForSupervision(generation), "paused");
-  assert.equal(memory.supervision().master.enabled, 0);
 });
 
 
@@ -236,4 +231,46 @@ test("supervision distinguishes budget overrun, stalled queues and recursive dis
   assert.deepEqual(first.map(({ kind }) => kind), ["budget-exceeded","proactive-recursion","repeated-classification"]);
   inspectConsole(sample, null, defaults, next, queues, defaults.waiting + 1);
   assert.equal(next.find(({ kind }) => kind === "backlog")?.threshold, defaults.waiting);
+});
+
+test("pause grant is bound to fresh evidence and rejected when the anomaly is repaired during verification", async (t) => {
+  const { mkdir } = await import("node:fs/promises");
+  const { matchPauseEvidence, withPauseGrant } = await import("../server/watchdog.ts");
+  const { duplicateDeliveries, rotateRunIds } = await import("../watchdog/monitor.ts");
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-pause-race-"));
+  await mkdir(join(dir, "watchdog"));
+  const db = openIncidents(join(dir, "watchdog", "incidents.sqlite"));
+  const previous = process.env.AUTOLOOP_WATCHDOG_ALLOW_PAUSE;
+  process.env.AUTOLOOP_WATCHDOG_ALLOW_PAUSE = "1";
+  t.after(async () => {
+    if (previous === undefined) delete process.env.AUTOLOOP_WATCHDOG_ALLOW_PAUSE;
+    else process.env.AUTOLOOP_WATCHDOG_ALLOW_PAUSE = previous;
+    db.close(); await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const now = Date.now();
+  db.configure({ ...config, mode: "intervene" });
+  const [incident] = db.observe([{ ...healthFinding, kind: "unsafe-access", reference: "target", component: "budget" }], new Set(["budget"]), now, config);
+  const evidence = { incident: incident.id, kind: incident.kind, reference: incident.reference, observed: now, generation: 3,
+    version: "anomaly-before-repair", hub: { config: "hub", sequence: 9, fingerprint: "anchor" } };
+  assert.equal(db.reserve("pause:3", incident.id, now, 1000, "fixture", "fixture", evidence), true);
+  const live = { master: { enabled: 1, parallel: 2, generation: 3 },
+    active: [{ id: "target", project: "test", run: 1, state: "ready", version: evidence.version, violations: ["unsafe-access"] }] };
+  const attempt = () => withPauseGrant(dir, "pause:3", evidence, () => matchPauseEvidence(evidence, live) ? "paused" : "changed");
+  assert.equal(attempt(), "paused");
+  assert.equal(withPauseGrant(dir, "pause:3", evidence, () => {
+    assert.throws(() => db.configure({ ...config, mode: "notify" }), /database is locked/);
+    return "paused";
+  }), "paused");
+  await Promise.resolve().then(() => { live.active[0].violations = []; live.active[0].version = "repaired"; });
+  assert.equal(attempt(), "changed");
+  assert.equal(withPauseGrant(dir, "pause:3", { ...evidence, hub: { ...evidence.hub, config: "other" } }, () => "paused"), "declined");
+  db.configure({ ...config, mode: "notify" });
+  assert.equal(attempt(), "declined");
+  assert.equal(db.reserve("pause:3", incident.id, now + 2000, 1000, "fixture", "fixture", evidence), false);
+  assert.deepEqual(rotateRunIds([1,2,3,4,5,6], 3), [4,5,6]);
+  assert.deepEqual(rotateRunIds([1,2,3,4,5,6], 5), [6,1,2]);
+  const runs = [{ id: 1, rule: "main", state: "claimed" }, { id: 2, rule: "notify", state: "claimed" },
+    { id: 3, rule: "main", state: "claimed" }] as State["runs"];
+  assert.deepEqual(duplicateDeliveries(runs, [{ event: "27", runs: [1,2] }]), []);
+  assert.deepEqual(duplicateDeliveries(runs, [{ event: "27", runs: [1,2,3] }]), [{ event: "27", rule: "main", run: 1 }]);
 });
