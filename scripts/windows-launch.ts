@@ -1,3 +1,4 @@
+import { managerRequest } from "../services/client.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, readdir, stat, writeFile } from "node:fs/promises";
@@ -234,7 +235,12 @@ try {
   const port = consolePort();
   process.env.AGENT_AUTOLOOP_HOME = HOME;
   if (process.env.AGENT_AUTOLOOP_RULES) process.env.AGENT_AUTOLOOP_RULES = resolve(process.env.AGENT_AUTOLOOP_RULES);
-  if (action === "start") await start(port);
+  const managed = await managerRequest("/status").catch(() => null);
+  if (managed && (action === "start" || action === "stop")) {
+    if (action === "stop") console.log(await managerRequest("/impact"));
+    await managerRequest("/command", { action });
+    if (action === "start") await exec(POWERSHELL, ["-NoProfile", "-Command", "Start-Process " + psQuote("http://127.0.0.1:" + port + "/")]);
+  } else if (action === "start") await start(port);
   else if (action === "stop") await stop(port);
   else throw new Error("运行启动控制台.bat或关闭控制台.bat。");
 } catch (error) {

@@ -132,3 +132,9 @@ Console SQLite 将主动活动与原签名事件关联。通知、模型判断�
 Watchdog 运行在独立的本机进程中。它读取 Hub 状态、事实流和 Console 的有界监督快照，在自己的 SQLite 中管理异常及处置记录。Console、Hub 和 Worker 继续按原有职责运作。Watchdog 按确定性规则发现异常，按原操作键核对，并可在授权后请求 Console 暂停主动工作。
 
 [Watchdog 架构与接口](WATCHDOG_ARCHITECTURE.md)
+
+## v1.0.0 RC 服务管理层
+
+Service Manager 负责本机进程启动、健康检查、所有权确认和受限恢复。Watchdog 负责监督执行事实与排队操作。Hub 与 Worker 继续使用现有协议、租约和回执。进程重启沿用原数据目录和操作身份。
+
+[本机服务管理](SERVICE_MANAGEMENT.md) · [发布验收](V1.0.0_REPORT.md)

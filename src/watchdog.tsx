@@ -11,7 +11,7 @@ const statuses: Record<string, string> = { healthy: "正常", degraded: "部分�
 const kinds: Record<string, string> = {
   "console-unavailable": "控制台不可用", "console-database": "会话数据库不可用", "hub-unavailable": "Hub 状态不可核对",
   "hub-continuity": "Hub 身份或事实变化", "hub-stream": "事实流待同步", "loop-stale": "循环长时间未完成",
-  "execution-timeout": "超过登记执行时限", heartbeat: "Worker 心跳异常", "run-unknown": "Run 结果未知", "progress-unverified": "疑似无进展", "session-overlap": "原生会话并行冲突",
+  "execution-timeout": "超过登记执行时限", "worker-timeout-reported": "Worker 已报告超时停止", heartbeat: "Worker 心跳异常", "run-unknown": "Run 结果未知", "progress-unverified": "疑似无进展", "session-overlap": "原生会话并行冲突",
   "duplicate-delivery": "事件关联多个执行", "approval-wait": "等待用户审批", "unknown-receipt": "操作回执待核对",
   "recovery-wait": "提交前长期等待", backlog: "队列积压", "budget-exceeded": "预算超过当前额度", "parallel-exceeded": "达到并发上限",
   "invalid-authorization": "主动权限失效", "unsafe-access": "自动任务权限异常", cooldown: "自动任务冷却期异常",

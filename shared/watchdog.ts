@@ -18,7 +18,7 @@ export type ConsoleSupervision = {
   queues: { name: string; size: number; marker: string }[];
   operations: { id: string; key: string; state: string; retries: number; project: string | null; task: string | null; run: number | null; session: string | null }[];
   policies: { id: string; project: string; model: number; tasks: number; modelLimit: number; taskLimit: number; unknownModels: number; unknownTasks: number }[];
-  active: { id: string; project: string; run: number | null; state: string; violations: string[] }[];
+  active: { id: string; project: string; run: number | null; state: string; violations: string[]; version?: string }[];
   conflicts: { event: string; id: string; state: string; run: number | null; project: string }[];
   complete: boolean;
   master: { enabled: number; parallel: number; generation: number };
@@ -31,4 +31,10 @@ export type WatchdogPage = {
   supervision: ConsoleSupervision | null;
   incidents: Incident[]; next: string | null;
   recoveries: { incident: string; operation: string; at: number; state: string; reason: string; authorization: string; attempts: number }[];
+};
+
+export const pauseKinds = ["event-claim", "unsafe-access", "cooldown", "invalid-authorization", "proactive-recursion", "repeated-classification"] as const;
+export type PauseEvidence = {
+  incident: string; kind: string; reference: string; observed: number; generation: number; version: string;
+  hub: { config: string; sequence: number; fingerprint: string };
 };

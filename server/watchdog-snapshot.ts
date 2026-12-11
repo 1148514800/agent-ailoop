@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ConsoleSupervision } from "../shared/watchdog.ts";
 import type { proactiveStore } from "./router-proactive-store.ts";
@@ -57,7 +58,7 @@ export function watchdogSnapshot(db: DatabaseSync, proactive: ReturnType<typeof 
     if (row.automatic && row.revision === row.current && row.access !== "read") violations.push("unsafe-access");
     if (row.automatic && row.revision === row.current && Number(row.cooling) > 0) violations.push("cooldown");
     if (row.event_id && !pending && (row.claim !== row.id || row.exact !== null)) violations.push("event-claim");
-    return { id: String(row.id), project: String(row.project), run: row.run as number | null, state: String(row.state), violations };
+    return { id: String(row.id), project: String(row.project), run: row.run as number | null, state: String(row.state), violations, version: createHash("sha256").update(JSON.stringify([row, violations])).digest("hex") };
   });
   const conflicts = db.prepare(`SELECT e.id AS event,e.proactive_claim AS id,e.project,m.run_id AS run,m.status AS state
     FROM router_messages m JOIN router_proactive_activity a ON a.id=m.request_id

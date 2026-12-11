@@ -22,6 +22,9 @@ export function openIncidents(path: string) {
     CREATE TABLE IF NOT EXISTS recoveries (
       operation TEXT PRIMARY KEY, incident TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
       at INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL, authorization TEXT NOT NULL, attempts INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS recovery_proofs (
+      operation TEXT PRIMARY KEY REFERENCES recoveries(operation) ON DELETE CASCADE, proof TEXT NOT NULL
     );`);
   const transaction = <T>(action: () => T) => {
     db.exec("BEGIN IMMEDIATE");
@@ -47,7 +50,7 @@ export function openIncidents(path: string) {
     write(key: string, data: unknown) {
       db.prepare("INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data").run(key, JSON.stringify(data));
     },
-    observe(findings: Finding[], coverage: Set<string>, now: number, settings: WatchdogSettings) {
+    observe(findings: Finding[], coverage: Set<string>, now: number, settings: WatchdogSettings, confirmed = new Set<string>()) {
       return transaction(() => {
         const seen = new Set<string>();
         for (const finding of findings) {
@@ -64,9 +67,9 @@ export function openIncidents(path: string) {
           db.prepare("UPDATE incidents SET state='open' WHERE signature=? AND state='candidate' AND streak>=? AND first<=?")
             .run(key, settings.failures, now - (finding.wait ?? 0));
         }
-        const rows = db.prepare("SELECT id,signature,component,state FROM incidents WHERE state<>'resolved'").all();
+        const rows = db.prepare("SELECT id,signature,component,state,hub,reference FROM incidents WHERE state<>'resolved'").all();
         for (const row of rows) {
-          if (seen.has(String(row.signature)) || !coverage.has(String(row.component))) continue;
+          if (seen.has(String(row.signature)) || !coverage.has(String(row.component)) && !confirmed.has([row.component,row.hub,row.reference].join(":"))) continue;
           if (row.state === "candidate") db.prepare("DELETE FROM incidents WHERE id=?").run(row.id);
           else db.prepare("UPDATE incidents SET missing=missing+1,state=CASE WHEN missing+1>=? THEN 'resolved' ELSE state END WHERE id=?")
             .run(settings.recovery, row.id);
@@ -96,26 +99,32 @@ export function openIncidents(path: string) {
         WHERE id=? AND state IN ('open','acknowledged','suppressed','recovering')`)
         .run(suppress ? "suppressed" : "acknowledged", now, suppress ? now + cooldown : 0, id).changes === 1;
     },
-    reserve(operation: string, incident: string, now: number, cooldown: number, reason: string, authorization: string) {
+    reserve(operation: string, incident: string, now: number, cooldown: number, reason: string, authorization: string, proof?: object) {
       return transaction(() => {
         const category = operation.split(":", 1)[0];
         if (db.prepare("SELECT 1 FROM recoveries WHERE operation LIKE ? AND at>? LIMIT 1").get(category + ":%", now - cooldown)) return false;
-        const saved = db.prepare("INSERT OR IGNORE INTO recoveries VALUES(?,?,?,'checking',?,?,1)")
+        const saved = db.prepare("INSERT OR IGNORE INTO recoveries(operation,incident,at,state,reason,authorization,attempts) VALUES(?,?,?,'checking',?,?,1)")
           .run(operation, incident, now, reason, authorization).changes === 1;
+        if (saved && proof) db.prepare("INSERT INTO recovery_proofs VALUES(?,?)").run(operation, JSON.stringify(proof));
         if (saved) db.prepare("UPDATE incidents SET state='recovering' WHERE id=? AND state='open'").run(incident);
         return saved;
       });
     },
     finish(operation: string, state: string) {
       transaction(() => {
-        db.prepare("UPDATE recoveries SET state=? WHERE operation=? AND state='checking'").run(state, operation);
+        db.prepare("UPDATE recoveries SET state=? WHERE operation=? AND state IN ('checking','receipt-unknown')").run(state, operation);
         db.prepare(`UPDATE incidents SET state='open' WHERE state='recovering' AND
           id=(SELECT incident FROM recoveries WHERE operation=?) AND
           NOT EXISTS (SELECT 1 FROM recoveries WHERE incident=incidents.id AND state='checking')`).run(operation);
       });
     },
+    deadlines(hub: string) {
+      return db.prepare("SELECT run FROM incidents WHERE component='deadline' AND hub=? AND state<>'resolved' LIMIT 256")
+        .all(hub).map(({ run }) => Number(run));
+    },
     recoveries() {
-      return db.prepare("SELECT * FROM recoveries ORDER BY at DESC LIMIT 30").all();
+      return db.prepare(`SELECT r.operation,r.incident,r.at,r.state,r.reason,r.authorization,r.attempts,i.reference,i.operation AS original,i.state AS incidentState
+        FROM recoveries r JOIN incidents i ON i.id=r.incident ORDER BY r.at DESC LIMIT 30`).all();
     },
   };
 }

@@ -16,6 +16,9 @@
     "hub": "node --disable-warning=ExperimentalWarning scripts/hub.ts",
     "test:memory-browser": "node scripts/browser-router-memory.mjs",
     "watchdog": "node watchdog/main.ts",
+    "service": "node services/main.ts",
+    "test:service-soak": "node scripts/service-soak.mjs",
+    "test:worker-runtime": "node scripts/service-worker-smoke.mjs",
     "test:watchdog-browser": "node scripts/browser-watchdog.mjs"
   },
   "dependencies": {
