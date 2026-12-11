@@ -118,3 +118,5 @@ Watchdog 默认监听 `127.0.0.1:4176`。可通过环境变量 `AUTOLOOP_WATCHDO
 已有账户可用 `npm run service -- doctor` 检查目录、端口和组件，然后用 `npm run service -- start` 启动管理器。控制台的「设置 → 后台运行」显示就绪状态和最近恢复记录。登录自启动由用户显式设置。
 
 [安装与首次使用](INSTALLATION.md) · [服务管理](SERVICE_MANAGEMENT.md) · [备份与升级](BACKUP_AND_UPGRADE.md)
+
+RC2 的「后台运行」显示维护状态、正在等待的任务、最近完整备份和监督健康。操作步骤见 [服务管理](SERVICE_MANAGEMENT.md)。

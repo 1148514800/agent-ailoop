@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { maintenance, upgradeFile, verifyNoLocalAgent } from "./maintenance.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import { statSync, renameSync, rmSync, appendFileSync, existsSync } from "node:fs";
@@ -11,10 +13,10 @@ import { watchdogBody, watchdogReply } from "../watchdog/service.ts";
 import { jsonResponse } from "../watchdog/monitor.ts";
 import { readToken } from "../watchdog/settings.ts";
 import type { State } from "../shared/types.ts";
-import type { ConsoleSupervision } from "../shared/watchdog.ts";
-import { address, components, directory, home, mac, makePrivate, ports, readLocal, root, sameSignature, settings, token, version, writeLocal, type Component } from "./config.ts";
+import type { ConsoleSupervision, WatchdogPage } from "../shared/watchdog.ts";
+import { address, components, directory, home, mac, makePrivate, ports, readLocal, root, sameSignature, settings, serviceEnvironment, token, version, writeLocal, type Component } from "./config.ts";
 
-type RecordEntry = { since: number; exits: number[]; status: string };
+type RecordEntry = { since: number; exits: number[]; status: string; instance?: string; pid?: number; root?: string };
 type StateFile = { [K in Component]?: RecordEntry };
 type Options = { autostart?: boolean };
 const serviceDir = join(directory, "logs");
@@ -76,6 +78,15 @@ async function probe(name: Component) {
     return "other";
   }
 }
+export async function supervisionHealth() {
+  const response = await fetch(address(ports.watchdog) + "/status", {
+    redirect: "error", signal: AbortSignal.timeout(2500), headers: { authorization: "Bearer " + readToken(home) },
+  });
+  const page = await jsonResponse<WatchdogPage>(response, 1024 * 1024);
+  return Object.fromEntries(Object.entries(page.health).map(([name, item]) =>
+    [name, Date.now() - item.at <= Math.max(30000, page.settings.interval * 3) ? item.state : "stale"]));
+}
+
 export async function pendingState() {
   const guardPort = ports.console;
   const supervision = async () => {
@@ -106,6 +117,7 @@ export function createManager(options: Options = {}) {
   let serial = Promise.resolve();
   let closing = false;
   const started = Date.now();
+  const instance = randomUUID();
   const serialized = <T>(execute: () => Promise<T>) => {
     const request = serial.then(execute);
     serial = request.then(() => {}, () => {});
@@ -116,7 +128,9 @@ export function createManager(options: Options = {}) {
     const previous = prior[name];
     const exits = (previous?.exits ?? []).filter((at) => now - at < windowMs);
     if (failed) exits.push(now);
-    prior[name] = { status, exits: exits.slice(-MAX_FAILURES), since: now };
+    const child = children.get(name);
+    prior[name] = { ...previous, status, exits: exits.slice(-MAX_FAILURES), since: now,
+      ...(child && { instance, pid: child.pid, root }) };
     writeLocal(stateFile, prior);
     log("manager", failed ? "WARN" : "INFO", name + " " + status);
   }
@@ -161,6 +175,17 @@ export function createManager(options: Options = {}) {
       if (manual) throw Error("本机 Worker 由 Hub 进程承载，或尚未登记。");
       return;
     }
+    if (previous?.instance && previous.instance !== instance && previous.pid &&
+        !["stopped", "exited", "circuit-open"].includes(previous.status)) {
+      try {
+        process.kill(previous.pid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw Error(pub[name] + " 原进程身份待人工核对。");
+        if (name === "hub" || name === "worker") await verifyNoLocalAgent();
+        previous.pid = undefined;
+      }
+      if (previous.pid) throw Error(pub[name] + " 原进程仍可能存活，请用原启动方式处理。");
+    }
     if (name === "worker") {
       const snapshot = await hubState();
       const agents = new Set(snapshot.state.agents.filter(({ worker }) => worker === snapshot.hub.localWorker).map(({ id }) => id));
@@ -176,13 +201,13 @@ export function createManager(options: Options = {}) {
       if (!/^(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(configuration.hub?.listen ?? "")) throw Error("本机 Hub 必须使用回环地址。");
     }
     if (name === "console" && !existsSync(join(root, "dist", "index.html"))) throw Error("请先构建 Console。");
-    if (manual) {
-      clearTimeout(timers.get(name));
-      prior[name] = { exits: [], since: Date.now(), status: "starting" };
-    }
+    if (manual) clearTimeout(timers.get(name));
     desired.add(name);
+    const upgrade = readLocal<{ token?: string }>(upgradeFile, {});
+    const env: NodeJS.ProcessEnv = serviceEnvironment();
+    if (name === "hub" && upgrade.token) env.AGENT_AUTOLOOP_EXPECT_MAINTENANCE = upgrade.token;
     const child = spawn(process.execPath, scripts[name].map((part, i) => i === 0 ? join(root, part) : part), {
-      cwd: root, env: { ...process.env, AGENT_AUTOLOOP_HOME: home }, stdio: ["ignore","pipe","pipe"], windowsHide: true,
+      cwd: root, env, stdio: ["ignore","pipe","pipe"], windowsHide: true,
     });
     children.set(name, child);
     let lastNotice = 0;
@@ -213,35 +238,46 @@ export function createManager(options: Options = {}) {
     const observed = await Promise.all(components.map(async (name) => {
       const health = await probe(name);
       return { name, health, ownership: children.has(name) ? "managed" : health === "ready" ? "external" : "none",
+        previousInstance: !children.has(name) && health === "ready" && !!prior[name]?.instance,
         pid: children.get(name)?.pid ?? null, recovery: prior[name] ?? null };
     }));
     const hub = await hubState().catch(() => null);
-    return { version: version(), milestone: "1.0.0-rc", platform: process.platform, root, started, components: observed,
+    const upgrade = readLocal<{ phase?: string }>(upgradeFile, {});
+    const monitored = await supervisionHealth().catch(() => ({}));
+    return { version: version(), milestone: "1.0.0-rc2", maintenance: hub?.state.maintenance ?? "unknown",
+      upgrade: upgrade.phase ?? null, lastBackup: readLocal<{ at?: string }>(join(directory, "last-backup.json"), {}).at ?? null,
+      work: await pendingState(), monitored, platform: process.platform, root, started, components: observed,
       settings: settings(), autoStart: options.autostart === true, expectedHub: bundledHubCommit,
       hub: hub && { commit: hub.commit, sequence: hub.state.seq, workers: [...new Set(hub.state.agents.filter(({ online }) => online).map(({ worker }) => worker))].length } };
   }
-  async function start(name?: Component) {
+  async function start(name?: Component, resume = false, manual = true) {
     const errors: string[] = [];
-    const tryUp = async (target: Component) => { try { await up(target, true); } catch (error) { errors.push((error as Error).message); } };
+    const tryUp = async (target: Component) => { try { await up(target, manual); } catch (error) { errors.push((error as Error).message); } };
     if (!name || name === "hub") await tryUp("hub");
     if (name === "worker") await tryUp("worker");
     if (!name && await probe("worker") === "down") await tryUp("worker");
     if (name === "console" || !name && await probe("hub") === "ready") await tryUp("console");
     if (name === "watchdog" || !name && settings().watchdog) await tryUp("watchdog");
     if (errors.length) throw Error(errors.join(" "));
+    if (resume && !existsSync(upgradeFile) && children.has("hub") && (!name || name === "hub")) {
+      const gate = await maintenance();
+      if (gate.phase === "frozen" && gate.token) {
+        const state = await hubState();
+        if (!state.state.hubIdentity || state.commit !== bundledHubCommit) throw Error("Hub 身份尚未验证，维护门禁保持关闭。");
+        await maintenance("normal", gate.token);
+      }
+    }
   }
   async function stop(name?: Component, force = false) {
     const impact = await pendingState();
-    if ((!name || name === "hub" || name === "worker") && (children.has("hub") || children.has("worker")) && !force &&
-        (impact.running === null || impact.unknownRuns === null || impact.running || impact.unknownRuns)) {
-      throw Error("Hub 或 Worker 存在正在运行、结果未知或无法核对的任务。保留进程以便核对。");
+    const stopsExecution = (["hub", "worker"] as const).some(target => (!name || target === name) && children.has(target));
+    if (stopsExecution && !force) {
+      const gate = await maintenance("draining");
+      await verifyNoLocalAgent();
+      await maintenance("frozen", gate.token!);
     }
     log("manager", "INFO", "已确认停止范围 " + (name ?? "全部") + " " + JSON.stringify(impact));
     for (const target of [...components].reverse()) if (!name || name === target) {
-      if ((target === "hub" || target === "worker") && children.has(target) && !force) {
-        const latest = await hubState();
-        if (latest.state.runs.some(({ state }) => active.includes(state))) throw Error("停止前检测到新执行或未知任务，请先核对。");
-      }
       await down(target);
     }
     return impact;
@@ -272,9 +308,20 @@ export function createManager(options: Options = {}) {
       if (target !== undefined && !components.some((component) => component === target)) throw Error("组件名称无效。");
       const name = target as Component | undefined;
       const result = await serialized(async () => {
-        if (body.action === "start") await start(name);
+        if (body.action === "start") await start(name, body.resume !== false);
+        else if (body.action === "drain") {
+          const gate = await maintenance("draining");
+          await verifyNoLocalAgent();
+          await maintenance("frozen", gate.token!);
+        }
+        else if (body.action === "resume") {
+          if (existsSync(upgradeFile)) throw Error("升级尚待核对，请保持维护模式。");
+          if (!children.has("hub")) throw Error("请由 Hub 所有者恢复运行。");
+          const gate = await maintenance();
+          if (gate.token) await maintenance("normal", gate.token);
+        }
         else if (body.action === "stop") await stop(name, body.force === true);
-        else if (body.action === "restart" && name) { await stop(name, body.force === true); await start(name); }
+        else if (body.action === "restart" && name) { await stop(name, body.force === true); await start(name, true); }
         else if (body.action === "shutdown") { await stop(undefined, body.force === true); closing = true; }
         else if (body.action === "settings" && typeof body.recover === "boolean" && typeof body.watchdog === "boolean") {
           writeLocal(join(directory,"settings.json"), { recover: body.recover, watchdog: body.watchdog });
@@ -289,7 +336,7 @@ export function createManager(options: Options = {}) {
   });
   server.once("close", () => lock.close());
   server.requestTimeout = 6000;
-  return { server, async initialize() { if (options.autostart) await serialized(() => start()).catch(() => {}); },
+  return { server, async initialize() { if (options.autostart) await serialized(() => start(undefined, false, false)).catch(() => {}); },
     async shutdown() {
       await serialized(async () => {
         if (closing) return;

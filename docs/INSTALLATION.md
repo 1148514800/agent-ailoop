@@ -19,3 +19,5 @@ npm run service -- start
 产品里程碑为 v1.0.0 RC。原有 npm 包版本 `1.0.0` 是内部包元数据，正式发布依据验收报告中的门禁。
 
 [后台运行和平台说明](SERVICE_MANAGEMENT.md)
+
+RC2 升级和恢复流程见 [备份、升级与回退](BACKUP_AND_UPGRADE.md)。

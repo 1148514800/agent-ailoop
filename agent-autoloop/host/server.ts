@@ -94,7 +94,8 @@ export function makeHandler(commit = "dev") {
       "SELECT MIN(json_extract(data, '$.at')) AS at FROM projections WHERE collection='due'",
     );
     // Whatever the failed tick left is overdue, so it would go at once; and nothing else coming along may lose the retry.
-    const next = retryAt ?? Math.min(due?.at ?? Infinity, ...[...waiting].map((waiter) => waiter.until));
+    const dueAt = hub.maintenance().phase === "normal" ? due?.at : undefined;
+    const next = retryAt ?? Math.min(dueAt ?? Infinity, ...[...waiting].map((waiter) => waiter.until));
     if (!Number.isFinite(next)) return;
     timer = setTimeout(fire, Math.max(0, Math.min(LONGEST_TIMER, next - Date.now())));
   };
@@ -115,6 +116,13 @@ export function makeHandler(commit = "dev") {
     environment: hub.environment,
     dispatch: hub.execute,
     state: hub.stateOf,
+    maintenance(change, authorize) {
+      if (!change) return hub.maintenance();
+      const result = hub.changeMaintenance(change.phase, change.token, authorize!);
+      wake();
+      arm();
+      return result;
+    },
     skipped: hub.skipped,
     why: hub.why,
     card: hub.cardByToken,

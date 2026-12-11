@@ -68,6 +68,11 @@ async function hubRequest<T>(hub: Hub, path: string, key: string, signal: AbortS
       ...(submission && { method: "POST", body: JSON.stringify(submission.body) }),
     });
     if (!response.ok) {
+      if (submission && response.status === 409 &&
+          (await response.clone().json().catch(() => null))?.error === "中台正在维护，操作未提交。") {
+        await response.body?.cancel();
+        throw new RouterError(409, "中台正在维护，任务未提交。");
+      }
       await response.body?.cancel();
       if (response.status === 404 && path.startsWith("/v1/events?key=")) return undefined as T;
       if (response.status === 401 || response.status === 403) {
@@ -137,6 +142,7 @@ async function activeState(hub: Hub, signal: AbortSignal) {
 
 async function guardRevision(hub: Hub, rules: Rules, signal: AbortSignal, waitForReload = false) {
   const active = await activeState(hub, signal);
+  if (active.maintenance && active.maintenance !== "normal") throw new PreDispatchRetry("中台正在维护，任务未提交。");
   if (active.rulesRevision !== rulesRevision(rules)) {
     if (waitForReload) throw new PreDispatchRetry("等待中台加载已核对的本机规则。");
     throw new RouterError(409, "中台当前生效的规则与本机文件不一致。请确认规则路径并等待中台加载。任务未提交。");

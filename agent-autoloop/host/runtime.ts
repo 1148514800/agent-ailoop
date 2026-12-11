@@ -9,7 +9,7 @@ import { privateDirectory } from "./files.ts";
 import { skippedOf, stateOf as state, viewStatements } from "./state.ts";
 import { cardHash, digest, whose as keyHolder } from "../kernel/credentials.ts";
 import { decide } from "../kernel/decide.ts";
-import { NotFound } from "../kernel/errors.ts";
+import { Conflict, NotFound } from "../kernel/errors.ts";
 import { initialize, rows, statement, type Fact, type Row, type Table } from "../kernel/evolve.ts";
 import * as query from "../kernel/query.ts";
 import { commitLatest, openView } from "../kernel/store.ts";
@@ -38,6 +38,66 @@ export const db = new DatabaseSync(join(HOME, "hub.db"));
 db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
 db.function("card_hash", { deterministic: true }, (id, at) => cardHash(environment, id, at));
 initialize(db);
+db.exec(`CREATE TABLE IF NOT EXISTS service_maintenance (
+  id INTEGER PRIMARY KEY CHECK(id=1), phase TEXT NOT NULL, token TEXT NOT NULL
+)`);
+
+export function maintenance() {
+  const row = db.prepare("SELECT phase,token FROM service_maintenance WHERE id=1").get() as
+    { phase: "draining" | "frozen"; token: string } | undefined;
+  return row ?? { phase: "normal" as const, token: null };
+}
+
+const expectedMaintenance = process.env.AGENT_AUTOLOOP_EXPECT_MAINTENANCE;
+if (expectedMaintenance && maintenance().token !== expectedMaintenance) {
+  throw new Conflict("数据目录与待验证的维护状态不一致，中台未启动。");
+}
+
+export function changeMaintenance(phase: string, token: unknown, check: (latest: ReturnType<typeof getView>) => void) {
+  let result = maintenance();
+  current = commitLatest(db, format, (view) => {
+    check(view);
+    result = maintenance();
+    if (phase === "draining") {
+      if (result.phase === "normal") {
+        db.prepare("INSERT INTO service_maintenance VALUES(1,'draining',?)").run(randomBytes(24).toString("hex"));
+      }
+    } else {
+      if (result.phase === "normal") {
+        if (phase === "normal") return [];
+        throw new Conflict("请先进入维护模式。");
+      }
+      if (result.token !== token) throw new Conflict("维护身份已变化。");
+      if (phase === "normal") db.exec("DELETE FROM service_maintenance");
+      else {
+        if (rows(view, "runs", { state: ["claimed", "unknown"] }, 1).length) {
+          throw new Conflict("还有执行中或结果未知的任务，保持排空状态。");
+        }
+        db.exec("UPDATE service_maintenance SET phase='frozen' WHERE id=1");
+      }
+    }
+    result = maintenance();
+    return [];
+  });
+  return result;
+}
+
+const maintenanceAllowed = new Set([
+  "heartbeat",
+  "channelSeen",
+  "started",
+  "finish",
+  "restoreReport",
+  "cancel",
+  "resolve",
+  "nextCard",
+  "delivered",
+  "failed",
+  "removeKey",
+  "key",
+  "rules",
+  "rulesError",
+]);
 
 // Other processes must see either the old views or the new ones, never the gap between DROP and CREATE.
 db.exec(`BEGIN IMMEDIATE; ${viewStatements.join(";")}; COMMIT`);
@@ -92,6 +152,15 @@ export function execute(
   let value: any;
   current = commitLatest(db, format, (latest) => {
     check?.(latest);
+    if (
+      maintenance().phase !== "normal" &&
+      !maintenanceAllowed.has(type) &&
+      !(type === "controlRun" && args[1]?.kind === "stop")
+    ) {
+      if (type === "claimNext") value = null;
+      else if (type !== "tick") throw new Conflict("中台正在维护，操作未提交。");
+      return [];
+    }
     ({ facts, value } = decide(latest, { type, args }, now, environment));
     return facts;
   });
@@ -162,6 +231,8 @@ export function stateOf(now = Date.now(), before?: number) {
     const configuration = query.configuration(latest);
     return {
       seq: latest.seq,
+      hubIdentity: digest("hub-installation:" + environment.secret),
+      maintenance: maintenance().phase,
       rulesRevision: rulesRevision(configuration),
       ruleExecutionOverrides: true,
       ruleProviderOverrides: true,
