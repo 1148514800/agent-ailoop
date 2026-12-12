@@ -133,7 +133,7 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
     await project.getByRole("option", { name: "简洁验收工程" }).waitFor({ state: "attached" });
     assert.equal(await project.locator("option:checked").textContent(), "简洁验收工程");
     await button("管理项目 简洁验收工程").click();
-    await button("移除项目").click();
+    await page.getByRole("menuitem", { name: "移除项目", exact: true }).click();
     await button("确认移除").click();
     await project.getByRole("option", { name: "简洁验收工程" }).waitFor({ state: "detached" });
 

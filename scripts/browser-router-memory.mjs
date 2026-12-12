@@ -116,8 +116,40 @@ try {
   };
   const project = panel.getByLabel("会话项目");
   await project.locator("option[value=game-box]").waitFor({ state: "attached" });
-  await project.selectOption("game-box");
-  await send("请记住项目代号是琥珀星。");
+  const startInProject = async () => {
+    await page.getByRole("button", { name: "管理项目 game-box", exact: true }).click();
+    await page.locator("aside.sidebar").dispatchEvent("scroll");
+    await page.getByRole("menuitem", { name: "创建会话" }).click();
+    await project.waitFor();
+    assert.equal(await project.inputValue(), "game-box");
+    assert.equal(await panel.getByLabel("执行策略").inputValue(), "chat");
+  };
+  await page.getByRole("button", { name: "新建任务", exact: true }).click();
+  await project.waitFor({ state: "detached" });
+  await startInProject();
+  await panel.getByLabel("执行策略").selectOption("smart");
+  await page.setViewportSize({ width: 375, height: 812 });
+  const controls = panel.locator(".compose-options");
+  assert.ok(await controls.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await page.getByRole("button", { name: "打开导航" }).click();
+  await startInProject();
+  await page.getByRole("button", { name: "关闭导航" }).waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 1360, height: 960 });
+  await panel.getByLabel("执行策略").selectOption("smart");
+  await project.selectOption("default");
+  assert.equal(await panel.getByLabel("执行策略").inputValue(), "chat");
+  await startInProject();
+  if (process.argv.includes("--screenshots")) {
+    await mkdir(output, { recursive: true });
+    await page.screenshot({ path: join(output, "project-chat.png") });
+  }
+  const firstMessage = await send("请记住项目代号是琥珀星。");
+  const saved = await (await page.request.get(firstMessage.url.slice(0, -"/messages".length))).json();
+  assert.equal(saved.conversation.projectId, "game-box");
+  assert.equal(saved.conversation.policy, "chat");
+  const choices = await (await page.request.get(base + "/api/router/projects")).json();
+  assert.ok(saved.conversation.projectScope);
+  assert.equal(saved.conversation.projectScope, choices.projects.find(item => item.id === "game-box").scope);
   await send("记得代号吗？");
   await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
   assert.equal((await (await page.request.get(base + "/api/router/config")).json()).connection, "verified");

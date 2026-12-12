@@ -134,7 +134,7 @@ try {
   const add = () => rail.getByRole("button", { name: "添加项目", exact: true }).click();
   const remove = async (name) => {
     await rail.getByRole("button", { name: "管理项目 " + name, exact: true }).click();
-    await rail.getByRole("button", { name: "移除项目", exact: true }).click();
+    await page.getByRole("menuitem", { name: "移除项目", exact: true }).click();
   };
   const routerPanel = page.locator(".router-panel");
   const project = routerPanel.getByLabel("目标项目");

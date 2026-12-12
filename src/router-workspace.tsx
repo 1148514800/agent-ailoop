@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { FolderOpen, Folder, History, Plus, Search, X } from "lucide-react";
+import { FolderOpen, Folder, History, Plus, Search, SquarePen, FolderMinus, X } from "lucide-react";
 import { routerProjectOf } from "../shared/router.ts";
 import type { RouterHistory, RouterProject } from "../shared/router.ts";
 import type { State } from "../shared/types.ts";
 import { api, messageOf, runLabels, runStatus } from "./data.ts";
 import { mergeRuns } from "./model.ts";
-import { HistoryActions } from "./history-actions.tsx";
+import { HistoryActions, SidebarActions } from "./history-actions.tsx";
 import type { useConversations } from "./router-conversations.tsx";
 import type { Action } from "./ui.tsx";
 import { RouterProjectDialog } from "./router-project-dialog.tsx";
@@ -122,16 +122,15 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
 
 export type RouterWorkspace = ReturnType<typeof useRouterWorkspace>;
 
-export function ProjectSidebar({ work, active, targetProject, select, open, add, remove, simple,
+export function ProjectSidebar({ work, active, targetProject, select, pending, open, add, remove, simple,
   list, conversation, openConversation, leave, csrf }: {
   list: ReturnType<typeof useConversations>; conversation: string | null; openConversation(id: string): void; leave(): void; csrf: string;
   simple: boolean;
-  work: RouterWorkspace; active: number | null; targetProject: string; select(project: RouterProject): void; open(id: number): void;
+  work: RouterWorkspace; active: number | null; targetProject: string; pending: boolean; select(project: RouterProject, createChat?: boolean): void; open(id: number): void;
   add(): void; remove(project: RouterProject): void;
 }) {
   const [search, setSearch] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const [menu, setMenu] = useState<string | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [more, setMore] = useState(false);
   const filter = search?.trim().toLowerCase() ?? "";
@@ -214,18 +213,24 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
           const expanded = !!filter || list.archived || !(collapsed[project.id] ??
             (project.id !== targetProject && !sessions.some(item => item.id === conversation)));
           const Icon = expanded ? FolderOpen : Folder;
+          function chooseProject(createChat = false) {
+            if (pending) return;
+            if (createChat) query(null);
+            setCollapsed(previous => ({ ...previous, [project.id]: false }));
+            select(project, createChat);
+          }
           return <div key={project.id} className="rail-project">
             <div className="project-row" data-selected={targetProject === project.id}>
               <button type="button" className="project-toggle" aria-label={(expanded ? "折叠 " : "展开 ") + project.name}
                 aria-expanded={expanded} onClick={() => setCollapsed((previous) => ({ ...previous, [project.id]: expanded }))}><Icon size={17} /></button>
               <button type="button" className="project-name" title={project.name} aria-pressed={targetProject === project.id}
-                onClick={() => { select(project); setMenu(null); setCollapsed((previous) => ({ ...previous, [project.id]: false })); }}><span>{project.name}</span></button>
-              {project.directory && <button type="button" className="project-menu-button" aria-label={"管理项目 " + project.name} aria-expanded={menu === project.id}
-                onClick={() => setMenu(menu === project.id ? null : project.id)}>···</button>}
+                onClick={() => chooseProject()}><span>{project.name}</span></button>
+              <SidebarActions className="project-menu-button" label={"管理项目 " + project.name} menu="项目操作" items={[
+                { name: "创建会话", icon: SquarePen, disabled: pending || work.loading || !!project.error || !project.scope,
+                  run: () => chooseProject(true) },
+                ...(project.directory ? [{ name: "移除项目", icon: FolderMinus, danger: true, run: () => remove(project) }] : []),
+              ]} />
             </div>
-            {menu === project.id && <div className="project-menu">
-              <button type="button" onClick={() => { setMenu(null); remove(project); }}>移除项目</button>
-            </div>}
             {expanded && [...sessions.map(item => ({ at: item.updated, row: chatLink(item) })),
               ...children.map(item => ({ at: Date.parse(item.run.createdAt), row: taskLink(item) }))]
               .sort((a, b) => b.at - a.at).map(item => item.row)}

@@ -222,10 +222,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         <a className="rail-command" href="#router?global=watchdog" aria-current={watchdog ? "page" : undefined} onClick={() => setMobileNav(false)}><ShieldCheck size={16} />系统监督</a>
         <a className="rail-command" href="#router?global=inbox" aria-current={inbox ? "page" : undefined} onClick={() => setMobileNav(false)}><Inbox size={16} />待处理事项</a>
         <ProjectSidebar list={conversations} conversation={conversationId} openConversation={openConversation}
-        leave={() => navigate("#router")} csrf={csrf} simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
+        leave={() => navigate("#router")} csrf={csrf} simple={simple} work={work} active={activeTask} targetProject={targetProject} pending={routerPending} select={(project, createChat) => {
         if (routerPending) return;
         work.setProjectId(project.id);
-        if (independent) freshTask(); else freshConversation();
+        if (independent && !createChat) freshTask(); else freshConversation();
       }} open={(id) => navigate("#router/" + id)} add={addProject} remove={(project) => { setMobileNav(false); setRemoving(project); }} />
       </div>
       <nav aria-label="主导航" className="rail-management">

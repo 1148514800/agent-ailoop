@@ -1,4 +1,4 @@
-import { ArrowUp, Bot, Folder, SlidersHorizontal } from "lucide-react";
+import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
@@ -213,7 +213,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
   sidebarTitle?: string; open(id: string): void; changed(): void;
 }) {
   const [page, setPage] = useState<RouterConversationPage | null>(null);
-  const [target, setTarget] = useState(projects.some(({ id, scope, error }) => id === selected && scope && !error) ? selected : "");
+  const [target, setTarget] = useState(() => projects.find(({ id, scope, error }) => id === selected && scope && !error));
   const [message, setMessage] = useState("");
   const [linkedPlan, setLinkedPlan] = useState("auto");
   const [policy, setPolicy] = useState<ExecutionPolicy>("chat");
@@ -234,7 +234,8 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
   const conversation = page?.conversation;
   const currentProject = conversation
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
-    : projects.find(({ id, scope, error }) => id === target && scope && !error);
+    : projects.find(({ id, scope, error }) => id === target?.id && scope === target.scope && !error);
+  const staleTarget = !id && !!target && !currentProject;
 
   async function action(work: () => Promise<void>) {
     setBusy(true);
@@ -262,7 +263,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
   function send(again?: Draft) {
     const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
       ...(message.startsWith("请发起独立新任务，关联任务 ") && { executionProfile: linkedPlan }) };
-    if (busy || !next.content) return;
+    if (busy || staleTarget || !next.content) return;
     follow.current = true;
     composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
     setDraft(next);
@@ -316,14 +317,22 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
     return () => clearInterval(timer);
   }, [pending, recovering, busy]);
 
-  const strategy = <label><SlidersHorizontal size={15} /> <select aria-label="执行策略" value={conversation?.policy ?? policy}
-        disabled={busy || !!draft || conversation?.archived != null || (!currentProject && (conversation?.policy ?? policy) === "chat")}
-        onChange={(event) => {
-          const next = event.target.value as ExecutionPolicy;
-          if (conversation) edit({ policy: next }); else setPolicy(next);
-        }}>
-        <option value="chat">仅聊天</option><option value="smart">智能执行</option>
-      </select></label>;
+  const mode = conversation?.policy ?? policy;
+  const ModeIcon = mode === "smart" ? Sparkles : MessageCircle;
+  const strategy = <label className="compose-choice mode-choice" data-smart={mode === "smart"}
+    title={!currentProject ? "选择项目后可开启智能执行" : mode === "smart" ? "根据需要交给助手执行" : "仅聊天，不执行任务"}>
+    <ModeIcon size={15} aria-hidden="true" />
+    <span aria-hidden="true">{mode === "smart" ? "智能执行" : "仅聊天"}</span>
+    <ChevronDown size={13} aria-hidden="true" />
+    <select aria-label="执行策略" value={mode}
+      disabled={busy || !!draft || staleTarget || conversation?.archived != null || (!currentProject && mode === "chat")}
+      onChange={(event) => {
+        const next = event.target.value as ExecutionPolicy;
+        if (conversation) edit({ policy: next }); else setPolicy(next);
+      }}>
+      <option value="chat">仅聊天</option><option value="smart">智能执行</option>
+    </select>
+  </label>;
   return <section className={"conversation-panel " + (id || draft ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
     {(id || !draft) && <header>
       {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
@@ -415,12 +424,25 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
           if (!pending && !draft && !event.repeat) send();
         }} />
 
-      {!id && !draft && <div className="compose-options"><label><Folder size={15} /><select aria-label="会话项目" value={target} onChange={(event) => { setTarget(event.target.value); setPolicy("chat"); }}>
-        <option value="">普通聊天（不绑定项目）</option>
-        {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
-      </select></label>{strategy}</div>}
+      {staleTarget && <small role="alert" className="workspace-warning">项目工作区已变更或暂不可用，请重新选择项目。</small>}
+      {!id && !draft && <div className="compose-options">
+        <label className="compose-choice workspace-choice" data-bound={!!currentProject} title={currentProject?.name ?? "选择项目工作区"}>
+          <Folder size={16} aria-hidden="true" />
+          <span aria-hidden="true">{currentProject?.name ?? "选择项目"}</span>
+          <ChevronDown size={13} aria-hidden="true" />
+          <select aria-label="会话项目" value={staleTarget ? "!" : currentProject?.id ?? ""} onChange={(event) => {
+            setTarget(projects.find(project => project.id === event.target.value));
+            setPolicy("chat");
+          }}>
+            {staleTarget && <option value="!" disabled>请重新选择工作区</option>}
+            <option value="">普通聊天（不绑定项目）</option>
+            {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+          </select>
+        </label>
+        {strategy}
+      </div>}
       <button type="submit" aria-label={draft && !busy ? "重试发送" : "发送消息"}
-        disabled={busy || pending || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
+        disabled={busy || pending || staleTarget || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
     </form>}
   </section>;
 }

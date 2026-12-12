@@ -393,12 +393,9 @@ dialog::backdrop { background: var(--overlay); }
 .project-row[data-selected="true"] { background: var(--hover); }
 .project-row[data-selected="true"] .project-name { color: var(--text); }
 .project-toggle, .project-menu-button { flex: 0 0 28px; justify-content: center; height: 34px; border-radius: 7px; }
-.project-menu-button { font-size: 19px; line-height: 1; }
+.project-menu-button { padding: 0; }
 .project-name { flex: 1; padding: 0 3px; height: 34px; border-radius: 7px; font-weight: 570; }
 .project-name span, .project-task > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.project-menu { margin: 2px 2px 4px 28px; padding: 3px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
-.project-menu button { display: block; width: 100%; color: var(--red); background: none; border: 0; text-align: left; padding: 6px 8px; border-radius: 6px; }
-.project-menu button:hover { background: var(--hover); }
 .project-task { display: flex; align-items: center; gap: 8px; color: var(--muted); margin: 2px 0 2px 26px; padding: 5px 7px; min-height: 30px; border-radius: 7px; font-size: .88rem; }
 .project-task:hover, .project-task[aria-current] { background: var(--hover); color: var(--text); }
 .project-task[aria-current] { font-weight: 620; }
@@ -556,7 +553,7 @@ dialog::backdrop { background: var(--overlay); }
   width: min(100%, 1040px); margin: 0 auto; padding: clamp(16px, 3vw, 36px);
   display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 20px;
 }
-.conversation-panel > header, .task-line, .compose-options, .compose-options label, .conversation-panel header label {
+.conversation-panel > header, .task-line, .compose-options {
   display: flex; align-items: center; flex-wrap: wrap; gap: 9px;
 }
 .conversation-panel h1 { font-size: 1.75rem; margin-right: auto; overflow-wrap: anywhere; }
@@ -594,7 +591,7 @@ dialog::backdrop { background: var(--overlay); }
 .chat-thread > header { color: var(--muted); font-size: .9rem; }
 .chat-thread h1 { flex-basis: 100%; font-size: 1.35rem; color: var(--text); }
 .chat-thread header label { margin-left: auto; }
-.chat-thread header button, .conversation-panel .compose-options select { background: transparent; border-color: transparent; }
+.chat-thread header button { background: transparent; border-color: transparent; }
 .conversation-messages { display: grid; align-content: start; gap: 24px; }
 .conversation-messages:empty { display: none; }
 .conversation-turn { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; min-width: 0; overflow-wrap: anywhere; }
@@ -619,9 +616,26 @@ dialog::backdrop { background: var(--overlay); }
 .conversation-compose textarea:focus-visible { outline: none; }
 .conversation-compose textarea { border: 0; background: transparent; padding: 6px 5px; resize: vertical; min-height: 52px; width: 100%; font-size: 1.08rem; }
 .chat-start textarea { grid-column: 1 / -1; min-height: 76px; }
-.compose-options { min-width: 0; gap: 4px; }
-.compose-options label { flex-wrap: nowrap; gap: 0; padding-left: 6px; background: var(--raised); border-radius: 10px; }
-.compose-options select { text-overflow: ellipsis; }
+.compose-options { min-width: 0; min-height: 36px; flex-wrap: nowrap; gap: 8px; }
+.conversation-panel .compose-choice {
+  position: relative; display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%;
+  min-height: 34px; padding: 0 10px 0 12px; border: 1px solid var(--line); border-radius: 100px;
+  background: color-mix(in srgb, var(--text) 3%, var(--surface)); color: var(--text); font-weight: 500;
+  transition: background-color .15s, border-color .15s;
+}
+.compose-choice span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.compose-choice svg { flex: none; }
+.compose-choice svg:last-of-type { color: var(--muted); }
+.compose-choice select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.compose-choice select:disabled { cursor: default; }
+.compose-choice:has(select:disabled) { color: var(--muted); background: transparent; }
+.compose-choice:focus-within { outline: 2px solid var(--blue); outline-offset: 2px; }
+.compose-options .workspace-choice { max-width: min(55%, 320px); }
+.workspace-choice[data-bound=true] svg:first-child { color: var(--blue); }
+.mode-choice { flex: none; }
+.mode-choice[data-smart=true] { color: var(--violet); background: var(--violet-bg); border-color: transparent; }
+.compose-choice:hover:has(select:enabled) { border-color: var(--strong-line); background: var(--hover); }
+.conversation-compose .workspace-warning { grid-column: 1 / -1; color: var(--amber); }
 .conversation-compose > label { grid-column: 1 / -1; }
 .conversation-compose > button { display: grid; place-items: center; min-width: 36px; min-height: 36px; background: var(--text); color: var(--bg); border: none; border-radius: 22px; }
 .conversation-compose > button:hover:not(:disabled) { background: var(--muted); }
@@ -632,7 +646,9 @@ dialog::backdrop { background: var(--overlay); }
   .conversation-panel { gap: 15px; }
   .conversation-task { padding: 12px; }
   .conversation-panel select, .conversation-compose textarea { font-size: 16px; }
-  .compose-options { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; }
+  .compose-options { gap: 5px; }
+  .compose-options .compose-choice { gap: 4px; padding: 0 8px; min-height: 36px; }
+  .compose-options .workspace-choice { max-width: 55%; }
   .conversation-compose { padding: 9px; }
   .chat-thread header label { margin-left: 0; }
 }
@@ -711,7 +727,8 @@ dialog::backdrop { background: var(--overlay); }
 }
 .history-popup button { width: 100%; gap: 11px; padding: 9px 12px; border-radius: 10px; }
 .history-popup button:hover, .history-popup button:focus-visible { background: var(--hover); outline: none; }
-.history-popup button:last-child { color: var(--red); }
+.history-popup button.danger { color: var(--red); }
+.history-popup button:disabled { opacity: .5; cursor: default; background: transparent; }
 @media (hover:hover) and (pointer:fine) {
   .history-row:not(:hover,:has(:focus-visible,[aria-expanded=true])) .history-more,
   .project-row:not(:hover,:has(:focus-visible)) .project-menu-button[aria-expanded=false] { opacity: 0; }
