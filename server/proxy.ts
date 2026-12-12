@@ -146,6 +146,26 @@ async function pipeFacts(upstream: Response, res: ServerResponse, signal: AbortS
   }
 }
 
+// Only these routes share the same session lifetime, body format and Router authority.
+type RouterAction = (router: RouterHandler, signal: AbortSignal, body: Row, origin: string) => Promise<unknown>;
+const routerActions = new Map<string, RouterAction>([
+  ["GET /api/router/agent-models", (router, signal) => router.agentModels(signal)],
+  ["GET /api/router/agents/scan", (router, signal) => router.agentScan(signal)],
+  ["GET /api/router/model-options", (router, signal) => router.modelOptions(signal)],
+  ["GET /api/router/plans", (router, signal) => router.listPlans(signal)],
+  ["GET /api/router/projects", (router, signal) => router.projects(signal)],
+  ["GET /api/router/project-options", (router, signal) => router.projectOptions(signal)],
+  ["POST /api/router/agents", (router, signal, body) => router.registerAgent(body, signal)],
+  ["POST /api/router/message", (router, signal, body) => router(body, signal, "auto")],
+  ["POST /api/router/task", (router, signal, body) => router(body, signal, "direct")],
+  ["POST /api/router/plans", (router, signal, body) => router.changePlan(body, signal)],
+  ["POST /api/router/plans/probe", (router, signal, body, origin) => router.planProbe(body, signal, origin)],
+  ["POST /api/router/plans/verify", (router, signal, body) => router.verifyPlan(body, signal)],
+  ["POST /api/router/projects", (router, signal, body) => router.changeProject("create", body, signal)],
+  ["POST /api/router/projects/remove", (router, signal, body) => router.changeProject("remove", body, signal)],
+  ["POST /api/router/projects/profile", (router, signal, body) => router.changeProfile(body, signal)],
+]);
+
 export function createConsole(options: {
   loadHub(): Promise<Hub>; router?: RouterHandler;
   routerSettings?: RouterSettingsService;
@@ -181,9 +201,9 @@ export function createConsole(options: {
         if ((req.method === "GET" || req.method === "HEAD") && options.frontend) return await options.frontend(req, res);
         throw new RequestError(404, "没有这个地址。");
       }
+      const local = req.socket.remoteAddress === "127.0.0.1" || req.socket.remoteAddress === "::ffff:127.0.0.1";
       if (url.pathname === "/api/router/events/github" && req.method === "POST" && !url.search) {
-        if (req.headers.origin || req.headers["sec-fetch-site"] ||
-            !["127.0.0.1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) {
+        if (req.headers.origin || req.headers["sec-fetch-site"] || !local) {
           throw new RequestError(403, "事件入口仅接受本机签名转发。");
         }
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
@@ -249,6 +269,13 @@ export function createConsole(options: {
         const csrf = req.headers["x-console-csrf"];
         if (typeof csrf !== "string" || !equal(csrf, session.csrf)) throw new RequestError(403, "页面验证已失效，请刷新后重试。");
       }
+      const requestSignal = (expireAtSessionEnd: boolean) => {
+        const gone = new AbortController();
+        res.once("close", () => gone.abort());
+        const signals = [gone.signal, session.stop.signal];
+        if (expireAtSessionEnd) signals.push(AbortSignal.timeout(Math.max(1, session.until - Date.now())));
+        return AbortSignal.any(signals);
+      };
       if (options.watchdogHome && url.pathname === "/api/services" && !url.search) {
         if (req.method === "GET") {
           const service = await managerRequest("/status").catch(() => null);
@@ -276,14 +303,11 @@ export function createConsole(options: {
         return await reply(200, options.feishuStatus?.() ?? { entry: "disabled", receive: "unverified", error: null });
       }
       if (req.method === "POST" && url.pathname === "/api/router/projects/pick-folder" && !url.search) {
-        if (req.socket.remoteAddress !== "127.0.0.1" && req.socket.remoteAddress !== "::ffff:127.0.0.1") {
+        if (!local) {
           throw new RequestError(403, "文件夹选择只能从本机控制台打开。");
         }
         if (Object.keys(await readObject(req)).length) throw new RequestError(400, "文件夹选择无需参数。");
-        const gone = new AbortController();
-        res.once("close", () => gone.abort());
-        const signal = AbortSignal.any([gone.signal, session.stop.signal,
-          AbortSignal.timeout(Math.max(1, session.until - Date.now()))]);
+        const signal = requestSignal(true);
         const directory = await (options.pickFolder ?? pickProjectFolder)(signal);
         if (!res.destroyed) await reply(200, { directory });
         return;
@@ -292,17 +316,14 @@ export function createConsole(options: {
       if (url.pathname === conversations || url.pathname.startsWith(conversations + "/")) {
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
         if (req.method !== "GET" && req.method !== "POST") throw new RequestError(405, "会话请求方法不支持。");
-        const gone = new AbortController();
-        res.once("close", () => gone.abort());
-        const signal = AbortSignal.any([gone.signal, session.stop.signal]);
+        const signal = requestSignal(false);
         const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal);
-        res.setHeader("cache-control", "no-store");
         if (!res.destroyed) await reply(200, result);
         return;
       }
       if (url.pathname === "/api/router/event-sources" && !url.search && (req.method === "GET" || req.method === "POST")) {
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
-        if (!["127.0.0.1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) {
+        if (!local) {
           throw new RequestError(403, "事件来源只能从本机控制台管理。");
         }
         const body = req.method === "POST" ? await readObject(req) : undefined;
@@ -312,7 +333,6 @@ export function createConsole(options: {
             throw new RouterError(400, "请选择已有的有效项目。");
           }
         }
-        res.setHeader("cache-control", "no-store");
         return await reply(200, options.routerMemory.eventSettings(body));
       }
       const settingsPath = "/api/router/config";
@@ -321,13 +341,11 @@ export function createConsole(options: {
         url.pathname === settingsPath ? "save" : url.pathname === settingsPath + "/test" ? "test" :
           url.pathname === settingsPath + "/test-and-save" ? "test-and-save" : undefined;
       if ((readSettings || settingsAction) && !url.search) {
-        if (req.socket.remoteAddress !== "127.0.0.1" && req.socket.remoteAddress !== "::ffff:127.0.0.1") {
+        if (!local) {
           throw new RequestError(403, "只能从本机控制台管理 AI 配置。");
         }
         if (!options.routerSettings) throw new RouterError(503, "控制台未加载 AI 配置服务。");
-        const gone = new AbortController();
-        res.once("close", () => gone.abort());
-        const signal = AbortSignal.any([gone.signal, session.stop.signal]);
+        const signal = requestSignal(false);
         const result = settingsAction ? await options.routerSettings.apply(await readObject(req), req.headers["if-match"], settingsAction, signal)
           : await options.routerSettings.read();
         if (!res.destroyed) {
@@ -336,40 +354,11 @@ export function createConsole(options: {
         }
         return;
       }
-      const routerProjects = req.method === "GET" && url.pathname === "/api/router/projects";
-      const routerSubmit = req.method === "POST" && ["/api/router/message", "/api/router/task"].includes(url.pathname);
-      const agentScan = req.method === "GET" && url.pathname === "/api/router/agents/scan";
-      const planList = req.method === "GET" && url.pathname === "/api/router/plans";
-      const planWrite = req.method === "POST" && ["/api/router/plans", "/api/router/plans/probe", "/api/router/plans/verify"].includes(url.pathname);
-      const registerAgent = req.method === "POST" && url.pathname === "/api/router/agents";
-      const modelOptions = req.method === "GET" && url.pathname === "/api/router/model-options";
-      const agentModels = req.method === "GET" && url.pathname === "/api/router/agent-models";
-      const profileSave = req.method === "POST" && url.pathname === "/api/router/projects/profile";
-      const projectOptions = req.method === "GET" && url.pathname === "/api/router/project-options";
-      const projectChange = req.method === "POST" && ["/api/router/projects", "/api/router/projects/remove"].includes(url.pathname);
-      if ((routerProjects || routerSubmit || projectOptions || projectChange || agentModels || modelOptions || profileSave || agentScan || registerAgent || planList || planWrite) && !url.search) {
+      const action = !url.search && routerActions.get(req.method + " " + url.pathname);
+      if (action) {
         if (!options.router) throw new RouterError(503, "控制台未加载 AI Router。");
-        const gone = new AbortController();
-        res.once("close", () => gone.abort());
-        const signal = AbortSignal.any([gone.signal, session.stop.signal,
-          AbortSignal.timeout(Math.max(1, session.until - Date.now()))]);
-        let result;
-        if (agentModels) result = await options.router.agentModels(signal);
-        else if (planList) result = await options.router.listPlans(signal);
-        else if (agentScan) result = await options.router.agentScan(signal);
-        else if (modelOptions) result = await options.router.modelOptions(signal);
-        else if (routerProjects) result = await options.router.projects(signal);
-        else if (projectOptions) result = await options.router.projectOptions(signal);
-        else {
-          const body = await readObject(req);
-          if (planWrite) {
-            if (url.pathname.endsWith("/probe")) result = await options.router.planProbe(body, signal, origin);
-            else if (url.pathname.endsWith("/verify")) result = await options.router.verifyPlan(body, signal);
-            else result = await options.router.changePlan(body, signal);
-          } else result = registerAgent ? await options.router.registerAgent(body, signal) : profileSave ? await options.router.changeProfile(body, signal) : projectChange
-            ? await options.router.changeProject(url.pathname.endsWith("/remove") ? "remove" : "create", body, signal)
-            : await options.router(body, signal, url.pathname.endsWith("/task") ? "direct" : "auto");
-        }
+        const signal = requestSignal(true);
+        const result = await action(options.router, signal, req.method === "POST" ? await readObject(req) : {}, origin);
         if (!res.destroyed) await reply(200, result);
         return;
       }
