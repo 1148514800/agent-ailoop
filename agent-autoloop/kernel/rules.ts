@@ -3,6 +3,7 @@
 export type Access = "read" | "edit" | "full";
 export type Source = { name: string; adapter?: string };
 type AgentOptions = {
+  providerRef?: string;
   model?: string;
   effort?: string;
   tier?: string;

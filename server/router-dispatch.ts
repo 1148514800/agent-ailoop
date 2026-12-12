@@ -9,7 +9,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { eventRule, typeMatches, type Rule } from "../agent-autoloop/kernel/rules.ts";
 import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
-import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
+import { CODEX_EFFORTS, LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
 import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult } from "../shared/router.ts";
 import type { Fact, RunState, State } from "../shared/types.ts";
 import type { taskProjection } from "../agent-autoloop/kernel/query.ts";
@@ -19,9 +19,9 @@ import { projectedProgress, taskProgress } from "../shared/router-progress.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
-import { localAgent, scanAgents } from "./local-agents.ts";
-import { dshCatalog } from "./dsh-catalog.ts";
-import { antigravityCatalog } from "./local-agents.ts";
+import { antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
+import { prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
+import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
 import { isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
@@ -133,7 +133,7 @@ async function validateProject(rules: Rules, id: string, source: string) {
 }
 
 async function activeState(hub: Hub, signal: AbortSignal) {
-  const active = await hubRequest<State & { rulesRevision: string; ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean }>(hub, "/v1/state", hub.owner, signal);
+  const active = await hubRequest<State & { rulesRevision: string; ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean; agentProviderDefaults?: boolean }>(hub, "/v1/state", hub.owner, signal);
   if (!active?.rulesRevision || !/^[a-f0-9]{64}$/.test(active.rulesRevision)) {
     throw new RouterError(503, "当前中台不支持规则版本校验，请用此项目附带的中台启动。任务未提交。");
   }
@@ -536,9 +536,11 @@ export function createRouter(options: {
     const active = await guardRevision(hub, rules, signal);
     const verified = new Set(active.runs.filter((run) => run.state === "done" && run.session)
       .map((run) => run.agent));
-    const result = await scanAgents(rules, hub.localWorker, signal, verified);
+    const [result, catalog, codex] = await Promise.all([
+      scanAgents(rules, hub.localWorker, signal, verified), dshCatalog(), modelOptions(signal),
+    ]);
     const secrets = await safeSecrets(hub);
-    return { workers: result.workers.filter((name) => !secrets.some((key) => name.includes(key))),
+    return { dshCatalog: catalog, codexModels: codex.models, workers: result.workers.filter((name) => !secrets.some((key) => name.includes(key))),
       agents: result.agents.map((item) => ({ ...item, program: item.program && redactText(item.program, secrets),
         registered: item.registered.map((id) => redactText(id, secrets)) })) };
   }
@@ -550,16 +552,41 @@ export function createRouter(options: {
       const before = await configSnapshot(file);
       if (!before) throw new RouterError(503, "找不到规则文件。");
       const rules = parseRouterRules(before.raw);
-      await guardRevision(hub, rules, signal);
-      const { agentId, agent } = await localAgent(body, rules, hub.localWorker, signal, await safeSecrets(hub));
+      const active = await guardRevision(hub, rules, signal);
+      const secrets = await safeSecrets(hub);
+      const { model = "", effort = "", source, ...registration } = body;
+      const { agentId, agent } = await localAgent(registration, rules, hub.localWorker, signal, secrets);
+      const levels = agent.use === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"];
+      if (typeof model !== "string" || typeof effort !== "string" ||
+          (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
+          secrets.some(key => model.includes(key)) || /^(sk-|ghp_|github_pat_|AIza)/.test(model) ||
+          (agent.use !== "dsh" && (source !== undefined || (effort && !levels.some(level => level === effort))))) {
+        throw new RouterError(400, "请核对助手的模型 ID 和思考强度。");
+      }
+      if (agent.use === "antigravity") await validateAntigravityPlan(agent.program, model, effort, signal);
+      let route: Awaited<ReturnType<typeof prepareDshProvider>> | undefined;
+      if (agent.use === "dsh" && (source !== undefined || model || effort)) {
+        if (!active.agentProviderDefaults) throw new RouterError(503, "请先重启本机中台以启用 DSH 助手模型。");
+        if (!model || !source) throw new RouterError(400, "请选择 DSH 本机供应商和模型。");
+        const imported = await configuredDshRoute(source, model, effort);
+        route = await prepareDshProvider(imported.settings, model, effort, undefined, imported.imported);
+        if ([agent.name, model].some(value => value.includes(route!.secret))) throw new RouterError(400, "助手设置包含凭据。");
+      }
       const rawRules = JSON.parse(before.raw);
-      rawRules.agents[agentId] = agent;
+      rawRules.agents[agentId] = { ...agent, ...(model && { model }), ...(effort && { effort }),
+        ...(route && { providerRef: route.provider.ref }) };
       const raw = JSON.stringify(rawRules, null, 2) + "\n";
       const prepared = parseRouterRules(raw);
-      await replaceConfig(file, before, raw, async () => {
-        if (signal.aborted) throw new RouterError(408, "注册已取消。");
-        await guardRevision(hub, rules, signal);
-      });
+      if (route) await writeDshProvider(route.provider, route.secret, model, effort, route.imported);
+      try {
+        await replaceConfig(file, before, raw, async () => {
+          if (signal.aborted) throw new RouterError(408, "注册已取消。");
+          await guardRevision(hub, rules, signal);
+        });
+      } catch (error) {
+        if (route) await removeUnpublishedDshProvider(route.provider);
+        throw error;
+      }
       await confirmLoaded(hub, prepared, file, raw);
       return { agentId };
     });

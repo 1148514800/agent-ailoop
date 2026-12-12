@@ -1,9 +1,44 @@
 import { useEffect, useRef, useState } from "react";
-import type { AgentScan, LocalAgentKind, RouterProject } from "../shared/router.ts";
+import { CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type RouterProject, type ExecutionConfig, type DshCatalogEntry } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
 import type { Agent } from "../shared/types.ts";
 import type { Act } from "./runs.tsx";
 import { Badge, Button, ErrorLine, Notice, Panel } from "./ui.tsx";
+
+import { ModelPicker } from "./router-models.tsx";
+import { AntigravityFields } from "./execution-plans.tsx";
+
+function LocalDshModel({ catalog, busy }: { catalog: DshCatalogEntry[]; busy: boolean }) {
+  const [selection, choose] = useState(catalog.length ? "" : "default");
+  const [model, selectModel] = useState("");
+  const route = catalog[Number.parseInt(selection, 10)];
+  const current = route?.models.find(item => item.id === model);
+  return <>
+    <label className="field">DSH 供应商
+      <select required name="route" disabled={busy} value={selection} onChange={event => {
+        choose(event.target.value); selectModel("");
+      }}>
+        <option disabled value="">选择本机供应商</option>
+        {catalog.map((item, index) => <option key={index} value={index} disabled={!!item.reason}>
+          {item.profile} · {item.id}{item.reason ? "（不兼容）" : ""}
+        </option>)}
+        <option value="default">使用 DSH 后台默认配置</option>
+      </select>
+    </label>
+    {route ? <>
+      <label className="field">模型 ID<select name="model" required disabled={busy} value={model}
+        onChange={event => selectModel(event.target.value)}>
+        <option value="">选择模型</option>
+        {route.models.map(item => <option key={item.id} disabled={!!item.reason}>{item.id}</option>)}
+      </select></label>
+      <label className="field">思考强度<select key={selection + model} aria-label="思考强度" name="effort" disabled={busy || !current}>
+        <option value="">使用模型默认设置</option>
+        {current?.efforts.map(level => <option key={level}>{level}</option>)}
+      </select></label>
+      <small>保存时会在本机为助手保存一份供应商配置和密钥副本。桌面版配置不会被改动。</small>
+    </> : <small>使用第三方 API 时，请选择已配置的供应商。后台默认配置可能没有桌面版的登录凭据。</small>}
+  </>;
+}
 
 const commands = { codex: "codex", claude: "claude", dsh: "dsh", antigravity: "agy" };
 
@@ -19,6 +54,16 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [defaults, setDefaults] = useState<Record<string, ExecutionConfig>>({});
+  const agentIds = agents?.map(item => item.id).join(",");
+  useEffect(() => {
+    if (!simple || !agentIds) return;
+    const controller = new AbortController();
+    void api<{ agents: Record<string, ExecutionConfig> }>("/router/agent-models", { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setDefaults(data.agents); })
+      .catch(() => { if (!controller.signal.aborted) setDefaults({}); });
+    return () => controller.abort();
+  }, [simple, agentIds]);
   const candidates = result?.agents.filter((item) => item.adapter) ?? [];
   useEffect(() => {
     if (selected) {
@@ -43,11 +88,13 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
       <strong>{agents ? "已添加 " + agents.length + " 个助手" : "暂时无法读取助手列表"}</strong>
       {!connected && <p role="status">服务未连接，在线状态待核对。</p>}
       {agents?.map(agent => {
+        const config = defaults[agent.id];
         const bound = projects?.filter(project => project.execution?.agent === agent.id ||
           project.plans?.some(plan => plan.enabled && plan.execution.agent === agent.id) ||
           Object.values(project.profiles ?? {}).some(profile => profile.agent === agent.id)).map(project => project.name);
         return <div key={agent.id} className="saved-agent">
           <div><strong>{agent.name}</strong><small>{agent.use} · {agent.worker}</small>
+            {config && <small>模型 · {config.model ?? "工具默认"}　思考强度 · {config.effort ?? "工具默认"}</small>}
             {bound && <small>{bound.length ? "负责项目 · " + bound.join("、") : "尚未关联项目"}</small>}
             <small>{agent.totals.done ? "有完成记录" : "首次执行待验证"}</small>
           </div>
@@ -65,7 +112,7 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
         <li>点上方「{simple ? "扫描本机助手" : "扫描本机 Agent"}」，选中工具，填写名称、选择权限并保存。扫描不会自动添加。</li>
         <li>添加项目时选中已保存的助手和项目文件夹。新建会话，选择项目，切换到「智能执行」。</li>
       </ol>
-      <small>建议先试「只读查看 README.md，告诉我标题」。需指定模型时，在高级模式的执行方案中设置。</small>
+      <small>建议先试「只读查看 README.md，告诉我标题」。可以在添加助手时选模型和思考强度。</small>
     </details>
     {notice && <Notice>{notice}</Notice>}
     {busy && !selected && <p className="agent-feedback" role="status">正在检查本机工具，请稍候…</p>}
@@ -92,12 +139,14 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
       {!result.workers.length && <p className="muted">{simple ? "本机执行服务尚未配置。请先启动本机服务。" : "本机配置中没有已登记的 Worker。"}</p>}
       {selected && <form ref={form} key={selected} className="router-form" onSubmit={async (event) => {
         event.preventDefault();
-        const body = Object.fromEntries(new FormData(event.currentTarget));
+        const { route, ...body } = Object.fromEntries(new FormData(event.currentTarget));
+        const provider = route && route !== "default" ? result.dshCatalog?.[Number(route)] : undefined;
+        const source = provider && { profile: provider.profile, id: provider.id };
         setBusy(true);
         setError("");
         setNotice("");
         try {
-          const { agentId } = await act<{ agentId: string }>("/router/agents", { ...body, kind: selected });
+          const { agentId } = await act<{ agentId: string }>("/router/agents", { ...body, kind: selected, source });
           setSelected("");
           setNotice("已添加「" + body.name + "」。下一步，添加项目并选择这个助手。");
           results.current?.closest(".agent-setup")?.scrollIntoView({ block: "start" });
@@ -118,7 +167,21 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
             <option value="full">完全访问本机</option>
           </select></label>
         </div>
-        <small>名称用来区分助手。执行位置选当前电脑，保存后仍需在项目中选择此助手。</small>
+        <fieldset className="assistant-model">
+          <legend>默认模型与思考强度</legend>
+          {selected === "dsh" ? <LocalDshModel catalog={result.dshCatalog ?? []} busy={busy} /> :
+            selected === "antigravity" ? <AntigravityFields busy={busy} catalog={candidates.find(a => a.kind === selected)?.catalog} /> :
+            <>
+              <ModelPicker initial="" models={selected === "codex" ? result.codexModels ?? [] : ["sonnet", "opus", "haiku"]}
+                disabled={busy} defaultLabel={selected === "claude" ? "继承 Claude Code 默认" : undefined}
+                catalogLabel={selected === "claude" ? "Claude Code 模型别名，也可以填写模型 ID。" : undefined} />
+              <label className="field">思考强度<select aria-label="思考强度" name="effort" disabled={busy}>
+                <option value="">使用工具默认设置</option>
+                {(selected === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"]).map(level => <option key={level}>{level}</option>)}
+              </select></label>
+            </>}
+          <small>项目使用默认配置时生效。单独指定的执行方案优先。可用强度取决于模型。</small>
+        </fieldset>
         {permission === "read" && <p>只读适合检查和解答问题。要修改工程文件，请选择「工作区可写」。</p>}
         {permission === "edit" && <p>允许修改工作区文件。请先用测试项目确认效果。</p>}
         {permission === "full" && <p role="alert">完全访问可能影响项目外的文件。请确认你信任此助手。</p>}

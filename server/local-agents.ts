@@ -93,7 +93,7 @@ async function inspect(kind: LocalAgentKind, signal: AbortSignal): Promise<Omit<
     : adapter ? null : "CLI 缺少适配器所需选项。请检查版本及帮助输出。";
   const catalog = kind === "antigravity" && adapter ? await antigravityCatalog(program, signal) : undefined;
   return { kind, name: names[kind], program, version, adapter, capabilities, reason,
-    ...(catalog && { authentication: catalog.issue === agyLogin ? "required" as const : "unverified" as const }) };
+    ...(catalog && { catalog, authentication: catalog.issue === agyLogin ? "required" as const : "unverified" as const }) };
 }
 
 export async function scanAgents(rules: Rules, workerName: string | undefined, signal: AbortSignal, verified: ReadonlySet<string>) {

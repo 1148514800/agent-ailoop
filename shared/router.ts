@@ -32,10 +32,10 @@ export type RouterResult = RouterReply | (ExecuteDecision & {
 export const LOCAL_AGENT_KINDS = ["codex", "dsh", "claude", "antigravity"] as const;
 export type LocalAgentKind = typeof LOCAL_AGENT_KINDS[number];
 export type AntigravityCatalog = { models: { id: string; fixedEffort: boolean }[]; issue?: string };
-export type AgentScan = { workers: string[]; agents: {
+export type AgentScan = { dshCatalog?: DshCatalogEntry[]; codexModels?: string[]; workers: string[]; agents: {
   kind: LocalAgentKind; name: string; program: string | null; version: string | null;
   adapter: boolean; registered: string[]; executionVerified: boolean;
-  capabilities: string[]; reason: string | null; authentication?: "required" | "unverified";
+  catalog?: AntigravityCatalog; capabilities: string[]; reason: string | null; authentication?: "required" | "unverified";
 }[] };
 export const TASK_TYPES = ["coding", "research", "operation", "general"] as const;
 export const TOOL_CAPABILITIES = ["browser_use", "desktop_use"] as const;

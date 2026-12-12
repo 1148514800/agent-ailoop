@@ -698,3 +698,8 @@ dialog::backdrop { background: var(--overlay); }
 .agent-setup .summary-list small { white-space: normal; overflow-wrap: anywhere; }
 .agent-setup form.router-form { padding: 12px 0; border-top: 1px solid var(--line); }
 .agent-setup form [role=alert] { color: var(--amber); }
+
+.assistant-model { display: grid; gap: 12px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); }
+.assistant-model legend { font-weight: 600; padding-inline: 5px; }
+.assistant-model :is(select,input) { width: 100%; min-width: 0; color: var(--text); background: var(--bg); border: 1px solid var(--strong-line); border-radius: var(--small-radius); padding: 8px; }
+.assistant-model :is(small,.muted) { color: var(--muted); line-height: 1.55; }

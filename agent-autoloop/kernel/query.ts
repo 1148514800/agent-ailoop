@@ -323,6 +323,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
   const { name, cwd, skill, prompt, title, emits, execution } = ruleOf(rules, run.rule)!;
   const { maxActive: _maxActive, ...agent } = rules.agents[run.agent];
   if (execution) {
+    delete agent.providerRef;
     if (execution.model === null) delete agent.model;
     else agent.model = execution.model;
     if (execution.effort === null) delete agent.effort;

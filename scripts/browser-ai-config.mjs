@@ -31,9 +31,18 @@ try {
   for (const variable of ["ENABLED", "BASE_URL", "API_KEY", "MODEL"]) delete process.env["AUTOLOOP_ROUTER_" + variable];
 
   // Route CLI detection to a disposable stand-in even if the host has signed-in tools.
+  process.env.DSH_HOME = join(sandbox, "dsh");
+  const profile = join(process.env.DSH_HOME, "profiles", "desktop");
+  await mkdir(profile, { recursive: true });
+  await writeFile(join(profile, "cordis.patch.yml"), JSON.stringify([{ id: "llm-pi-ai", config: { providers: {
+    demo: { api: "openai-completions", baseURL: "https://example.invalid", apiKeyEnv: "DEMO_KEY",
+      models: [{ id: "demo-model", reasoningEfforts: { low: "low", high: "high" } }] }
+  } } }]));
+  const fixtureKey = "isolated-dsh-fixture-key";
+  await writeFile(join(process.env.DSH_HOME, ".credentials.yaml"), JSON.stringify({ version: 1, refs: { DEMO_KEY: fixtureKey } }), { mode: 0o600 });
   const fake = join(bin, "fake.cjs");
   await copyFile(join(import.meta.dirname, "../tests/fixtures/agy.cjs"), join(bin, "agy.cjs"));
-  await writeFile(fake, 'console.log(process.argv.includes("--version") ? "codex 1.2.3" : "--json --model --sandbox");');
+  await writeFile(fake, 'console.log(process.argv.includes("--version") ? "codex 1.2.3" : "--json --model --sandbox --approval-policy --permission-mode --session-id");');
   for (const name of ["codex", "dsh", "claude", "agy"]) {
     const entry = name === "agy" ? "agy.cjs" : "fake.cjs";
     if (process.platform === "win32") await writeFile(join(bin, name + ".cmd"), '@ECHO off\r\nnode "%~dp0\\' + entry + '" %*\r\n');
@@ -147,6 +156,9 @@ try {
   assert.equal(await guide.getByLabel("助手名称").inputValue(), "Codex");
   await shot(page, "add-assistant");
   await guide.getByLabel("助手名称").fill("验收助手");
+  await guide.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
+  await guide.getByLabel("自定义模型 ID", { exact: true }).fill("fixture-codex");
+  await guide.getByLabel("思考强度", { exact: true }).selectOption("high");
   await button(guide, "保存助手").click();
   await guide.getByText(/已添加 验收助手/).waitFor();
   await button(guide, "添加项目").click();
@@ -180,6 +192,7 @@ try {
   const saved = page.locator(".saved-agent").filter({ hasText: "验收助手" });
   await saved.getByText(/负责项目 · 配置验收项目/).waitFor();
   await saved.getByText("服务在线").waitFor();
+  await saved.getByText(/fixture-codex.*high/).waitFor();
   await button(saved, "为 验收助手 添加项目").click();
   await projectDialog.getByLabel("执行助手").locator("option[value='codex-local']").waitFor({ state: "attached" });
   assert.equal(await projectDialog.getByLabel("执行助手").inputValue(), "codex-local");
@@ -218,6 +231,7 @@ try {
     await page.getByText("等待执行", { exact: true }).waitFor();
     const { job } = await worker.work({ claim: "browser-" + id, wait: 0, running: [], capacity: true });
     assert.ok(job);
+    assert.deepEqual([job.agent.model, job.agent.effort], ["fixture-codex", "high"]);
     await worker.result(job.run, job.token, { outcome: "done", ...receipt });
     if (id === "empty") await page.getByText(title, { exact: true }).waitFor();
     else await page.getByRole("heading", { name: title, exact: true }).waitFor();
@@ -237,6 +251,22 @@ try {
   console.log("通过。Chromium 验证首次引导、配置热更新、连接状态、任务结果和移动布局。");
   await page.getByRole("navigation").getByRole("link", { name: "Agent", exact: true }).click();
   await button(page, "扫描本机 Agent").click();
+  const dshRow = page.locator("li").filter({ hasText: "DeepSeek Harness" });
+  await button(dshRow, "添加 Agent").click();
+  const form = page.locator(".agent-setup form");
+  await form.getByLabel("DSH 供应商").selectOption({ label: "desktop · demo" });
+  await form.getByLabel("模型 ID").selectOption("demo-model");
+  assert.deepEqual(await form.getByLabel("思考强度", { exact: true }).locator("option").allTextContents(), ["使用模型默认设置", "low", "high"]);
+  await form.getByLabel("思考强度", { exact: true }).selectOption("low");
+  const registered = page.waitForResponse(res => res.url().endsWith("/router/agents"));
+  await button(form, "注册 Agent").click();
+  assert.ok(!(await (await registered).text()).includes(fixtureKey));
+  await dshRow.getByText(/已注册 dsh-local/).waitFor();
+  const rulesText = await readFile(process.env.AGENT_AUTOLOOP_RULES, "utf8");
+  assert.ok(!rulesText.includes(fixtureKey));
+  const assistant = JSON.parse(rulesText).agents["dsh-local"];
+  assert.deepEqual([assistant.model, assistant.effort], ["demo-model", "low"]);
+  assert.match(assistant.providerRef, /^[a-f0-9]{32}$/);
   const agyRow = page.locator("li").filter({ hasText: "Google Antigravity" });
   await agyRow.getByText("适配器检查通过", {exact:true}).waitFor();
   await button(agyRow, "添加 Agent").click();
@@ -245,6 +275,8 @@ try {
   assert.equal(await permission.inputValue(), "");
   assert.equal(await permission.locator("option[value=read]").count(), 0);
   await permission.selectOption("full");
+  await form.getByLabel("Antigravity 模型").selectOption("gemini-3.6-flash-low");
+  assert.equal(await form.getByLabel("思考强度").isDisabled(), true);
   await button(page, "注册 Agent").click();
   await agyRow.getByText(/已注册 antigravity-local/).waitFor();
   await shot(page, "agy-registered", "v0.4.9");

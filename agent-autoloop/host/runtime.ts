@@ -236,6 +236,7 @@ export function stateOf(now = Date.now(), before?: number) {
       rulesRevision: rulesRevision(configuration),
       ruleExecutionOverrides: true,
       ruleProviderOverrides: true,
+      agentProviderDefaults: true,
       ...state(now, before, configuration, { all, view, unrouted }),
     };
   } finally {

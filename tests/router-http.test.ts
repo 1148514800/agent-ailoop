@@ -645,7 +645,8 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   const disk = process.env.AGENT_AUTOLOOP_RULES!;
   const config = JSON.parse(await readFile(disk, "utf8"));
   key = modelKey;
-  config.agents["fixture-dsh"] = { name: "DSH", use: "dsh", worker: "plans-worker", access: "read" };
+  config.agents["fixture-dsh"] = { name: "DSH", use: "dsh", worker: "plans-worker", access: "read",
+    model: "assistant-default", effort: "low", providerRef: "a".repeat(32) };
   config.agents["fixture-codex"] = { name: "Codex", use: "codex", worker: "plans-worker", access: "edit" };
   await writeFile(disk, JSON.stringify(config));
   assert.deepEqual(hubRuntime.reloadRules(), {});
@@ -715,6 +716,8 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   assert.equal(dsh.run, researchRun.result.run.id);
   assert.equal(dsh.agent.id, "fixture-dsh");
   assert.equal(dsh.agent.model, undefined);
+  assert.equal(dsh.agent.effort, undefined);
+  assert.equal(dsh.agent.providerRef, undefined);
   assert.equal(dsh.agent.access, "read");
   await worker.result(dsh.run, dsh.token, { outcome: "done" });
   const legacyWorker = await worker.work({ claim: randomUUID(), wait: 0, running: [], capacity: true });
@@ -722,6 +725,7 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   const customWorkerJob = (await worker.work({ claim: randomUUID(), wait: 0, running: [], capacity: true, providers: true })).job;
   assert.equal(customWorkerJob.run, customTask.result.run.id);
   assert.equal(customWorkerJob.agent.model, custom.model);
+  assert.notEqual(customWorkerJob.agent.providerRef, config.agents["fixture-dsh"].providerRef);
   assert.equal(customWorkerJob.agent.effort, "high");
   const providerFolder = join(home, "dsh-routes", customWorkerJob.agent.providerRef!);
   assert.ok((await readFile(join(providerFolder, "route.yml"), "utf8")).includes('"reasoningEffort": "high"'));

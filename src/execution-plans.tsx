@@ -105,7 +105,7 @@ function DshFields({ plan, plans, catalog, busy }: {
   </>;
 }
 
-function AntigravityFields({ plan, catalog, busy }: {
+export function AntigravityFields({ plan, catalog, busy }: {
   plan?: ExecutionPlan; catalog?: AntigravityCatalog; busy: boolean;
 }) {
   const [model, setModel] = useState(plan?.model ?? "");

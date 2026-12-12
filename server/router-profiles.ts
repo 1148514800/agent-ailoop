@@ -78,8 +78,8 @@ export function executionConfig(rules: Rules, agentId: string, override?: Overri
   if (!agent) return undefined;
   return {
     agent: agentId, name: agent.name, use: agent.use, worker: agent.worker,
-    model: agent.use === "dsh" && !override?.providerRef ? null : override ? override.model : agent.model ?? null,
-    effort: agent.use === "dsh" && !override?.providerRef ? null : override ? override.effort : agent.effort ?? null,
+    model: agent.use === "dsh" && !(override ?? agent).providerRef ? null : override ? override.model : agent.model ?? null,
+    effort: agent.use === "dsh" && !(override ?? agent).providerRef ? null : override ? override.effort : agent.effort ?? null,
     tier: agent.tier ?? null,
   };
 }

@@ -319,6 +319,10 @@ function sweep(draft: Draft) {
   }
 }
 
+function usesProvider(rules: Rules, rule?: Rule) {
+  return rule && (rule.execution ?? rules.agents[rule.to]).providerRef;
+}
+
 function claimNext(draft: Draft, worker: string, claim: string, providers = false, continuations = false) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
@@ -347,7 +351,7 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
     if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
-    if (rule.execution?.providerRef && !providers) return false;
+    if (!providers && usesProvider(draft.rules, rule)) return false;
     const agentLimit = draft.rules.agents[rule.to].maxActive;
     return (
       Date.parse(run.not_before) <= draft.now &&
@@ -360,8 +364,10 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
   // The same claim again means the answer got lost: it gets back the run it already has.
   const held = claimed.find((run) => run.claim === claim && workerOf(draft.view, run) === worker);
   if (held?.continuation && !continuations) return null;
-  if (held && !providers && ruleOf(configuration(draft.view, held.rules_version), held.rule)?.execution?.providerRef)
-    return null;
+  if (held && !providers) {
+    const original = configuration(draft.view, held.rules_version);
+    if (usesProvider(original, ruleOf(original, held.rule))) return null;
+  }
   const found = held ?? runs.find(claimable);
   const run = found && draft.view.get("runs", found.id);
   if (!run) return null;
