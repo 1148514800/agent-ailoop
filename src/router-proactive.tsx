@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { usePolling } from "./live.ts";
+import { useState } from "react";
 import type { InboxItem, ProactiveInput, ProactivePage, ProactivePolicy } from "../shared/router-proactive.ts";
 import type { Card } from "../shared/types.ts";
 import type { RouterProject } from "../shared/router.ts";
@@ -91,29 +92,16 @@ function PolicyEditor({ csrf, page, projects, existing, close, saved }: {
 }
 
 export function ProactiveWork({ csrf, projects, open }: { csrf: string; projects: RouterProject[]; open(id: string, task?: string): void }) {
-  const [page, setPage] = useState<ProactivePage>();
+  const { data: page, error: loadError, refresh } = usePolling<ProactivePage>(endpoint, 4000);
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [tick, setTick] = useState(0);
-  const refresh = () => setTick((current) => current + 1);
-  useEffect(() => {
-    const controller = new AbortController();
-    void api<ProactivePage>(endpoint, { csrf, signal: controller.signal }).then(setPage, (failure) => {
-      if (!controller.signal.aborted) setError(messageOf(failure));
-    });
-    return () => controller.abort();
-  }, [csrf, tick]);
-  useEffect(() => {
-    const interval = window.setInterval(() => setTick((value) => value + 1), 4000);
-    return () => clearInterval(interval);
-  }, []);
   const post = (path: string, body: object) => {
     setError("");
     void api(endpoint + path, { csrf, body }).then(refresh, (failure) => setError(messageOf(failure)));
   };
   return <section className="conversation-panel" aria-label="主动工作">
     <header><h1>主动工作</h1><a href="#router?global=inbox">待处理事项</a></header>
-    {error && <p role="alert">{error}</p>}
+    {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {page && <>
       <form className="global-filters" key={String(page.enabled) + page.parallel} onSubmit={(event) => {
         event.preventDefault();
@@ -173,19 +161,8 @@ export function ProactiveWork({ csrf, projects, open }: { csrf: string; projects
   </section>;
 }
 
-export function RouterInbox({ csrf, cards }: { csrf: string; cards: Card[] }) {
-  const [items, setItems] = useState<InboxItem[]>([]);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const abort = new AbortController();
-    const refresh = () => void api<InboxItem[]>("/router/conversations/inbox", { csrf, signal: abort.signal }).then((rows) => {
-      setItems(rows);
-      setError("");
-    }, (failure) => { if (!abort.signal.aborted) setError(messageOf(failure)); });
-    refresh();
-    const interval = window.setInterval(refresh, 5000);
-    return () => { abort.abort(); clearInterval(interval); };
-  }, [csrf]);
+export function RouterInbox({ cards }: { cards: Card[] }) {
+  const { data: items = [], error } = usePolling<InboxItem[]>("/router/conversations/inbox", 5000);
   const labels: Record<InboxItem["group"], string> = { confirm: "待确认", exception: "执行异常", unknown: "结果待核对", notification: "通知" };
   return <section className="conversation-panel" aria-label="待处理事项">
     <header><h1>待处理事项</h1><a href="#router?global=proactive">主动工作</a></header>

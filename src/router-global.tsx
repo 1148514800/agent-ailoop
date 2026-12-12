@@ -1,35 +1,19 @@
-import { useEffect, useState } from "react";
+import { usePolling } from "./live.ts";
+import { useState } from "react";
 import type { GlobalOperation, GlobalScope, GlobalTaskPage } from "../shared/router-global.ts";
 import type { RouterProject } from "../shared/router.ts";
 import { taskLabels } from "../shared/router-progress.ts";
-import { api, messageOf } from "./data.ts";
 
-export function GlobalWorkbench({ csrf, projects, revision, scope, open, create }: {
-  csrf: string; projects: RouterProject[]; revision: number; scope?: string; open(id: string, task?: string): void; create(): void;
+export function GlobalWorkbench({ projects, revision, scope, open, create }: {
+  projects: RouterProject[]; revision: number; scope?: string; open(id: string, task?: string): void; create(): void;
 }) {
   const [project, setProject] = useState("");
   const [state, setState] = useState("");
   const [history, setHistory] = useState(false);
   const [search, setSearch] = useState("");
   const [before, setBefore] = useState<string | null>(null);
-  const [page, setPage] = useState<GlobalTaskPage | null>(null);
-  const [error, setError] = useState("");
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const timer = window.setInterval(() => setTick((value) => value + 1), 3000);
-    return () => clearInterval(timer);
-  }, []);
-  useEffect(() => {
-    const abort = new AbortController();
-    const params = new URLSearchParams({ project, state, search, ...(history && { binding: "history" }), ...(before && { before }), ...(scope && { scope }) });
-    const timer = window.setTimeout(() => {
-      void api<GlobalTaskPage>("/router/conversations/global-tasks?" + params, { csrf, signal: abort.signal })
-        .then((data) => { setPage(data); setError(""); }, (failure) => {
-          if (!abort.signal.aborted) { setPage(null); setError(messageOf(failure)); }
-        });
-    }, 180);
-    return () => { abort.abort(); clearTimeout(timer); };
-  }, [csrf, project, state, search, before, revision, scope, tick, history]);
+  const params = new URLSearchParams({ project, state, search, ...(history && { binding: "history" }), ...(before && { before }), ...(scope && { scope }) });
+  const { data: page, error } = usePolling<GlobalTaskPage>("/router/conversations/global-tasks?" + params, 6000, revision, 180);
 
   return <section className="conversation-panel" aria-label="全局任务工作台">
     <header><h1>全局任务</h1><button onClick={create}>新建全局会话</button></header>

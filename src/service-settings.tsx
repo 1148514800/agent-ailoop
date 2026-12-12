@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { usePolling } from "./live.ts";
+import { useState } from "react";
 import { api, messageOf } from "./data.ts";
 
 type Settings = { recover: boolean; watchdog: boolean };
@@ -24,23 +25,12 @@ const monitored: Record<string,string> = {
   healthy: "健康", degraded: "部分能力异常", unreachable: "无法连接", stale: "数据过期", unknown: "待核对",
 };
 export function ServiceSettingsPanel({ csrf }: { csrf: string }) {
-  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const { data: snapshot, error: loadError, refresh } = usePolling<Snapshot>("/services", 15000);
   const [error, setError] = useState("");
-  const [epoch, setEpoch] = useState(0);
-  useEffect(() => {
-    if (!csrf) return;
-    const stop = new AbortController();
-    const update = () => void api<Snapshot>("/services", { signal: stop.signal }).then((result) => {
-      if (!stop.signal.aborted) { setSnapshot(result); setError(""); }
-    }, (failure) => { if (!stop.signal.aborted) setError(messageOf(failure)); });
-    update();
-    const timer = setInterval(update, 15000);
-    return () => { stop.abort(); clearInterval(timer); };
-  }, [csrf, epoch]);
   const service = snapshot?.service;
   return <section className="conversation-turn" aria-label="后台运行">
     <h2>后台运行</h2>
-    {error && <p role="alert">{error}</p>}
+    {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {snapshot && <p>{service ? "服务管理器在线" : "服务管理器未连接"} · 登录后自动启动{snapshot.login ? "已启用" : "未启用"}</p>}
     {service?.maintenance && <p>维护 · {maintenance[service.maintenance]}{service.work &&
       <> · 执行中 {service.work.running ?? "待核对"} · 结果未知 {service.work.unknownRuns ?? "待核对"}</>}</p>}
@@ -57,7 +47,7 @@ export function ServiceSettingsPanel({ csrf }: { csrf: string }) {
       event.preventDefault();
       const form = new FormData(event.currentTarget);
       void api("/services", { csrf, body: { recover: form.has("recover"), watchdog: form.has("watchdog") } })
-        .then(() => setEpoch((value) => value + 1), (failure) => setError(messageOf(failure)));
+        .then(() => { setError(""); refresh(); }, (failure) => setError(messageOf(failure)));
     }}>
       <label><input name="recover" type="checkbox" defaultChecked={service.settings.recover} /> 自动恢复 Console 和 Watchdog</label>{" "}
       <label><input name="watchdog" type="checkbox" defaultChecked={service.settings.watchdog} /> 启动时运行 Watchdog</label>{" "}

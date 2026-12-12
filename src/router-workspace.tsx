@@ -16,7 +16,7 @@ export const taskTitle = (message: string, fallback: string) => {
   return chars.length > 64 ? chars.slice(0, 64).join("") + "…" : first || fallback;
 };
 
-export function useRouterWorkspace(state: State | null, epoch: AbortSignal) {
+export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offline: boolean) {
   const [projects, setProjects] = useState<RouterProject[]>([]);
   const [projectId, setProjectId] = useState(() => localStorage.getItem("autoloop-project") ?? "");
   const [classifierModel, setClassifierModel] = useState<string | null>(null);
@@ -32,7 +32,9 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal) {
   const [historyError, setHistoryError] = useState("");
   const [retry, setRetry] = useState(0);
   const [notice, setNotice] = useState("");
+  const waiting = !state && !offline;
   useEffect(() => {
+    if (waiting) return;
     const controller = new AbortController();
     setLoading(true); setProjectError("");
     void api<{ projects: RouterProject[]; classifierModel: string | null }>("/router/projects", { signal: AbortSignal.any([controller.signal, epoch]) })
@@ -48,7 +50,7 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal) {
         if (!controller.signal.aborted && !epoch.aborted) setProjectError(messageOf(error));
       }).finally(() => { if (!controller.signal.aborted && !epoch.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [reload, state?.rulesRevision, epoch]);
+  }, [reload, state?.rulesRevision, epoch, waiting]);
   const currentProjects = projectSnapshot?.epoch === epoch ? projects : [];
   const projectsPending = loading || (!projectError && projectSnapshot?.revision !== state?.rulesRevision);
   const project = currentProjects.find((item) => item.id === projectId);

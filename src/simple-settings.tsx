@@ -1,8 +1,9 @@
+import { usePolling } from "./live.ts";
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
 import { AiConnection } from "./ai-connection.tsx";
 import type { AiConnectionState } from "./ai-connection.tsx";
-import { api } from "./data.ts";
+import { feishuLabels } from "./data.ts";
 import type { Live } from "./live.ts";
 import { LocalAgents } from "./local-agents.tsx";
 import type { RouterWorkspace } from "./router-workspace.tsx";
@@ -17,20 +18,10 @@ type Setup = {
   addProject(): void;
 };
 
-const feishuLabels = { disabled: "未启用", setup: "待配置", connecting: "正在连接", listening: "正在监听", reconnecting: "正在重连" };
-
 export function SimpleSettings({ work, connection, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
-  const [feishu, setFeishu] = useState<FeishuChatStatus | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    const refresh = () => void api<FeishuChatStatus>("/feishu/status", { signal: controller.signal })
-      .then(setFeishu).catch(() => { if (!controller.signal.aborted) setFeishu(null); });
-    refresh();
-    const timer = window.setInterval(refresh, 5000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, []);
+  const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
   const assistant = live.state?.agents.find((agent) => agent.id === work.project?.execution?.agent);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
   return <>

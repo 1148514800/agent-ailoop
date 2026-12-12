@@ -137,3 +137,41 @@ export function useLive(onExpired: () => void) {
 }
 
 export type Live = ReturnType<typeof useLive>;
+
+// Only idempotent view reads. Mutations and uncertain receipts keep their own lifecycles.
+export function usePolling<T>(path: string, interval: number, revision = 0, debounce = 0) {
+  const [snapshot, setSnapshot] = useState<{ path: string; data?: T; error?: string }>();
+  const [epoch, update] = useState(0);
+  useEffect(() => {
+    let timer: number;
+    let active: AbortController | undefined;
+    async function read() {
+      if (document.hidden || active) return;
+      const current = active = new AbortController();
+      try {
+        const data = await api<T>(path, { signal: current.signal });
+        if (!current.signal.aborted) setSnapshot({ path, data });
+      } catch (error) {
+        if (!current.signal.aborted) setSnapshot({ path, error: messageOf(error) });
+      } finally {
+        if (active === current) {
+          active = undefined;
+          timer = window.setTimeout(read, interval);
+        }
+      }
+    }
+    function stop() {
+      clearTimeout(timer);
+      active?.abort();
+      active = undefined;
+    }
+    function visible() {
+      stop();
+      if (!document.hidden) void read();
+    }
+    timer = window.setTimeout(read, debounce);
+    document.addEventListener("visibilitychange", visible);
+    return () => { stop(); document.removeEventListener("visibilitychange", visible); };
+  }, [path, interval, revision, debounce, epoch]);
+  return { ...(snapshot?.path === path ? snapshot : {}), refresh: () => update((n) => n + 1) };
+}

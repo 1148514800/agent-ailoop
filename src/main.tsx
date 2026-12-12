@@ -77,7 +77,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const [resumed, setResumed] = useState<Map<string, Pause>>(() => new Map());
   const live = useLive(expired);
   const { state, online } = live;
-  const work = useRouterWorkspace(state, live.epoch);
+  const work = useRouterWorkspace(state, live.epoch, !!live.error);
   const aiConnection = useAiConnection(csrf, expired);
   const ai = aiConnection.snapshot?.settings;
   const validProject = !work.loading && !work.projectError && !!work.project?.scope && !!work.project.execution && !work.project.error;
@@ -239,12 +239,12 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       </header>
       <main className={pid === "router" ? "content router-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
-        {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} csrf={csrf} projects={work.projects} revision={state?.seq ?? 0}
+        {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} projects={work.projects} revision={state?.seq ?? 0}
           scope={route.query.get("scope") ?? undefined}
           open={openConversation} create={() => void newGlobalConversation()} />}
         {pid === "router" && proactive && <ProactiveWork csrf={csrf} projects={work.projects} open={openConversation} />}
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
-        {pid === "router" && inbox && <RouterInbox csrf={csrf} cards={state?.cards ?? []} />}
+        {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
         {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
           open={openConversation} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
