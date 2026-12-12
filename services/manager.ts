@@ -49,21 +49,26 @@ export async function hubState() {
   if (!Number.isSafeInteger(state.seq) || !Array.isArray(state.runs) || !Array.isArray(state.agents)) throw Error("Hub 状态无效。");
   return { hub, state, commit: health.commit };
 }
-async function probe(name: Component) {
+async function watchdogState() {
+  const response = await fetch(address(ports.watchdog) + "/status", {
+    redirect: "error", signal: AbortSignal.timeout(2500), headers: { authorization: "Bearer " + readToken(home) },
+  });
+  return jsonResponse<WatchdogPage>(response, 1024 * 1024);
+}
+
+async function probe(name: Component, readings?: { hub: ReturnType<typeof hubState>; watchdog: ReturnType<typeof watchdogState> }) {
   try {
     if (name === "hub") {
-      await hubState();
+      await (readings?.hub ?? hubState());
     } else if (name === "worker") {
-      const { hub, state } = await hubState();
+      const { hub, state } = await (readings?.hub ?? hubState());
       if (hub.localService || !hub.localWorker) return "disabled";
       return state.agents.some(({ worker, online }) => worker === hub.localWorker && online) ? "ready" : "down";
     } else if (name === "console") {
       const response = await fetch(address(ports.console) + "/api/session", { method: "HEAD", redirect: "error", signal: AbortSignal.timeout(1500) });
       if (response.status !== 204 || response.headers.get(consoleIdentityHeader) !== consoleIdentity(root, home)) return "other";
     } else {
-      const response = await fetch(address(ports.watchdog) + "/status", { redirect: "error", signal: AbortSignal.timeout(2500),
-        headers: { authorization: "Bearer " + readToken(home) } });
-      const page = await jsonResponse<{ health?: { watchdog?: object } }>(response, 1024 * 1024);
+      const page = await (readings?.watchdog ?? watchdogState());
       if (!page.health || !("watchdog" in page.health) && Object.keys(page.health).length !== 0) return "other";
     }
     return "ready";
@@ -78,24 +83,20 @@ async function probe(name: Component) {
     return "other";
   }
 }
-export async function supervisionHealth() {
-  const response = await fetch(address(ports.watchdog) + "/status", {
-    redirect: "error", signal: AbortSignal.timeout(2500), headers: { authorization: "Bearer " + readToken(home) },
-  });
-  const page = await jsonResponse<WatchdogPage>(response, 1024 * 1024);
+export async function supervisionHealth(snapshot = watchdogState()) {
+  const page = await snapshot;
   return Object.fromEntries(Object.entries(page.health).map(([name, item]) =>
     [name, Date.now() - item.at <= Math.max(30000, page.settings.interval * 3) ? item.state : "stale"]));
 }
 
-export async function pendingState() {
-  const guardPort = ports.console;
+export async function pendingState(snapshot = hubState()) {
   const supervision = async () => {
-    const response = await fetch(address(guardPort) + "/api/internal/watchdog/sample", {
+    const response = await fetch(address(ports.console) + "/api/internal/watchdog/sample", {
       signal: AbortSignal.timeout(2500), redirect: "error", headers: { authorization: "Bearer " + readToken(home) },
     });
     return jsonResponse<ConsoleSupervision>(response, 1024 * 1024);
   };
-  const [execution, work] = await Promise.allSettled([hubState(), supervision()]);
+  const [execution, work] = await Promise.allSettled([snapshot, supervision()]);
   const verified = work.status === "fulfilled" && work.value.database && work.value.complete ? work.value : null;
   return {
     running: execution.status === "fulfilled" ? execution.value.state.runs.filter(({ state }) => state === "claimed").length : null,
@@ -235,18 +236,22 @@ export function createManager(options: Options = {}) {
     throw Error(pub[name] + " 未能完成健康检查。");
   }
   async function status() {
-    const observed = await Promise.all(components.map(async (name) => {
-      const health = await probe(name);
+    // Share reads only within this response. Control and upgrade checks always probe afresh.
+    const readings = { hub: hubState(), watchdog: watchdogState() };
+    const componentsStatus = components.map(async (name) => {
+      const health = await probe(name, readings);
       return { name, health, ownership: children.has(name) ? "managed" : health === "ready" ? "external" : "none",
         previousInstance: !children.has(name) && health === "ready" && !!prior[name]?.instance,
         pid: children.get(name)?.pid ?? null, recovery: prior[name] ?? null };
-    }));
-    const hub = await hubState().catch(() => null);
+    });
+    const [observed, hub, monitored, work] = await Promise.all([
+      Promise.all(componentsStatus), readings.hub.catch(() => null),
+      supervisionHealth(readings.watchdog).catch(() => ({})), pendingState(readings.hub),
+    ]);
     const upgrade = readLocal<{ phase?: string }>(upgradeFile, {});
-    const monitored = await supervisionHealth().catch(() => ({}));
     return { version: version(), milestone: "1.0.0-rc2", maintenance: hub?.state.maintenance ?? "unknown",
       upgrade: upgrade.phase ?? null, lastBackup: readLocal<{ at?: string }>(join(directory, "last-backup.json"), {}).at ?? null,
-      work: await pendingState(), monitored, platform: process.platform, root, started, components: observed,
+      work, monitored, platform: process.platform, root, started, components: observed,
       settings: settings(), autoStart: options.autostart === true, expectedHub: bundledHubCommit,
       hub: hub && { commit: hub.commit, sequence: hub.state.seq, workers: [...new Set(hub.state.agents.filter(({ online }) => online).map(({ worker }) => worker))].length } };
   }

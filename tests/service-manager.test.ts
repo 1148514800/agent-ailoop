@@ -97,6 +97,29 @@ test("separate service manager restarts its Watchdog and leaves a foreign listen
   });
   assert.equal((await command("start","console")).code, 1);
   assert.equal(foreign.listening, true);
+  // One signed status read must describe one Hub revision. The next read must fetch fresh facts.
+  const calls: string[] = [];
+  const probe = (await import("node:http")).createServer((req, res) => {
+    calls.push(req.url!);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(req.url === "/healthz" ? { ok: true, commit: "fixture" }
+      : { seq: calls.length, runs: [{ state: "claimed" }], agents: [] }));
+  }).listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  try {
+    const port = (probe.address() as { port: number }).port;
+    await writeFile(join(home, "config.json"), JSON.stringify({ url: "http://127.0.0.1:" + port, owner: "fixture" }));
+    for (const seq of [2, 4]) {
+      const status = JSON.parse((await command("status")).out);
+      assert.equal(calls.length, seq);
+      assert.equal(status.hub.sequence, seq);
+      assert.equal(status.work.running, 1);
+    }
+  } finally {
+    probe.close();
+    probe.closeAllConnections();
+    await rm(join(home, "config.json"), { force: true });
+  }
   const start = await command("start","watchdog");
   assert.equal(start.code, 0, start.err);
   const view = async () => JSON.parse((await command("status")).out).components.find(({ name }: { name: string }) => name === "watchdog");
