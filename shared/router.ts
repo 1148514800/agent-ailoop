@@ -11,6 +11,7 @@ export type ExecutionConfig = { agent: string; name: string; use: string; worker
 export type RouterProject = {
   id: string; name: string; rule: string; error?: string; directory?: string; scope?: string;
   execution?: ExecutionConfig;
+  executionRevisions?: Record<string, string>;
   profiles?: Partial<Record<ModelProfile, ExecutionConfig>>;
   plans?: (ExecutionPlan & { execution: ExecutionConfig })[];
 };
@@ -55,6 +56,7 @@ export type ExecutionPlan = {
   complexity: TaskRequirements["complexity"] | "any"; projects: string[]; enabled: boolean; priority: number;
   capabilities: ToolCapability[];
   proactiveOnly?: boolean;
+  manualOnly?: boolean;
   provider?: DshProvider;
 };
 

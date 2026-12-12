@@ -105,7 +105,7 @@ export function createRouterMemory(options: {
     const relation = db().events.related(entry.requestId);
     const sources = db().global.sources(entry.requestId);
     const operations = db().global.operations(entry.requestId).map((op) => visibleOperation(db(), op));
-    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }), ...relation, ...(operations.length && { operations }), ...(sources.length && { sources }) };
+    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }), ...relation, ...db().messageProfile(entry.requestId), ...(operations.length && { operations }), ...(sources.length && { sources }) };
   };
   const answerTask = async (record: ReturnType<typeof session>, row: StoredTurn | undefined, signal: AbortSignal) => {
     const result = row && await task(record, row, signal, true);
@@ -196,7 +196,7 @@ export function createRouterMemory(options: {
   }
 
   async function message(record: ReturnType<typeof session>, body: Record<string, unknown>, signal: AbortSignal, preview?: (text: string) => void) {
-    requireFields(body, "requestId", "content", "allowExecution", "executionProfile");
+    requireFields(body, "requestId", "content", "allowExecution", "executionProfile", "executionRevision");
     const id = requestId(body.requestId);
     if (typeof body.content !== "string" || !body.content.trim() || !body.content.isWellFormed() ||
         [...body.content].length > ROUTER_MESSAGE_LIMIT || (body.allowExecution !== undefined && typeof body.allowExecution !== "boolean")) {
@@ -213,17 +213,33 @@ export function createRouterMemory(options: {
     if (related && (!originalTask?.runId || !related[2].trim())) {
       throw new RouterError(400, "请核对本会话关联的原任务并填写新的执行目标。");
     }
-    const profile = body.executionProfile;
-    if (profile !== undefined && (!related || !(profile === "auto" || profile === "default" || isPlanChoice(profile)))) {
-      throw new RouterError(400, "关联任务的执行方案无效。");
+    const profile = body.executionProfile ?? "auto";
+    const revision = body.executionRevision;
+    if (body.executionProfile === null || !(profile === "auto" || profile === "default" || profile === "fast" || profile === "strong" || isPlanChoice(profile)) ||
+        (revision !== undefined && (profile === "auto" || typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision)))) {
+      throw new RouterError(400, "会话执行方案无效。");
     }
-    const selectedProfile = typeof profile === "string" ? profile : "auto";
+    const selectedProfile = profile;
     const previous = database.turn(id);
-    const previousRelation = previous && database.events.related(id);
-    const digest = previous?.sessionId === record.id && previous.content === content &&
-        (previousRelation?.executionProfile ?? "auto") === selectedProfile
-      ? previous.digest : createHash("sha256").update(related ? JSON.stringify([content, selectedProfile]) : content).digest("hex");
-    let { entry, claimed } = database.begin(record.id, id, digest, content, allowed);
+    const previousChoice = previous && (database.messageProfile(id) ?? database.events.related(id));
+    const same = previous?.sessionId === record.id && previous.content === content &&
+      (previousChoice?.executionProfile ?? "auto") === selectedProfile &&
+      (previousChoice && "executionRevision" in previousChoice ? previousChoice.executionRevision : undefined) === revision;
+    if (previous && !same) throw new RouterError(409, "请求编号已用于其他消息或执行方案。");
+    // Older linked-task requests did not carry a revision. New manual choices are pinned through approval and retry.
+    const selection = typeof revision === "string" ? { profile, revision } : undefined;
+    if (!previous && selectedProfile !== "auto") {
+      if (!allowed || !record.projectId) throw new RouterError(403, "请先为项目会话开启智能执行。");
+      if (!selection && (!related || profile === "fast" || profile === "strong")) throw new RouterError(400, "请重新选择执行方案。");
+      const candidate = (await options.router.projects(signal)).projects.find(item => item.id === record.projectId && item.scope === record.projectScope);
+      if (!candidate?.executionRevisions?.[profile] || (selection && candidate.executionRevisions[profile] !== revision) ||
+          candidate.plans?.some(plan => "plan:" + plan.id === profile && plan.proactiveOnly)) {
+        throw new RouterError(409, "所选方案已变化或不适用于当前项目，请刷新后重新选择。");
+      }
+    }
+    const digest = previous?.digest ?? createHash("sha256").update(selection ? JSON.stringify([content, profile, revision]) :
+      related ? JSON.stringify([content, profile]) : content).digest("hex");
+    let { entry, claimed } = database.begin(record.id, id, digest, content, allowed, selection);
     if (originalTask) database.events.relate(id, originalTask.requestId, selectedProfile);
     if (claimed) {
       try {
@@ -323,7 +339,8 @@ export function createRouterMemory(options: {
             throw new RouterError(400, "任务描述包含可能的凭据，请改写为单条明确任务。");
           }
           const proposal = description && description !== content ? description : undefined;
-          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: selectedProfile };
+          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: selectedProfile,
+            ...(selection && { planProof: "manual:" + selection.revision }) };
           if (proposal) answer = "请确认是否派发以下任务描述：\n\n" + proposal;
         }
         entry = database.decide(id, entry.lease, stored ? "ready" : "done", answer, stored && JSON.stringify(stored), identity);

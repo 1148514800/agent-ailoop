@@ -141,13 +141,14 @@ export function TaskFields({ requirements, change }: { requirements: TaskRequire
   </div>;
 }
 
-export function PlanDialog({ projects, act, close, changed }: {
+export function PlanDialog({ projects, act, close, changed, manual }: {
+  manual?: { project: RouterProject; use(id: string, revision: string): void };
   projects: RouterProject[]; act: Act; close(): void; changed(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<PlanData>();
   const [editing, setEditing] = useState("");
-  const [agentId, setAgentId] = useState("");
+  const [agentId, setAgentId] = useState(manual?.project.execution?.agent ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -176,10 +177,11 @@ export function PlanDialog({ projects, act, close, changed }: {
     event.preventDefault();
     if (!busy) close();
   }}>
-    <div className="dialog-head"><h2 id="plan-title">执行方案</h2>
+    <div className="dialog-head"><h2 id="plan-title">{manual ? "新增执行组合" : "执行方案"}</h2>
       <Button icon={X} className="icon-button" aria-label="关闭" onClick={close} disabled={busy} /></div>
     {!data && !error && <p className="muted">正在读取方案…</p>}
     {data && <>
+      {manual ? <p className="muted">保存到「{manual.project.name}」，仅供手动选择。续办仍使用原任务配置。</p> :
       <label className="field">选择方案<select value={editing} disabled={busy} onChange={(event) => {
         setEditing(event.target.value);
         setAgentId(data.plans.find((plan) => plan.id === event.target.value)?.agentId ?? "");
@@ -188,8 +190,8 @@ export function PlanDialog({ projects, act, close, changed }: {
         setProbeRun("");
       }}>
         <option value="">新增方案</option>
-        {data.plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.enabled ? "" : "（已禁用）"}</option>)}
-      </select></label>
+        {data.plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.manualOnly ? "（手动）" : ""}{plan.enabled ? "" : "（已禁用）"}</option>)}
+      </select></label>}
       <form key={editing} onSubmit={(event) => {
         event.preventDefault();
         const fields = new FormData(event.currentTarget);
@@ -204,8 +206,16 @@ export function PlanDialog({ projects, act, close, changed }: {
           effort: fields.get("effort") ?? "", tasks: fields.getAll("tasks"), projects: fields.getAll("projects"),
           complexity: fields.get("complexity"), priority: Number(fields.get("priority")), enabled: fields.has("enabled"), ...(provider && { provider }) };
         void perform(async () => {
-          const saved = await act<{ id: string }>("/router/plans", body);
+          const saved = await act<{ id: string; executionRevision?: string }>("/router/plans", manual ? {
+            ...body, name: [agent?.name, body.model || "默认模型", body.effort || "默认强度"].join(" · ").slice(0, 80),
+            manualScope: manual.project.scope, tasks: TASK_TYPES, projects: [manual.project.id], complexity: "any", priority: 0, enabled: true,
+          } : body);
           if (apiKey) apiKey.value = "";
+          if (manual) {
+            if (!saved.executionRevision) throw new Error("请刷新页面核对已保存的组合。");
+            manual.use(saved.id, saved.executionRevision);
+            return;
+          }
           await reload();
           setEditing(saved.id);
           setProbeRun("");
@@ -213,10 +223,10 @@ export function PlanDialog({ projects, act, close, changed }: {
           setNotice("执行方案已保存。");
         });
       }}>
-        <label className="field">方案名称<input name="name" defaultValue={plan?.name} required maxLength={80} disabled={busy} /></label>
+        {!manual && <label className="field">方案名称<input name="name" defaultValue={plan?.name} required maxLength={80} disabled={busy} /></label>}
         <label className="field">绑定 Agent<select value={agentId} onChange={(event) => setAgentId(event.target.value)} required disabled={busy}>
           <option value="">选择已注册 Agent</option>
-          {data.agents.map(({ id, name, access }) => <option key={id} value={id}>{name} · {access === "full" ? "完全访问" : access === "edit" ? "工作区可写" : "只读"}</option>)}
+          {data.agents.filter(item => !manual || item.use !== "codex-proactive").map(({ id, name, access }) => <option key={id} value={id}>{name} · {access === "full" ? "完全访问" : access === "edit" ? "工作区可写" : "只读"}</option>)}
         </select></label>
         {agent?.use === "dsh" && <DshFields key={agent.id} plan={plan?.agentId === agentId ? plan : undefined} plans={data.plans} catalog={data.dshCatalog} busy={busy} />}
         {agent?.use === "antigravity" && <AntigravityFields key={agent.id + ":" + editing}
@@ -229,6 +239,10 @@ export function PlanDialog({ projects, act, close, changed }: {
             {(agent.use === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"]).map((level) => <option key={level}>{level}</option>)}
           </select></label>
         </div>}
+        {manual ? <div className="dialog-actions">
+          <Button type="button" onClick={close} disabled={busy}>取消</Button>
+          <Button type="submit" variant="primary" busy={busy} disabled={!agent}>保存并使用</Button>
+        </div> : <>
         <fieldset className="router-modes" disabled={busy}><legend>适用任务类型</legend>
           {TASK_TYPES.map((type) => <label key={type}><input type="checkbox" name="tasks" value={type}
             defaultChecked={plan?.tasks.includes(type) ?? type === "general"} />{taskLabels[type]}</label>)}
@@ -246,7 +260,7 @@ export function PlanDialog({ projects, act, close, changed }: {
         <div className="dialog-actions">
           <label><input type="checkbox" name="enabled" defaultChecked={plan?.enabled ?? true} disabled={busy} />启用方案</label>
           <Button type="submit" variant="primary" busy={busy}>保存方案</Button>
-        </div>
+        </div></>}
       </form>
       {plan && <div className="router-form">
         <strong>已验证工具能力</strong>

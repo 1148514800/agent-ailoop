@@ -18,6 +18,7 @@ export type RouterTurn = {
   sources?: { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" }[];
   relatedRef?: string;
   executionProfile?: string;
+  executionRevision?: string;
   status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;
 };
 

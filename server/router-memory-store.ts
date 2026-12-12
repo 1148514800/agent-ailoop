@@ -31,6 +31,10 @@ const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch
 
 // Presentation metadata only. Original Hub facts and operation receipts remain immutable.
 const queryIndexes = `
+  CREATE TABLE IF NOT EXISTS router_message_profiles (
+    request TEXT PRIMARY KEY REFERENCES router_messages(request_id) ON DELETE CASCADE,
+    profile TEXT NOT NULL, revision TEXT NOT NULL
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS router_sidebar (
     item TEXT PRIMARY KEY, title TEXT, deleted INTEGER NOT NULL DEFAULT 0
   ) STRICT;
@@ -166,6 +170,10 @@ export function openRouterMemory(home: string) {
     events, facts, global, proactive,
     session,
     turn,
+    messageProfile(request: string) {
+      return db.prepare("SELECT profile AS executionProfile, revision AS executionRevision FROM router_message_profiles WHERE request=?")
+        .get(request) as { executionProfile: string; executionRevision: string } | undefined;
+    },
     task,
     action,
     pendingStop,
@@ -374,7 +382,7 @@ export function openRouterMemory(home: string) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<?
         AND event_id IS NOT NULL ORDER BY sequence DESC LIMIT 30`).all(id, before) as unknown as StoredTurn[];
     },
-    begin(id: string, request: string, digest: string, content: string, allow: boolean) {
+    begin(id: string, request: string, digest: string, content: string, allow: boolean, selection?: { profile: string; revision: string }) {
       return transaction(() => {
         const current = session(id);
         if (!current || current.archived !== null) throw new RouterError(409, "该会话已归档或不存在。");
@@ -395,6 +403,7 @@ export function openRouterMemory(home: string) {
         if (saved) db.prepare("UPDATE router_messages SET status='thinking',answer=NULL,lease=? WHERE request_id=?").run(lease, request);
         else db.prepare(`INSERT INTO router_messages(session_id,request_id,dispatch_id,digest,content,allow_execution,status,lease,created)
           VALUES (?,?,?,?,?,?,'thinking',?,?)`).run(id, request, randomUUID(), digest, content, Number(allow), lease, now);
+        if (!saved && selection) db.prepare("INSERT INTO router_message_profiles VALUES (?,?,?)").run(request, selection.profile, selection.revision);
         const title = content.replace(/\s+/gu, " ").trim();
         db.prepare("UPDATE router_sessions SET title=CASE WHEN title='新会话' THEN ? ELSE title END,updated=? WHERE id=?")
           .run([...title].slice(0, 42).join(""), now, id);

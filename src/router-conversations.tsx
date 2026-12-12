@@ -1,3 +1,5 @@
+import { PlanDialog } from "./execution-plans.tsx";
+import { ExecutionPicker, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
 import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -11,7 +13,7 @@ import { TaskMarkdown } from "./task-markdown.tsx";
 
 const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
-type Draft = { requestId: string; content: string; executionProfile?: string };
+type Draft = { requestId: string; content: string; executionProfile?: string; executionRevision?: string };
 
 async function postMessage(session: string, csrf: string, draft: Draft, preview: (value: string) => void): Promise<RouterTurn> {
   const response = await fetch("/api" + path + "/" + session + "/messages", {
@@ -207,15 +209,16 @@ function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): T
   return actions;
 }
 
-export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, selected, revision, open, changed }: {
-  task?: string | null;
+export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, reloadProjects, selected, revision, open, changed }: {
+  task?: string | null; reloadProjects(): void;
   csrf: string; id: string | null; projects: RouterProject[]; selected: string; revision: number;
   sidebarTitle?: string; open(id: string): void; changed(): void;
 }) {
   const [page, setPage] = useState<RouterConversationPage | null>(null);
   const [target, setTarget] = useState(() => projects.find(({ id, scope, error }) => id === selected && scope && !error));
   const [message, setMessage] = useState("");
-  const [linkedPlan, setLinkedPlan] = useState("auto");
+  const [choice, setChoice] = useState<ManualChoice>();
+  const [picker, setPicker] = useState<"select" | "create">();
   const [policy, setPolicy] = useState<ExecutionPolicy>("chat");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -236,6 +239,15 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
     : projects.find(({ id, scope, error }) => id === target?.id && scope === target.scope && !error);
   const staleTarget = !id && !!target && !currentProject;
+
+  const mode = conversation?.policy ?? policy;
+  const smart = mode === "smart" && !conversation?.global;
+  const selectedChoice = currentProject && projectChoices(currentProject).find(item => item.id === choice?.executionProfile);
+  const revisionForChoice = choice && currentProject?.executionRevisions?.[choice.executionProfile];
+  const staleChoice = smart && !!choice && (!selectedChoice || !revisionForChoice ||
+    choice.executionRevision !== revisionForChoice);
+  const summary = choice && smart ? staleChoice ? "请重新选择执行组合" : executionLabel(selectedChoice!.config)
+    : "自动匹配" + (currentProject?.execution ? "　默认 " + executionLabel(currentProject.execution) : "");
 
   async function action(work: () => Promise<void>) {
     setBusy(true);
@@ -261,8 +273,9 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
   }, [preview, draft, page]);
 
   function send(again?: Draft) {
+    if (!again && !draft && staleChoice) return;
     const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
-      ...(message.startsWith("请发起独立新任务，关联任务 ") && { executionProfile: linkedPlan }) };
+      ...(smart && choice) };
     if (busy || staleTarget || !next.content) return;
     follow.current = true;
     composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
@@ -317,7 +330,6 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
     return () => clearInterval(timer);
   }, [pending, recovering, busy]);
 
-  const mode = conversation?.policy ?? policy;
   const ModeIcon = mode === "smart" ? Sparkles : MessageCircle;
   const strategy = <label className="compose-choice mode-choice" data-smart={mode === "smart"}
     title={!currentProject ? "选择项目后可开启智能执行" : mode === "smart" ? "根据需要交给助手执行" : "仅聊天，不执行任务"}>
@@ -328,6 +340,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
       disabled={busy || !!draft || staleTarget || conversation?.archived != null || (!currentProject && mode === "chat")}
       onChange={(event) => {
         const next = event.target.value as ExecutionPolicy;
+        setChoice(undefined);
         if (conversation) edit({ policy: next }); else setPolicy(next);
       }}>
       <option value="chat">仅聊天</option><option value="smart">智能执行</option>
@@ -378,7 +391,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
         </details>}
         {turn.eventId !== null && <TaskCard turn={turn} project={currentProject?.name ?? conversation?.projectId ?? undefined} root={root} csrf={csrf} revision={revision + recheck}
           policy={conversation?.archived === null ? conversation.policy : "chat"}
-          related={(ref) => { setLinkedPlan("auto"); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
+          related={(ref) => { setChoice(undefined); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
         {turn.operations && <GlobalOperations items={turn.operations} projects={projects} busy={busy} archived={conversation?.archived !== null} reconsider={setMessage}
           submit={(selected) => void action(async () => {
             await api(root + "/coordinate/" + turn.requestId, { csrf, body: selected ? { selected } : {} });
@@ -390,6 +403,8 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
             await api(root + "/actions/" + turn.action!.requestId, { csrf, body: { approve } });
             setRecheck((value) => value + 1);
           })} />}
+        {turn.executionProfile && turn.executionRevision && ["ready", "cancelled", "blocked", "error"].includes(turn.status) &&
+          <p className="muted">{pinnedLabel(currentProject, turn.executionProfile, turn.executionRevision)}</p>}
         {turn.status === "thinking" && <p role="status">正在处理消息</p>}
         {["ready", "checking", "unknown", "blocked", "cancelled"].includes(turn.status) && <button type="button" disabled={busy}
           onClick={() => void action(async () => {
@@ -397,7 +412,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
             setRecheck((value) => value + 1);
           })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : turn.status === "blocked" || turn.status === "cancelled" ? "重试原派发" : "核对原任务"}</button>}
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
-          onClick={() => send({ requestId: turn.requestId, content: turn.content, executionProfile: turn.executionProfile })}>重试原消息</button>}
+          onClick={() => send({ requestId: turn.requestId, content: turn.content, executionProfile: turn.executionProfile, executionRevision: turn.executionRevision })}>重试原消息</button>}
       </article>)}
       {draft && <div className="conversation-turn" aria-busy={busy}>
         <div className="conversation-user"><p>{draft.content}</p></div>
@@ -409,13 +424,11 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
       </div>}
     </div>
     {(!id || conversation?.archived === null) && <form className="conversation-compose" ref={composer} onSubmit={(event) => { event.preventDefault(); send(); }}>
-      {message.startsWith("请发起独立新任务，关联任务 ") && <label>新任务执行方案
-        <select disabled={busy || !!draft} value={linkedPlan} onChange={(event) => setLinkedPlan(event.target.value)}>
-          <option value="auto">按新任务匹配</option>
-          <option value="default">项目当前默认</option>
-          {currentProject?.plans?.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={"plan:" + id}>{name}</option>)}
-        </select>
-      </label>}
+      {smart && currentProject && !draft && <button type="button" className="execution-summary"
+        data-stale={staleChoice} disabled={busy} title={summary} aria-label={"选择执行助手 · " + summary}
+        onClick={() => setPicker("select")}>
+        <Bot size={16} /><span>{summary}</span><ChevronDown size={14} />
+      </button>}
       <textarea aria-label="会话消息" placeholder={id ? "继续对话…" : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
         onChange={(event) => setMessage(event.target.value)}
         onKeyDown={event => {
@@ -431,6 +444,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
           <span aria-hidden="true">{currentProject?.name ?? "选择项目"}</span>
           <ChevronDown size={13} aria-hidden="true" />
           <select aria-label="会话项目" value={staleTarget ? "!" : currentProject?.id ?? ""} onChange={(event) => {
+            setChoice(undefined);
             setTarget(projects.find(project => project.id === event.target.value));
             setPolicy("chat");
           }}>
@@ -442,7 +456,17 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, sele
         {strategy}
       </div>}
       <button type="submit" aria-label={draft && !busy ? "重试发送" : "发送消息"}
-        disabled={busy || pending || staleTarget || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
+        disabled={busy || pending || staleTarget || (staleChoice && !draft) || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
     </form>}
+    {smart && currentProject && picker === "select" && <ExecutionPicker project={currentProject}
+      selected={choice?.executionProfile} choose={value => { setChoice(value); setPicker(undefined); }}
+      close={() => setPicker(undefined)} create={() => setPicker("create")} />}
+    {smart && currentProject && picker === "create" && <PlanDialog projects={[currentProject]}
+      act={(path, body) => api(path, { csrf, body })} changed={reloadProjects} close={() => setPicker(undefined)}
+      manual={{ project: currentProject, use: (id, executionRevision) => {
+        setChoice({ executionProfile: "plan:" + id, executionRevision });
+        setPicker(undefined);
+        reloadProjects();
+      } }} />}
   </section>;
 }

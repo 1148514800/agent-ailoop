@@ -264,7 +264,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
         {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
         {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel sidebarTitle={conversations.items.find(item => item.id === conversationId)?.title} key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
-          task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
+          task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} reloadProjects={work.reloadProjects} selected={work.projectId} revision={state?.seq ?? 0}
           open={id => { setStartedHere(id); openConversation(id); }} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>
           <RouterPanel simple={simple} visible={pid === "router" && independent} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}

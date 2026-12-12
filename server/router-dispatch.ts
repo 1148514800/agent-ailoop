@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { eventRule, typeMatches, type Rule } from "../agent-autoloop/kernel/rules.ts";
+import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
 import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import { CODEX_EFFORTS, LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
@@ -22,7 +22,7 @@ import { routerRecords } from "./router-records.ts";
 import { agentNameTaken, discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
 import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
 import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
-import { prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { executionVersion, prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -277,18 +277,21 @@ export function createRouter(options: {
       if (error) return { ...entry, error };
       const base = projectRule(rules, entry.id);
       const execution = publicExecution(executionConfig(rules, base.to, base.execution)!, secrets);
+      const executionRevisions: Record<string, string> = { default: executionVersion(base, rules) };
       const profiles = Object.fromEntries(MODEL_PROFILES.flatMap((level) => {
         const selected = profileRule(rules, entry.id, level);
+        if (selected) executionRevisions[level] = executionVersion(selected, rules);
         return selected ? [[level, publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets)]] : [];
       }));
-      const availablePlans = matchingPlans(plans, rules, entry.id).map(({ plan, rule }) => ({
+      const matches = matchingPlans(plans, rules, entry.id);
+      for (const { plan, rule } of matches) executionRevisions["plan:" + plan.id] = executionVersion(rule, rules);
+      const availablePlans = matches.map(({ plan, rule }) => ({
         ...plan, execution: publicExecution(executionConfig(rules, rule.to, rule.execution)!, secrets),
       }));
-      return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, plans: availablePlans };
+      return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, executionRevisions, plans: availablePlans };
     })) };
   }
 
-  const executionVersion = (rule: Rule, rules: Rules) => digest(JSON.stringify([rule, rules.agents[rule.to], rules.askFirst]));
   async function proactiveBinding(projectId: string, profile: string) {
     const [rules, hub, { entries }] = await Promise.all([loadRules(), loadSource(), readPlans()]);
     const selected = profile === "default" ? projectRule(rules, projectId)
@@ -363,7 +366,7 @@ export function createRouter(options: {
         : [];
       const offered = new Map(available);
       const structured = !saved && mode === "auto" && (!!remote || (await readPlans()).entries.some(({ plan }) =>
-        plan.enabled && plan.projects.includes(projectId)));
+        plan.enabled && !plan.manualOnly && plan.projects.includes(projectId)));
       let planning = saved?.needsPlan;
       let requirements = saved?.requirements ?? declared;
       let profile: ExecutionProfile = saved?.profile ?? (isModelProfile(choice) || isPlanChoice(choice) ? choice : "default");
@@ -471,7 +474,11 @@ export function createRouter(options: {
               throw new RouterError(409, "主动任务授权的规则、Agent 或权限已变更。");
             }
             const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
-            if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
+            if (remote?.expectedPlan?.startsWith("manual:")) {
+              if ("manual:" + executionVersion(selected, rules) !== remote.expectedPlan) {
+                throw new RouterError(409, "助手或执行参数已变更，请重新选择后提交。");
+              }
+            } else if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
               throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
             }
             saved ??= await store.bind({ digest: fingerprint, needsPlan: planning as boolean, target, route,

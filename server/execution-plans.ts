@@ -8,7 +8,7 @@ import { verifiedBrowserInteraction } from "./browser-proof.ts";
 import { variantPrompt } from "./router-task-prompt.ts";
 import type { Run } from "../shared/types.ts";
 import { configSnapshot, digest, metadataFile, parseRouterRules, readProjectMetadata,
-  replaceConfig, ruleName, rulesFile, validProject, withProjectLock } from "./router-rule-config.ts";
+  replaceConfig, projectScopeOf, ruleName, rulesFile, validProject, withProjectLock } from "./router-rule-config.ts";
 import { configuredDshRoute } from "./dsh-catalog.ts";
 import { prepareDshProvider, removeUnpublishedDshProvider, writeDshProvider } from "./dsh-provider.ts";
 import { RouterError } from "./router.ts";
@@ -18,6 +18,7 @@ type Entry = { plan: ExecutionPlan; variants: Record<string, string>; agentVersi
 const encode = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 const planFile = (file: string) => file + ".router-plans.json";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export const executionVersion = (rule: Rule, rules: Rules) => digest(JSON.stringify([rule, rules.agents[rule.to], rules.askFirst]));
 export const isPlanChoice = (value: unknown): value is PlanChoice =>
   typeof value === "string" && value.startsWith("plan:") && uuid.test(value.slice(5));
 export const isPlanRule = (name: string, project: string) => name.startsWith("ai-plan/" + project + "/");
@@ -140,7 +141,7 @@ export function choosePlan<T extends { plan: ExecutionPlan }>(entries: readonly 
   }
   if (choice === "auto") {
     const score = (plan: ExecutionPlan) => (plan.complexity === requirements.complexity ? 2 : plan.complexity === "any" ? 1 : 0);
-    const found = entries.filter(({ plan }) => !plan.proactiveOnly && satisfiesTools(plan) && plan.tasks.includes(requirements.type))
+    const found = entries.filter(({ plan }) => !plan.proactiveOnly && !plan.manualOnly && satisfiesTools(plan) && plan.tasks.includes(requirements.type))
       .sort((a, b) => score(b.plan) - score(a.plan) || b.plan.priority - a.plan.priority || a.plan.id.localeCompare(b.plan.id))[0];
     if (found) return found;
   }
@@ -156,7 +157,10 @@ export function planManagement(deps: {
 }) {
   async function changePlan(body: Record<string, unknown>, signal: AbortSignal) {
     const { id, name, agentId, model, effort, tasks, complexity, projects, enabled, priority, provider } = body;
-    if (Object.keys(body).length !== (provider === undefined ? 10 : 11) || typeof id !== "string" || (id && !uuid.test(id)) ||
+    const { manualScope } = body;
+    const manual = manualScope !== undefined;
+    if ((manual && (typeof manualScope !== "string" || id !== "" || !Array.isArray(projects) || projects.length !== 1)) ||
+        Object.keys(body).length !== (provider === undefined ? 10 : 11) + Number(manual) || typeof id !== "string" || (id && !uuid.test(id)) ||
         typeof name !== "string" || !name.trim() || name.length > 80 || !name.isWellFormed() || /[\x00-\x1f\x7f]/.test(name) ||
         typeof agentId !== "string" || typeof model !== "string" || (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
         typeof effort !== "string" || !Array.isArray(tasks) || !tasks.length || tasks.length > TASK_TYPES.length ||
@@ -178,13 +182,14 @@ export function planManagement(deps: {
       if (!active.ruleExecutionOverrides) throw new RouterError(503, "请先启动此项目附带的中台。");
       const { snapshot, entries } = await readPlans();
       const existing = entries.find((entry) => entry.plan.id === id);
+      if (manual || existing?.plan.manualOnly) plan.manualOnly = true;
       if (id ? !existing : entries.length >= 50) throw new RouterError(409, "方案不存在或已达到本机方案数量上限。");
       const secrets = await deps.secrets(hub);
       if (secrets.some((key) => [plan.name, plan.agentId, plan.model, ...plan.projects].some((field) => field.includes(key)))) {
         throw new RouterError(400, "方案包含本机凭据。");
       }
       const agent = Object.hasOwn(rules.agents, agentId) && rules.agents[agentId];
-      if (!agent || !(LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) || isProactiveAgent(agent, hub)) ||
+      if (!agent || (manual && (agent.use === "codex-proactive" || (agent.use === "dsh" && agent.worker !== hub.localWorker))) || !(LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) || isProactiveAgent(agent, hub)) ||
           (agent.use !== "dsh" && provider !== undefined) ||
           (agent.use === "dsh" && provider === undefined && (model || effort)) ||
           (agent.use !== "dsh" && effort && !(agent.use === "codex" ? CODEX_EFFORTS.includes(effort as typeof CODEX_EFFORTS[number])
@@ -224,6 +229,7 @@ export function planManagement(deps: {
         await deps.validate(rules, project, hub.source.name);
         const base = rules.rules.find((rule) => rule.name === ruleName(project))!;
         if (!eventRule(base)) throw new RouterError(409, "项目规则不是事件规则。");
+        if (manual && projectScopeOf(project, base.cwd) !== manualScope) throw new RouterError(409, "项目工作区已变更，请重新选择项目。");
         const candidate = variant(base, plan, rules, project);
         const prior = rules.rules.find((rule) => rule.name === candidate.name);
         if (overlaps(rules, candidate) || (prior && JSON.stringify(prior) !== JSON.stringify(candidate))) {
@@ -237,6 +243,9 @@ export function planManagement(deps: {
       plan.capabilities = [...new Set(Object.values(verified).flat())];
       const raw = encode(rawRules);
       const prepared = parseRouterRules(raw);
+      const result = { id: plan.id, ...(manual && {
+        executionRevision: executionVersion(prepared.rules.find(rule => rule.name === variants[plan.projects[0]])!, prepared),
+      }) };
       const next = [...entries.filter((entry) => entry !== existing), { plan, variants, agentVersion, verified, proofVersion: 2 as const }];
       if (route?.create) await writeDshProvider(route.provider, route.secret, model, effort, route.imported);
       const sidecar = planFile(file);
@@ -249,7 +258,7 @@ export function planManagement(deps: {
             await deps.guard(hub, rules, signal);
             if ((await configSnapshot(file))?.raw !== before.raw) throw new RouterError(409, "规则在保存期间发生变更，请重试。");
           });
-          return { id: plan.id };
+          return result;
         }
         await replaceConfig(sidecar, snapshot, encode({ active: entries, pending: { revision, additions, entries: next } }));
         staged = await configSnapshot(sidecar);
@@ -265,7 +274,7 @@ export function planManagement(deps: {
       }
       await deps.confirm(hub, prepared, file, raw);
       await replaceConfig(sidecar, staged, encode(next));
-      return { id: plan.id };
+      return result;
     });
   }
 

@@ -174,10 +174,30 @@ try {
   assert.equal(await panel.getByText("分段测试", { exact: true }).count(), 1);
   const forbidden = await send("发起任务但未授权");
   assert.match(forbidden.turn.answer, /智能执行/);
+  await setPolicy("smart");
+  const assistant = panel.getByRole("button", { name: /^选择执行助手/ });
+  await assistant.click();
+  await page.getByRole("button", { name: "新增组合" }).click();
+  const configDialog = page.getByRole("dialog", { name: "新增执行组合" });
+  await configDialog.getByLabel("绑定 Agent").selectOption("router-codex");
+  await configDialog.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
+  await configDialog.getByLabel("自定义模型 ID").fill("fixture-chat-model");
+  await configDialog.getByLabel("思考强度").selectOption("high");
+  await configDialog.getByRole("button", { name: "保存并使用" }).click();
+  await assistant.filter({ hasText: /项目 Codex.*fixture-chat-model.*high/ }).waitFor();
+  if (process.argv.includes("--screenshots")) {
+    await assistant.click();
+    await page.getByRole("dialog", { name: "选择执行助手" }).screenshot({ path: join(output, "execution-choice.png") });
+    await page.keyboard.press("Escape");
+  }
   const execution = await send("发起隔离工程只读检查", true);
+  assert.match(execution.draft.executionProfile, /^plan:/);
   assert.ok(execution.turn.runId);
   const job = (await hub.claimRouter()).job;
   assert.equal(job.run, execution.turn.runId);
+  assert.deepEqual([job.agent.id, job.agent.model, job.agent.effort], ["router-codex", "fixture-chat-model", "high"]);
+  await assistant.click();
+  await page.getByRole("dialog", { name: "选择执行助手" }).getByRole("button", { name: /自动匹配/ }).click();
   await panel.getByRole("region", { name: "Agent 任务" }).getByText("执行中").waitFor();
   await send("执行期间仍能继续聊天。");
   await hub.finish(job, { outcome: "done", summary: "隔离工程检查已完成。", detail: "检查报告：v050-browser-sentinel" });
@@ -192,6 +212,8 @@ try {
   const request = (url, data) => page.request.post(url, { data, headers });
   const count = calls.length;
   assert.equal((await (await request(execution.url, execution.draft)).json()).runId, job.run);
+  assert.equal((await request(execution.url, { requestId: execution.draft.requestId, content: execution.draft.content })).status(), 409);
+  assert.equal((await request(execution.url, { ...execution.draft, requestId: randomUUID(), executionRevision: "0".repeat(64) })).status(), 409);
   assert.equal(calls.length, count);
   assert.equal((await page.request.post(execution.url, { data: execution.draft, headers: { origin: base } })).status(), 403);
   let release;
@@ -206,6 +228,7 @@ try {
   await send("发起第二个隔离任务", true);
   const second = (await hub.claimRouter()).job;
   assert.ok(second && second.run !== job.run);
+  assert.equal(second.agent.id, "router", "手动组合不参与自动匹配");
   const secondCard = panel.getByRole("region", { name: "Agent 任务" }).filter({ hasText: "Run #" + second.run });
   const pending = await send("补进报告的目录说明");
   assert.equal(pending.turn.action?.kind, "follow_up");
@@ -657,6 +680,23 @@ try {
   const removedId = new URLSearchParams(new URL(chatUrl).hash.split("?")[1]).get("conversation");
   assert.equal((await page.request.get(base + "/api/router/conversations/" + removedId)).status(), 404);
   console.log("通过。两种入口侧栏一致，重命名和删除刷新后仍生效。");
+  await startInProject();
+  await panel.getByLabel("执行策略").selectOption("smart");
+  await assistant.click();
+  await page.getByRole("dialog", { name: "选择执行助手" }).getByRole("button", { name: /fixture-chat-model/ }).click();
+  const pinned = await send("发起依赖上文的任务");
+  assert.equal(pinned.turn.status, "ready");
+  await page.reload();
+  await panel.getByText(/已选 项目 Codex.*fixture-chat-model/).waitFor();
+  headers = { origin: base, "x-console-csrf": (await (await page.request.get(base + "/api/session")).json()).csrf };
+  const changed = await request(base + "/api/router/plans", {
+    id: pinned.draft.executionProfile.slice(5), name: "更新后的组合", agentId: "router-codex", model: "changed-model",
+    effort: "low", tasks: ["general"], complexity: "any", projects: ["game-box"], enabled: true, priority: 0,
+  });
+  assert.ok(changed.ok(), await changed.text());
+  await panel.getByRole("button", { name: "确认并派发" }).click();
+  await panel.getByText(/助手或执行参数已变更/).waitFor();
+  assert.equal((await hub.claimRouter(true)).job, null);
   await page.goto(original);
   const old = join(home, "game-box");
   await rename(old, old + "-old");

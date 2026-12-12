@@ -636,9 +636,26 @@ dialog::backdrop { background: var(--overlay); }
 .mode-choice[data-smart=true] { color: var(--violet); background: var(--violet-bg); border-color: transparent; }
 .compose-choice:hover:has(select:enabled) { border-color: var(--strong-line); background: var(--hover); }
 .conversation-compose .workspace-warning { grid-column: 1 / -1; color: var(--amber); }
-.conversation-compose > label { grid-column: 1 / -1; }
-.conversation-compose > button { display: grid; place-items: center; min-width: 36px; min-height: 36px; background: var(--text); color: var(--bg); border: none; border-radius: 22px; }
-.conversation-compose > button:hover:not(:disabled) { background: var(--muted); }
+.conversation-compose .execution-summary {
+  display: flex; align-items: center; justify-self: start; gap: 8px; grid-column: 1 / -1; min-width: 0;
+  padding: 6px 9px; border: none; border-radius: 10px; font-size: .92rem; background: var(--hover);
+}
+.execution-summary svg { flex: none; color: var(--muted); }
+.execution-summary svg:first-child { color: var(--violet); }
+.execution-summary span { text-align: left; overflow-wrap: anywhere; }
+.execution-summary[data-stale=true] { color: var(--amber); }
+.execution-list { display: grid; gap: 4px; max-height: 50dvh; overflow-y: auto; }
+.execution-picker :is(.execution-list button, .add-combination) {
+  display: flex; gap: 12px; align-items: center; padding: 10px 12px; border: none; text-align: left; width: 100%;
+}
+.execution-list button span { flex: 1; min-width: 0; font-weight: 550; }
+.execution-list small { display: block; margin-top: 3px; font-weight: 400; }
+.execution-list button[aria-pressed=true] { background: var(--violet-bg); color: var(--violet); }
+.execution-picker button.add-combination { margin-top: 10px; color: var(--blue); background: var(--hover); }
+.conversation-panel .dialog form { grid-template-columns: minmax(0, 1fr); }
+.conversation-panel .dialog .field { min-width: 0; }
+.conversation-compose > button[type=submit] { display: grid; place-items: center; min-width: 36px; min-height: 36px; background: var(--text); color: var(--bg); border: none; border-radius: 22px; }
+.conversation-compose > button[type=submit]:hover:not(:disabled) { background: var(--muted); }
 .task-stats strong { color: var(--text); }
 .task-stats { line-height: 1.9; color: var(--muted); }
 .task-index .project-name { flex: 0 1 auto; padding: 0; border: 0; height: auto; }
