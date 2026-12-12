@@ -648,3 +648,54 @@ test("a run's usage and session are kept", () => {
   assert.equal(row.session, "t-1");
   assert.deepEqual(JSON.parse(row.usage), { input: 100, output: 20, cached: 50, cost: 0.1 });
 });
+
+test("DSH provider repair wakes only the missing-key retry and keeps the original task and attempt", async () => {
+  const hub = await import("./hub.ts");
+  const before = hub.getView().get("config", "rules")!.value;
+  const missing = 'llm-deepseek: no API key for provider route "deepseek-official"; store DEEPSEEK_API_KEY';
+  try {
+    for (const mode of ["fixed", "unrelated", "usage", "permissions", "different-error", "override", "cancelled"]) {
+      clean();
+      const rules = structuredClone(before);
+      rules.agents.a1 = { name: "DSH", use: "dsh", worker: "w1", access: "edit" };
+      if (mode === "override") rules.rules[0].execution = { model: null, effort: null };
+      hub.execute("rules", [rules], at(0));
+      ingest("app", note(1), at(0));
+      const first = claim("w1", at(0))!;
+      finish(
+        first.run,
+        first.token,
+        {
+          outcome: "failed",
+          session: "original-session",
+          error: mode === "different-error" ? "timeout" : missing,
+          ...(mode === "usage" && { usage: { input: 12 } }),
+        },
+        at(1),
+      );
+      if (mode === "cancelled") cancel(first.run, at(1));
+      const updated = structuredClone(rules);
+      if (mode !== "unrelated") Object.assign(updated.agents.a1, { providerRef: "a".repeat(32), model: "m1" });
+      if (mode === "permissions") updated.agents.a1.access = "full";
+      hub.execute("rules", [updated], at(2));
+      assert.equal(claim("w1", at(2)), null);
+      const take = (id: string) => hub.execute("claimNext", ["w1", id, true, true], at(2));
+      const retry = take("retry");
+      if (mode !== "fixed") {
+        assert.equal(retry, null, mode);
+        continue;
+      }
+      assert.equal(retry.run, first.run);
+      assert.equal(retry.attempt, 2);
+      assert.equal(retry.session, "original-session");
+      assert.equal(retry.agent.providerRef, updated.agents.a1.providerRef);
+      assert.deepEqual(retry.context.events, first.context.events);
+      assert.equal(take("duplicate"), null);
+      finish(retry.run, retry.token, { outcome: "done", summary: "OK" }, at(3));
+      assert.equal(state(first.run), "done");
+    }
+  } finally {
+    clean();
+    hub.execute("rules", [before], at(7));
+  }
+});

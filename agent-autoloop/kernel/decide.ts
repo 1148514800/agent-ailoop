@@ -118,13 +118,46 @@ function add(draft: Draft, table: Table, fields: Row) {
 }
 
 const ruleNamed = (draft: Draft, name: string) => ruleOf(draft.rules, name);
+// Wake an already scheduled retry when the same assistant gets its missing provider.
+// Do not enqueue an event (that would change task ownership), clear its session or reset its budget.
+function providerRepaired(draft: Draft, run: Row, rule: Rule, next: Rules) {
+  if (
+    draft.type !== "rules" ||
+    !run.attempts ||
+    run.usage ||
+    run.resume ||
+    run.manual ||
+    Date.parse(run.not_before) <= draft.now ||
+    !/^[-.\w]+: no API key for provider route "[-.\w]+";/.test(run.error ?? "") ||
+    rule.execution ||
+    rule.to !== run.agent
+  )
+    return false;
+  const before = draft.rules.agents[run.agent];
+  const after = next.agents[run.agent];
+  return (
+    !!before &&
+    !before.providerRef &&
+    !!after.providerRef &&
+    !!after.model &&
+    !before.command &&
+    !after.command &&
+    after.use === before.use &&
+    after.worker === before.worker &&
+    after.program === before.program &&
+    after.access === before.access &&
+    JSON.stringify(ruleOf(draft.rules, run.rule)) === JSON.stringify(rule)
+  );
+}
+
 function assignQueued(draft: Draft, run: Row) {
   if (run.continuation) return;
   const config = draft.view.get("config", "rules")!;
   const rule = ruleOf(config.value as Rules, run.rule);
   if (!rule) return;
   const session = rule.to === run.agent ? {} : nulls("session", "resume");
-  put(draft, "runs", run.id, { agent: rule.to, rules_version: config.version, ...session });
+  const wake = providerRepaired(draft, run, rule, config.value) ? { not_before: draft.at } : {};
+  put(draft, "runs", run.id, { agent: rule.to, rules_version: config.version, ...session, ...wake });
 }
 const threadOf = (run: Row) => ({ rule: run.rule, lane: run.lane, grp: run.grp });
 
