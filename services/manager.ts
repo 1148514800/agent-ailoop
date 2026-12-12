@@ -208,11 +208,12 @@ export function createManager(options: Options = {}) {
     const env: NodeJS.ProcessEnv = serviceEnvironment();
     if (name === "hub" && upgrade.token) env.AGENT_AUTOLOOP_EXPECT_MAINTENANCE = upgrade.token;
     const child = spawn(process.execPath, scripts[name].map((part, i) => i === 0 ? join(root, part) : part), {
-      cwd: root, env, stdio: ["ignore","pipe","pipe"], windowsHide: true,
+      cwd: root, env, stdio: process.platform === "win32" ? "ignore" : ["ignore","pipe","pipe"],
+      detached: process.platform === "win32", windowsHide: true,
     });
     children.set(name, child);
     let lastNotice = 0;
-    for (const [source, severity] of [[child.stdout,"INFO"],[child.stderr,"WARN"]] as const) source.on("data", (chunk: Buffer) => {
+    for (const [source, severity] of [[child.stdout,"INFO"],[child.stderr,"WARN"]] as const) source?.on("data", (chunk: Buffer) => {
       // Child output can contain project content or secrets. Record only which stream produced output.
       if (Date.now() - lastNotice < 2000) return;
       lastNotice = Date.now();
