@@ -1,9 +1,14 @@
 import { lazy, memo, Suspense } from "react";
 
 const Markdown = lazy(async () => {
-  const [{ default: Render }, { default: gfm }] = await Promise.all([import("react-markdown"), import("remark-gfm")]);
-  return { default: ({ text }: { text: string }) =>
-    <Render skipHtml remarkPlugins={[gfm]} disallowedElements={["img", "a", "input"]} unwrapDisallowed>{text}</Render> };
+  try {
+    const [{ default: Render }, { default: gfm }] = await Promise.all([import("react-markdown"), import("remark-gfm")]);
+    return { default: ({ text }: { text: string }) =>
+      <Render skipHtml remarkPlugins={[gfm]} disallowedElements={["img", "a", "input"]} unwrapDisallowed>{text}</Render> };
+  } catch {
+    // A tab can outlive its asset version after an upgrade. Keep the report readable.
+    return { default: ({ text }: { text: string }) => <p style={{ whiteSpace: "pre-wrap" }}>{text}</p> };
+  }
 });
 
 export const responseText = (value: string) => value.replace(

@@ -157,6 +157,7 @@ try {
   const card = page.getByRole("region",{name:"Agent 任务"});
   await card.getByText("已完成",{exact:true}).waitFor();
   metrics.taskMs = performance.now()-t;
+  const conversationUrl = page.url();
   await capture("task",1280,820);
   await card.getByRole("button",{name:"展开详细结果"}).click();
   await card.getByText("检查报告",{exact:true}).waitFor();
@@ -217,6 +218,16 @@ try {
     await hide(false);
     assert.ok((await resumed).ok());
     assert.equal(requests[route], n+1);
+    const stale = await browser.newPage();
+    await stale.addInitScript(() => localStorage.setItem("autoloop-guide-dismissed", "true"));
+    stale.setDefaultTimeout(7000);
+    let blocked = false;
+    await stale.route("**/assets/react-markdown-*.js", route => { blocked = true; return route.abort(); });
+    await stale.goto(conversationUrl);
+    await stale.getByRole("button", { name:"展开详细结果" }).click();
+    await stale.locator(".task-markdown p").filter({ hasText:"## 检查报告" }).waitFor();
+    assert.ok(blocked);
+    await stale.close();
     assert.equal(prompts.length,2);
   }
   await browser.close();
