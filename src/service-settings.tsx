@@ -28,7 +28,7 @@ export function ServiceSettingsPanel({ csrf }: { csrf: string }) {
   const { data: snapshot, error: loadError, refresh } = usePolling<Snapshot>("/services", 15000);
   const [error, setError] = useState("");
   const service = snapshot?.service;
-  return <section className="conversation-turn" aria-label="后台运行">
+  return <section className="panel" aria-label="后台运行">
     <h2>后台运行</h2>
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {snapshot && <p>{service ? "服务管理器在线" : "服务管理器未连接"} · 登录后自动启动{snapshot.login ? "已启用" : "未启用"}</p>}

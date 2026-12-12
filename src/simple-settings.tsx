@@ -27,15 +27,6 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
   return <>
     <Heading title="设置" />
     <div className="settings-grid simple-settings">
-      <Panel title="常规">
-        <div className="setup-copy">
-          <div className="segmented" aria-label="主题">
-            <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
-            <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
-          </div>
-          <Button onClick={advanced}>切换高级模式</Button>
-        </div>
-      </Panel>
       <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
       <Panel title="执行助手">
         <div className="setup-copy">
@@ -46,6 +37,7 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
           <Button onClick={addProject}>添加项目</Button>
         </div>
       </Panel>
+      <LocalAgents act={act} simple />
       <Panel title="远程控制">
         <div className="setup-copy">
           <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
@@ -55,7 +47,15 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
           <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
         </div>
       </Panel>
-      <LocalAgents act={act} simple />
+      <Panel title="常规">
+        <div className="setup-copy">
+          <div className="segmented" aria-label="主题">
+            <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
+            <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+          </div>
+          <Button onClick={advanced}>切换高级模式</Button>
+        </div>
+      </Panel>
       <Panel title="帮助"><div className="setup-copy">
         <TextLink to="#help">快速使用与常见问题</TextLink>
         <Button onClick={guide}>打开首次使用引导</Button>

@@ -124,11 +124,14 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
   const matching = work.history.filter(({ title, run }) => title.toLowerCase().includes(filter) ||
     String(run.id).includes(filter.replace(/^run\s*#?\s*|^#/, "")));
   const activeScopes = new Set(work.projects.flatMap((project) => project.scope ? [project.id + ":" + project.scope] : []));
-  const archived = new Map<string, typeof matching>();
+  const grouped = new Map<string, typeof matching>();
   for (const entry of matching) {
     const key = entry.projectId + ":" + entry.projectScope;
-    if (!activeScopes.has(key)) archived.set(key, [...(archived.get(key) ?? []), entry]);
+    const entries = grouped.get(key);
+    if (entries) entries.push(entry);
+    else grouped.set(key, [entry]);
   }
+  const archived = new Map([...grouped].filter(([key]) => !activeScopes.has(key)));
   const taskLink = ({ run, title }: typeof matching[number]) => {
     const [label, tone] = runLabels[runStatus(run)] ?? runLabels.unknown;
     const stageLabel = "初始轮次 · " + label;
@@ -149,7 +152,7 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
       <div className="rail-section-label">项目</div>
       <div className="project-scroll">
         {work.projects.map((project) => {
-          const children = project.scope ? matching.filter((entry) => entry.projectId === project.id && entry.projectScope === project.scope) : [];
+          const children = project.scope ? grouped.get(project.id + ":" + project.scope) ?? [] : [];
           if (filter && !children.length) return null;
           const expanded = !!filter || !(collapsed[project.id] ?? project.id !== targetProject);
           const Icon = expanded ? ChevronDown : ChevronRight;

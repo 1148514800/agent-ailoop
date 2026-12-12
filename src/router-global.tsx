@@ -15,7 +15,7 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
   const params = new URLSearchParams({ project, state, search, ...(history && { binding: "history" }), ...(before && { before }), ...(scope && { scope }) });
   const { data: page, error } = usePolling<GlobalTaskPage>("/router/conversations/global-tasks?" + params, 6000, revision, 180);
 
-  return <section className="conversation-panel" aria-label="全局任务工作台">
+  return <section className="conversation-panel task-index" aria-label="全局任务工作台">
     <header><h1>全局任务</h1><button onClick={create}>新建全局会话</button></header>
     <div className="global-filters">
       <label>项目 <select value={project} onChange={(e) => { setProject(e.target.value); setBefore(null); }}>
@@ -31,7 +31,7 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
     </div>
     {error && <p role="alert">{error}</p>}
     {page && !page.connected && <p role="status">中台状态待同步，已保存的结果仅供参考。</p>}
-    {page && <p aria-label="任务统计">
+    {page && <p className="task-stats" aria-label="任务统计">
       可见项目 {scope ? page.stats.visibleProjects : projects.length} 个 · 匹配 {page.stats.total} 项任务 · 本页 {page.items.length} 项
       {page.next && " · 还有更多记录"}<br />
       {page.connected && <>执行中 {page.stats.running} · 排队或待执行 {page.stats.queued} · 待审批 {page.stats.approval}
@@ -40,10 +40,11 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
       等待事件 {page.stats.event} 项任务，可与执行状态重叠 · 待确认事项 {page.stats.confirmationItems} 项
     </p>}
     <div className="global-task-list">
-      {page?.items.map((task) => <article className="conversation-turn" key={task.id}>
-        <button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
-        <p>{task.objective}</p>
-        <small>{task.status === "unverified" ? "状态待核对 · 上次记录 " + new Date(task.updated).toLocaleString() : taskLabels[task.status]}
+      {page?.items.map((task) => <article className="conversation-task" key={task.id}>
+        <div className="task-line"><button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
+          <span data-state={task.status}>{task.status === "unverified" ? "状态待核对" : taskLabels[task.status]}</span></div>
+        <strong>{task.objective}</strong>
+        <small>{task.status === "unverified" && "上次记录 " + new Date(task.updated).toLocaleString("zh-CN")}
           {task.approvals > 0 && " · 等待审批 " + task.approvals}
           {task.waiting > 0 && " · 等待事件 " + task.waiting}
           {task.proposals > 0 && " · 待确认订阅 " + task.proposals}
