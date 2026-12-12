@@ -571,6 +571,7 @@ dialog::backdrop { background: var(--overlay); }
   padding: 7px 10px; min-width: 0; max-width: 100%;
 }
 .conversation-panel button:not([type=submit]):hover:not(:disabled), .system-settings button:hover:not(:disabled) { background: var(--hover); }
+.conversation-panel > button { justify-self: start; }
 .conversation-panel button:disabled { opacity: .55; cursor: default; }
 .conversation-panel :is(small, label, summary), .system-settings :is(label, summary) { color: var(--muted); font-size: .92rem; }
 .conversation-panel summary, .system-settings summary { cursor: pointer; }
@@ -578,7 +579,7 @@ dialog::backdrop { background: var(--overlay); }
 .conversation-panel a, .task-index .project-name { color: var(--accent); font-weight: 550; }
 .conversation-panel a:hover { text-decoration: underline; }
 .conversation-panel [role=alert], .system-settings [role=alert] { color: var(--red); overflow-wrap: anywhere; }
-.conversation-panel > header + .global-filters, .task-stats, .conversation-panel > details, .watchdog-grid > *, .system-settings .panel {
+.conversation-panel > header + .global-filters, .task-stats, .conversation-panel > details, .watchdog-grid > *, .conversation-panel > article, .system-settings .panel {
   padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
 }
 .system-settings .panel { display: grid; gap: 12px; overflow-wrap: anywhere; }
@@ -639,6 +640,7 @@ dialog::backdrop { background: var(--overlay); }
 .conversation-compose > label { grid-column: 1 / -1; }
 .conversation-compose > button { display: grid; place-items: center; min-width: 36px; min-height: 36px; background: var(--text); color: var(--bg); border: none; border-radius: 22px; }
 .conversation-compose > button:hover:not(:disabled) { background: var(--muted); }
+.task-stats strong { color: var(--text); }
 .task-stats { line-height: 1.9; color: var(--muted); }
 .task-index .project-name { flex: 0 1 auto; padding: 0; border: 0; height: auto; }
 @media (max-width: 600px) {

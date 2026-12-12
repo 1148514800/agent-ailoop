@@ -185,6 +185,40 @@ try {
     const encoding = getEncoding("o200k_base");
     metrics.promptTokens = prompts.flat().reduce((n,s)=>n+encoding.encode(s).length,0);
   }
+  if (process.argv.includes("--views")) {
+    for (const [name, hash] of [["approvals","approvals"], ["inbox","router?global=inbox"], ["proactive","router?global=proactive"]]) {
+      await page.goto(url+"/#"+hash);
+      await capture(name,1280,820);
+      await capture(name+"-mobile",390,844);
+    }
+    await page.goto(url+"/#router");
+    await page.getByRole("button",{name:"切换深色主题"}).click();
+    await capture("dark");
+    await page.goto(url+"/#settings");
+    await capture("settings-mobile",390,844);
+    await page.goto(url+"/#router?global=tasks");
+    await capture("tasks-mobile",390,844);
+    await page.setViewportSize({width:1280,height:820});
+    assert.equal(prompts.length,2);
+  }
+  if (process.argv.includes("--verify")) {
+    assert.equal(metrics.initialRequests["/api/router/projects"],1);
+    assert.ok(Object.values(metrics.overflow).every(px=>px===0), JSON.stringify(metrics.overflow));
+    const route = "/api/router/conversations/global-tasks";
+    const hide = hidden => page.evaluate(value => {
+      Object.defineProperty(document, "hidden", { configurable:true, value });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    await hide(true);
+    const n = requests[route];
+    await wait(6500);
+    assert.equal(requests[route], n);
+    const resumed = page.waitForResponse(r=>new URL(r.url()).pathname===route);
+    await hide(false);
+    assert.ok((await resumed).ok());
+    assert.equal(requests[route], n+1);
+    assert.equal(prompts.length,2);
+  }
   await browser.close();
   await stop();
   const { execute } = await import("../agent-autoloop/host/runtime.ts");

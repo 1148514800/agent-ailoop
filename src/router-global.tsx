@@ -32,7 +32,7 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
     {error && <p role="alert">{error}</p>}
     {page && !page.connected && <p role="status">中台状态待同步，已保存的结果仅供参考。</p>}
     {page && <p className="task-stats" aria-label="任务统计">
-      可见项目 {scope ? page.stats.visibleProjects : projects.length} 个 · 匹配 {page.stats.total} 项任务 · 本页 {page.items.length} 项
+      <strong>可见项目 {scope ? page.stats.visibleProjects : projects.length} 个 · 匹配 {page.stats.total} 项任务 · 本页 {page.items.length} 项</strong>
       {page.next && " · 还有更多记录"}<br />
       {page.connected && <>执行中 {page.stats.running} · 排队或待执行 {page.stats.queued} · 待审批 {page.stats.approval}
         {" · 需人工核对 "}{page.stats.review}{" · 已完成 "}{page.stats.completed}{" · "}</>}
@@ -44,12 +44,9 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
         <div className="task-line"><button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
           <span data-state={task.status}>{task.status === "unverified" ? "状态待核对" : taskLabels[task.status]}</span></div>
         <strong>{task.objective}</strong>
-        <small>{task.status === "unverified" && "上次记录 " + new Date(task.updated).toLocaleString("zh-CN")}
-          {task.approvals > 0 && " · 等待审批 " + task.approvals}
-          {task.waiting > 0 && " · 等待事件 " + task.waiting}
-          {task.proposals > 0 && " · 待确认订阅 " + task.proposals}
-          {task.assistant && " · " + task.assistant}
-          {task.plan && " · " + task.plan}</small>
+        <small>{[task.status === "unverified" && "上次记录 " + new Date(task.updated).toLocaleString("zh-CN"),
+          task.approvals > 0 && "等待审批 " + task.approvals, task.waiting > 0 && "等待事件 " + task.waiting,
+          task.proposals > 0 && "待确认订阅 " + task.proposals, task.assistant, task.plan].filter(Boolean).join(" · ")}</small>
         {task.summary && <p>{task.stale && "上次核对摘要："}{task.summary}</p>}
       </article>)}
       {page && !page.items.length && <p>没有匹配的任务。</p>}

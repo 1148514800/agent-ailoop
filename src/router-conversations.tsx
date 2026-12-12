@@ -23,15 +23,19 @@ export function useConversations(csrf: string, enabled: boolean) {
     if (cursor) query.set("before", cursor);
     const result = await api<SessionList>(path + "?" + query, { csrf, signal });
     if (signal?.aborted) return;
-    setItems((old) => cursor ? [...old, ...result.items.filter(({ id }) => !old.some((entry) => entry.id === id))] : result.items);
+    setItems((old) => {
+      if (!cursor) return result.items;
+      const seen = new Set(old.map(item => item.id));
+      return [...old, ...result.items.filter(item => !seen.has(item.id))];
+    });
     setBefore(result.before);
   }, [csrf, search, archived]);
   useEffect(() => {
     if (!enabled) return;
     const stop = new AbortController();
-    void list(null, stop.signal).catch(() => {});
-    return () => stop.abort();
-  }, [enabled, list]);
+    const timer = window.setTimeout(() => void list(null, stop.signal).catch(() => {}), search ? 180 : 0);
+    return () => { stop.abort(); clearTimeout(timer); };
+  }, [enabled, list, search]);
   return { items, search, setSearch, archived, setArchived, before,
     loadMore: () => list(before).catch(() => {}), refresh: () => list(null).catch(() => {}) };
 }
