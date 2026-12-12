@@ -154,6 +154,24 @@ function conversationDecision(content: string, context: RouterContext): Conversa
   return decisionOf(content, ["default"], true);
 }
 
+export function modelRequest(config: RouterModelConfig, signal: AbortSignal, maxTokens: number,
+  messages: { role: string; content: string }[], request = fetch) {
+  return request(config.endpoint, {
+    method: "POST", redirect: "error", signal,
+    headers: { authorization: "Bearer " + config.key, "content-type": "application/json" },
+    body: JSON.stringify({ model: config.model, max_tokens: maxTokens, messages }),
+  });
+}
+
+function completion(text: string): string {
+  try {
+    const choice = JSON.parse(text)?.choices?.[0];
+    if (typeof choice?.message?.content === "string" && !choice.message.tool_calls?.length &&
+        choice.finish_reason !== "length" && choice.finish_reason !== "tool_calls") return choice.message.content;
+  } catch { /* Never propagate provider content. */ }
+  throw new RouterModelError(502, BAD_OUTPUT, "protocol");
+}
+
 export async function modelText(response: Response) {
   const reader = response.body?.getReader();
   if (!reader) throw new RouterModelError(502, BAD_OUTPUT, "protocol");
@@ -162,7 +180,7 @@ export async function modelText(response: Response) {
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return completion(text + decoder.decode());
       size += value.byteLength;
       if (size > 32_768) throw new RouterModelError(502, BAD_OUTPUT, "protocol");
       text += decoder.decode(value, { stream: true });
@@ -194,16 +212,11 @@ export async function classify(
   const prompt = ROUTER_PROMPT + "\n" + sessionPrompt + "\n允许的执行档位：" + profiles.join("、") + "。";
   try {
     active.throwIfAborted();
-    const response = await request(config.endpoint, {
-      method: "POST", redirect: "error", signal: active,
-      headers: { authorization: "Bearer " + config.key, "content-type": "application/json" },
-      body: JSON.stringify({
-        model: config.model, max_tokens: context ? 900 : 480,
-        messages: [{ role: "system", content: prompt },
-          ...(context ? [{ role: "user", content: "以下是本会话历史数据 JSON：\n" + context.data }] : []),
-          { role: "user", content: message }],
-      }),
-    });
+    const response = await modelRequest(config, active, context ? 900 : 480, [
+      { role: "system", content: prompt },
+      ...(context ? [{ role: "user", content: "以下是本会话历史数据 JSON：\n" + context.data }] : []),
+      { role: "user", content: message },
+    ], request);
     if (!response.ok) {
       await response.body?.cancel();
       throw new RouterModelError(502, "Router 模型服务拒绝了请求（HTTP " + response.status + "）。任务未提交。", "upstream", response.status);
@@ -211,10 +224,7 @@ export async function classify(
     const raw = await modelText(response);
     active.throwIfAborted();
     try {
-      const choice = JSON.parse(raw)?.choices?.[0];
-      if (typeof choice?.message?.content !== "string" || choice.message.tool_calls?.length ||
-          choice.finish_reason === "length" || choice.finish_reason === "tool_calls") throw new Error();
-      return context ? conversationDecision(choice.message.content, context) : decisionOf(choice.message.content, profiles, structured);
+      return context ? conversationDecision(raw, context) : decisionOf(raw, profiles, structured);
     } catch { throw new RouterModelError(502, BAD_OUTPUT, "protocol"); }
   } catch (error) {
     if (signal.aborted) throw new RouterError(408, "Router 请求已取消，任务未提交。");

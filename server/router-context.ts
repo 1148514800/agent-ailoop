@@ -16,7 +16,11 @@ export function redactKnown(text: string, secrets: readonly string[]) {
 }
 
 export function cleanMemory(text: string, secrets: readonly string[]) {
-  const clean = redactKnown(text, secrets);
+  return scrub(text, credentialPattern(secrets));
+}
+
+function scrub(text: string, pattern: RegExp | null) {
+  const clean = pattern ? text.replace(pattern, "[已隐藏]") : text;
   return clean
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|AIza[\w-]{20,})\b/g, "[已隐藏]")
     .replace(/\bBearer[ \t]+[\w./+=-]{10,}/gi, "Bearer [已隐藏]")
@@ -56,10 +60,11 @@ export function relevantTasks(message: string, rows: StoredTurn[], maximum = 5) 
   const words = terms(message);
   const runs = new Set(mentionedRuns(message));
   const tasks = new Set(mentionedTasks(message));
-  return rows.map((turn, index) => ({
-    turn, index, relevance: (tasks.has(turn.sequence) || runs.has(turn.runId ?? -1) ? 100 : 0) +
-      words.filter((word) => turn.content.toLowerCase().includes(word)).length,
-  })).sort((a, b) => b.relevance - a.relevance || a.index - b.index).slice(0, maximum).map(({ turn }) => turn);
+  return rows.map((turn, index) => {
+    const content = turn.content.toLowerCase();
+    return { turn, index, relevance: (tasks.has(turn.sequence) || runs.has(turn.runId ?? -1) ? 100 : 0) +
+      words.filter((word) => content.includes(word)).length };
+  }).sort((a, b) => b.relevance - a.relevance || a.index - b.index).slice(0, maximum).map(({ turn }) => turn);
 }
 
 export function buildRouterContext(options: {
@@ -68,7 +73,8 @@ export function buildRouterContext(options: {
   constraints?: { project: string; session: string; created: number; content: string }[];
   secrets: readonly string[]; model: string; allowExecution: boolean;
 }): RouterContext {
-  const clean = (value: string, max: number) => clip(cleanMemory(value, options.secrets), max);
+  const pattern = credentialPattern(options.secrets);
+  const clean = (value: string, max: number) => clip(scrub(value, pattern), max);
   let override: unknown;
   try { override = JSON.parse(process.env.AUTOLOOP_ROUTER_CONTEXT_BY_MODEL ?? "{}")?.[options.model]; } catch { /* Use the default. */ }
   const configured = Number(override ?? process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS ?? 9_000);
@@ -78,17 +84,26 @@ export function buildRouterContext(options: {
   const refs: string[] = [];
   const history: object[] = [];
   const serialize = () => JSON.stringify({ policy: options.allowExecution ? "smart" : "chat", messages, tasks, ...(history.length && { history }) });
+  // Charge only the new JSON element, its comma and the optional history key.
+  let remaining = budget - serialize().length;
+  function fits(items: object[], value: object) {
+    const cost = JSON.stringify(value).length + (items.length ? 1 : items === history ? ',"history":[]'.length : 0);
+    if (cost > remaining) return false;
+    remaining -= cost;
+    return true;
+  }
   for (const { turn, task } of options.tasks) {
     const taskRef = "T" + turn.sequence;
-    tasks.push({ taskRef, run: turn.runId, state: task?.status ?? "无法核对",
+    const item = { taskRef, run: turn.runId, state: task?.status ?? "无法核对",
       request: clean(turn.content, 280), summary: clean(task?.summary ?? "", 380),
       approvals: task?.approvals.slice(0, 3).map(({ title }) => clean(title, 80)),
       actions: task?.control?.actions.slice(0, 3).map(({ kind, instruction, status }) =>
         ({ kind, instruction: clean(instruction, 180), status })),
       available: task?.control && [task.control.canFollowUp && "follow_up", task.control.canResume && "resume_task",
         task.control.canStop && "cancel_task"].filter(Boolean),
-    });
-    if (serialize().length > budget) { tasks.pop(); break; }
+    };
+    if (!fits(tasks, item)) break;
+    tasks.push(item);
     refs.push(taskRef);
   }
   const recent = options.turns.flatMap(({ content, answer, status }) => [
@@ -96,16 +111,19 @@ export function buildRouterContext(options: {
     ...(answer && status === "done" ? [{ role: "assistant" as const, content: answer }] : []),
   ]).slice(-12);
   for (const message of recent.reverse()) {
-    messages.unshift({ ...message, content: clean(message.content, 850) });
-    if (serialize().length > budget) { messages.shift(); break; }
+    const item = { ...message, content: clean(message.content, 850) };
+    if (!fits(messages, item)) break;
+    messages.unshift(item);
   }
   for (const { content, ...source } of options.constraints ?? []) {
-    history.push({ ...source, kind: "constraint", content: clean(content, 240) });
-    if (serialize().length > budget) { history.pop(); break; }
+    const item = { ...source, kind: "constraint", content: clean(content, 240) };
+    if (!fits(history, item)) break;
+    history.push(item);
   }
   for (const { content, ...source } of options.history ?? []) {
-    history.push({ ...source, kind: "message", content: clean(content, 260) });
-    if (serialize().length > budget) { history.pop(); break; }
+    const item = { ...source, kind: "message", content: clean(content, 260) };
+    if (!fits(history, item)) break;
+    history.push(item);
   }
   return { data: serialize(), taskRefs: refs, allowExecution: options.allowExecution };
 }

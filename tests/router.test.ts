@@ -66,3 +66,13 @@ test("a process endpoint cannot pick up a saved API key", async (t) => {
   await assert.rejects(localRouterConfig(root, { AUTOLOOP_ROUTER_BASE_URL: "https://elsewhere.invalid" }), /同时/);
   await assert.rejects(localRouterConfig(root, { AUTOLOOP_ROUTER_API_KEY: "another-key" }), /同时/);
 });
+
+test("all classifiers reject truncated or tool-bearing choices even with a valid JSON body", async () => {
+  const { modelText } = await import("../server/router.ts");
+  const content = '{"action":"ignore"}';
+  for (const choice of [
+    { finish_reason: "length", message: { content } },
+    { finish_reason: "tool_calls", message: { content } },
+    { message: { content, tool_calls: [{}] } },
+  ]) await assert.rejects(modelText(Response.json({ choices: [choice] })), /协议/);
+});
