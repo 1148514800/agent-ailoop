@@ -1,3 +1,4 @@
+import { safePrefix } from "./router-stream.ts";
 import { matchPauseEvidence } from "./watchdog.ts";
 import type { PauseEvidence } from "../shared/watchdog.ts";
 import { createProactive, proactivePlan } from "./router-proactive.ts";
@@ -194,7 +195,7 @@ export function createRouterMemory(options: {
       : database.complete(row.requestId, null, null, "中台尚未确认提交结果。可再次核对原请求。");
   }
 
-  async function message(record: ReturnType<typeof session>, body: Record<string, unknown>, signal: AbortSignal) {
+  async function message(record: ReturnType<typeof session>, body: Record<string, unknown>, signal: AbortSignal, preview?: (text: string) => void) {
     requireFields(body, "requestId", "content", "allowExecution", "executionProfile");
     const id = requestId(body.requestId);
     if (typeof body.content !== "string" || !body.content.trim() || !body.content.isWellFormed() ||
@@ -270,6 +271,18 @@ export function createRouterMemory(options: {
         const constraints = record.projectId && record.projectScope && record.directoryIdentity ?
           database.global.constraints([{ id: record.projectId, scope: record.projectScope, identity: record.directoryIdentity }]) : [];
         const context = buildRouterContext({ turns: previous, tasks, history, constraints, secrets: privateValues, model: config.model, allowExecution: allowed && !!record.projectId });
+        // Global recall requires a final scope check and bypasses this preview path.
+        let sent = "", lastPreview = -Infinity;
+        if (preview) context.preview = (answer) => {
+          if (signal.aborted || performance.now() - lastPreview < 32) return;
+          const safe = safePrefix(answer, [...privateValues, ...eventKeys()]);
+          if (safe.length <= sent.length || !safe.isWellFormed()) return;
+          const current = session(record.id);
+          if (current.archived !== null || current.policyRevision !== record.policyRevision) return;
+          sent = safe;
+          lastPreview = performance.now();
+          preview(safe);
+        };
         const decision = await (options.model ?? classify)(config, content, signal, fetch, undefined, [], true, context);
         signal.throwIfAborted();
         privateValues.push(...eventKeys());
@@ -609,7 +622,7 @@ export function createRouterMemory(options: {
     }
   }
 
-  async function handle(method: string | undefined, url: URL, body: Record<string, unknown>, signal: AbortSignal) {
+  async function handle(method: string | undefined, url: URL, body: Record<string, unknown>, signal: AbortSignal, preview?: (text: string) => void) {
     const parts = url.pathname.slice("/api/router/conversations".length).split("/").filter(Boolean);
     const pageSize = 30;
     const cursor = url.searchParams.get("before");
@@ -777,7 +790,7 @@ export function createRouterMemory(options: {
       } else throw new RouterError(400, "会话名称或归档状态无效。");
       return publicSession(session(record.id));
     }
-    if (parts.length === 2 && method === "POST" && parts[1] === "messages") return message(record, body, signal);
+    if (parts.length === 2 && method === "POST" && parts[1] === "messages") return message(record, body, signal, preview);
     if (parts.length === 4 && parts[1] === "tasks" && parts[3] === "actions" && method === "POST") {
       requireFields(body, "kind", "requestId", "instruction");
       const id = requestId(parts[2]);

@@ -69,8 +69,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const [rail, setRail] = useState(() => localStorage.getItem("autoloop-sidebar") !== "closed");
   const [reset, setReset] = useState(0);
   const [conversationReset, setConversationReset] = useState(0);
+  const [startedHere, setStartedHere] = useState<string>();
   const [routerPending, setRouterPending] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [preferredAgent, preferAgent] = useState<string>();
   const [removing, setRemoving] = useState<RouterProject | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [toast, setToast] = useState("");
@@ -100,6 +102,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   useEffect(() => {
     const onHash = () => {
       const next = readRoute();
+      setStartedHere(id => id === next.query.get("conversation") ? id : undefined);
       setRoute((previous) => ({ ...next, visit: previous.visit + Number(previous.page.id !== next.page.id || previous.detail !== next.detail) }));
       setMobileNav(false);
     };
@@ -131,7 +134,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     setReset((value) => value + 1);
     navigate("#router?independent=1");
   };
-  const addProject = () => { setMobileNav(false); setAdding(true); };
+  const addForAgent = (id?: string) => { preferAgent(id); setMobileNav(false); setAdding(true); };
+  const addProject = () => addForAgent();
   const write: Act = async (path, body) => {
     try {
       return await api(path, { body, csrf });
@@ -245,9 +249,9 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {pid === "router" && proactive && <ProactiveWork csrf={csrf} projects={work.projects} open={openConversation} />}
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
         {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
-        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
+        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
-          open={openConversation} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
+          open={id => { setStartedHere(id); openConversation(id); }} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>
           <RouterPanel simple={simple} visible={pid === "router" && independent} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
             work={work} send={sendRouter} act={write} add={addProject} navigate={navigate} setPending={setRouterPending} online={online && !live.error} />
@@ -256,7 +260,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
         {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
-          pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addProject} theme={theme}
+          pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addForAgent} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
             </Panel></div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
@@ -278,9 +282,9 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {!simple && upToDate && pid !== "router" && <footer className="content-foot"><span>Agent Autoloop</span><span>快照 <code>#{state.seq}</code> <span className="foot-dot">·</span> {state.timezone}</span></footer>}
       </main>
     </div>
-    {guide && <SetupGuide work={work} connection={aiConnection} live={live} act={write} addProject={addProject} close={closeGuide}
+    {guide && <SetupGuide work={work} connection={aiConnection} live={live} act={write} addProject={addForAgent} close={closeGuide}
       complete={() => { closeGuide(); if (!simple) toggleMode(); navigate("#router"); }} />}
-    <ProjectDialogs work={work} simple={simple} configure={() => { if (guide) closeGuide(); navigate("#settings"); }} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
+    <ProjectDialogs preferredAgent={preferredAgent} work={work} simple={simple} configure={() => { if (guide) closeGuide(); navigate("#settings"); }} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
       added={(id) => { work.setProjectId(id); freshTask(); }} />
     {toast && <div className="toast"><Notice>{toast}<button type="button" onClick={() => setToast("")} aria-label="关闭提示"><X size={15} /></button></Notice></div>}
     {action && <Confirm action={action} disabled={writeDisabled} close={() => setAction(null)} complete={(message) => { setAction(null); setToast(message); }} />}

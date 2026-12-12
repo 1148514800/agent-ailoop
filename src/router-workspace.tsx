@@ -184,11 +184,11 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
   </>;
 }
 
-export function ProjectDialogs({ work, act, adding, removing, close, added, simple, configure }: {
-  work: RouterWorkspace; act: Act; simple: boolean; configure(): void; adding: boolean; removing: RouterProject | null; close(): void; added(id: string): void;
+export function ProjectDialogs({ preferredAgent, work, act, adding, removing, close, added, simple, configure }: {
+  work: RouterWorkspace; act: Act; simple: boolean; configure(): void; preferredAgent?: string; adding: boolean; removing: RouterProject | null; close(): void; added(id: string): void;
 }) {
   return <>
-    {adding && <RouterProjectDialog act={act} simple={simple} preferredAgent={work.project?.execution?.agent} close={close}
+    {adding && <RouterProjectDialog act={act} simple={simple} preferredAgent={preferredAgent ?? work.project?.execution?.agent} close={close}
       configure={() => { close(); configure(); }} added={(id) => {
       close(); work.reloadProjects(); added(id); work.setNotice("项目已添加。");
     }} />}

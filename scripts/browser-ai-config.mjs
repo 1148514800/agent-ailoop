@@ -139,11 +139,16 @@ try {
   await guide.getByLabel("模型 ID").fill("fixture-model");
   await guide.getByLabel("API Key").fill(secret);
   await button(guide, "测试并保存").click();
+  await guide.getByText("已添加 0 个助手").waitFor();
+  await guide.getByText(/扫描不会自动添加/).waitFor();
   await button(guide, "扫描本机助手").click();
   const codex = guide.locator("li").filter({ has: page.getByText("Codex", { exact: true }) });
   await button(codex, "添加助手").click();
+  assert.equal(await guide.getByLabel("助手名称").inputValue(), "Codex");
+  await shot(page, "add-assistant");
   await guide.getByLabel("助手名称").fill("验收助手");
   await button(guide, "保存助手").click();
+  await guide.getByText(/已添加 验收助手/).waitFor();
   await button(guide, "添加项目").click();
   const projectDialog = page.getByRole("dialog", { name: "添加项目" });
   await projectDialog.getByLabel("项目名称").fill("配置验收项目");
@@ -152,6 +157,7 @@ try {
   await picked;
   await page.waitForFunction((value) => [...document.querySelectorAll("dialog input")].some((input) => input.value === value), workspace);
   await projectDialog.getByLabel("执行助手").locator("option[value='codex-local']").waitFor({ state: "attached" });
+  assert.equal(await projectDialog.getByLabel("执行助手").inputValue(), "codex-local");
   await button(projectDialog, "保存项目").click();
   await button(guide, "开始使用").click();
   await status(page, "已配置，待验证").waitFor(); // The registered assistant has not polled.
@@ -171,6 +177,13 @@ try {
 
   await status(page, "可以使用").click();
   await page.getByText("连接已验证", { exact: true }).waitFor();
+  const saved = page.locator(".saved-agent").filter({ hasText: "验收助手" });
+  await saved.getByText(/负责项目 · 配置验收项目/).waitFor();
+  await saved.getByText("服务在线").waitFor();
+  await button(saved, "为 验收助手 添加项目").click();
+  await projectDialog.getByLabel("执行助手").locator("option[value='codex-local']").waitFor({ state: "attached" });
+  assert.equal(await projectDialog.getByLabel("执行助手").inputValue(), "codex-local");
+  await button(projectDialog, "取消").click();
   await shot(page, "configured-dark");
   await button(page, "切换浅色主题").click();
   await shot(page, "configured");

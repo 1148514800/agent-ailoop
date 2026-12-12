@@ -1,3 +1,4 @@
+import { streamDecision } from "./router-stream.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
@@ -21,7 +22,7 @@ export type RouterModelConfig = { endpoint: URL; key: string; model: string };
 export type TaskQuery = { action: "query_task"; task_ref: string } | { action: "query_task"; task_refs: string[] };
 export type Coordination = { action: "follow_up" | "resume_task"; task_ref: string; instruction: string } |
   { action: "cancel_task"; task_ref: string };
-export type RouterContext = { data: string; taskRefs: readonly string[]; allowExecution: boolean };
+export type RouterContext = { data: string; taskRefs: readonly string[]; allowExecution: boolean; preview?: (answer: string) => void };
 type Decision = RouterReply | ExecuteDecision;
 export type ConversationDecision = RouterReply | (ExecuteDecision & { task?: string }) | TaskQuery | Coordination | { action: "clarify"; answer: string };
 export class RouterModelError extends RouterError {
@@ -155,11 +156,11 @@ function conversationDecision(content: string, context: RouterContext): Conversa
 }
 
 export function modelRequest(config: RouterModelConfig, signal: AbortSignal, maxTokens: number,
-  messages: { role: string; content: string }[], request = fetch) {
+  messages: { role: string; content: string }[], request = fetch, stream = false) {
   return request(config.endpoint, {
     method: "POST", redirect: "error", signal,
     headers: { authorization: "Bearer " + config.key, "content-type": "application/json" },
-    body: JSON.stringify({ model: config.model, max_tokens: maxTokens, messages }),
+    body: JSON.stringify({ model: config.model, max_tokens: maxTokens, messages, ...(stream && { stream: true }) }),
   });
 }
 
@@ -209,19 +210,21 @@ export async function classify(
     "只能用历史 JSON 里的 taskRef。没有匹配引用时如实说明。不要在 reply 中声称任务已完成或编造结果。",
     context.allowExecution ? "本会话允许智能执行，只有明确的新任务才用 execute。" : "本轮仅允许聊天与读取任务状态。",
   ].join("\n") : "";
-  const prompt = ROUTER_PROMPT + "\n" + sessionPrompt + "\n允许的执行档位：" + profiles.join("、") + "。";
+  const prompt = ROUTER_PROMPT + (context?.preview ? "\n回答时按 action、needs_plan、answer 的顺序输出，clarify 仅含 action、answer。" : "") + "\n" + sessionPrompt + "\n允许的执行档位：" + profiles.join("、") + "。";
   try {
     active.throwIfAborted();
     const response = await modelRequest(config, active, context ? 900 : 480, [
       { role: "system", content: prompt },
       ...(context ? [{ role: "user", content: "以下是本会话历史数据 JSON：\n" + context.data }] : []),
       { role: "user", content: message },
-    ], request);
+    ], request, !!context?.preview);
     if (!response.ok) {
       await response.body?.cancel();
       throw new RouterModelError(502, "Router 模型服务拒绝了请求（HTTP " + response.status + "）。任务未提交。", "upstream", response.status);
     }
-    const raw = await modelText(response);
+    const raw = context?.preview && /^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")
+      ? await streamDecision(response, context.preview).catch(() => { throw new RouterModelError(502, BAD_OUTPUT, "protocol"); })
+      : await modelText(response);
     active.throwIfAborted();
     try {
       return context ? conversationDecision(raw, context) : decisionOf(raw, profiles, structured);

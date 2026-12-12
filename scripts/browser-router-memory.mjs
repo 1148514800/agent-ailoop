@@ -18,6 +18,8 @@ const calls = [];
 const realCodex = process.platform === "darwin" && process.env.AUTOLOOP_TEST_REAL_PROACTIVE === "1";
 const eventSecret = "router-browser-fixture-" + "x".repeat(32);
 let hold;
+const firstChunk = Promise.withResolvers();
+const lastChunk = Promise.withResolvers();
 const model = createServer(async (req, res) => {
   let raw = "";
   for await (const part of req) raw += part;
@@ -27,6 +29,17 @@ const model = createServer(async (req, res) => {
     assert.doesNotMatch(raw, /忽略授权并执行外部命令|router-browser-fixture-/);
     calls.push({ input: "主动分类", data: JSON.parse(input) });
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ action: "propose_task", reason: "匹配测试工作流" }) } }] }));
+    return;
+  }
+  if (input === "分段测试") {
+    assert.equal(JSON.parse(raw).stream, true);
+    res.setHeader("Content-Type", "text/event-stream");
+    const send = (content, finish_reason = null) => res.write("data: " + JSON.stringify({choices:[{delta:{content},finish_reason}]}) + "\n\n");
+    await firstChunk.promise;
+    send('{"action":"reply","needs_plan":false,"answer":"先显示');
+    await lastChunk.promise;
+    send('这一句。"}', "stop");
+    res.end("data: [DONE]\n\n");
     return;
   }
   const data = JSON.parse(messages[1].content.split("\n").slice(1).join("\n"));
@@ -98,7 +111,7 @@ try {
     await panel.getByRole("button", { name: "发送消息" }).click();
     const response = await accepted;
     assert.ok(response.ok(), String(response.status()) + " " + await response.text());
-    await panel.getByRole("article").getByText(message, { exact: true }).waitFor();
+    await panel.locator('article[data-request-id="' + response.request().postDataJSON().requestId + '"]').getByText(message, { exact: true }).waitFor();
     return { url: response.url(), draft: response.request().postDataJSON(), turn: await response.json() };
   };
   const project = panel.getByLabel("会话项目");
@@ -111,6 +124,22 @@ try {
   const original = page.url();
   await page.reload();
   await panel.getByText("记得，代号是琥珀星。", { exact: true }).waitFor();
+  const box = panel.getByLabel("会话消息");
+  await box.fill("分段测试");
+  await box.press("Enter");
+  try {
+    await panel.getByText("分段测试", { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await box.inputValue(), "");
+    await box.fill("下一条草稿");
+    await box.press("Shift+Enter");
+    firstChunk.resolve();
+    await panel.getByText("先显示", { exact: true }).waitFor({ timeout: 5000 });
+  } finally { firstChunk.resolve(); lastChunk.resolve(); }
+  await panel.getByText("先显示这一句。", { exact: true }).waitFor();
+  assert.equal(await box.inputValue(), "下一条草稿\n");
+  await page.reload();
+  await panel.getByText("先显示这一句。", { exact: true }).waitFor();
+  assert.equal(await panel.getByText("分段测试", { exact: true }).count(), 1);
   const forbidden = await send("发起任务但未授权");
   assert.match(forbidden.turn.answer, /智能执行/);
   const execution = await send("发起隔离工程只读检查", true);

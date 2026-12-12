@@ -317,8 +317,22 @@ export function createConsole(options: {
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
         if (req.method !== "GET" && req.method !== "POST") throw new RequestError(405, "会话请求方法不支持。");
         const signal = requestSignal(false);
-        const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal);
-        if (!res.destroyed) await reply(200, result);
+        const streaming = req.method === "POST" && url.pathname.endsWith("/messages") && req.headers.accept === "application/x-ndjson";
+        const preview = (answer: string) => {
+          if (signal.aborted || res.destroyed || res.writableNeedDrain) return;
+          if (!res.headersSent) res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" });
+          res.write(JSON.stringify({ answer }) + "\n");
+        };
+        try {
+          const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal,
+            streaming ? preview : undefined);
+          if (res.destroyed) return;
+          if (res.headersSent) res.end(JSON.stringify({ turn: redactData(result, await credentials()) }) + "\n");
+          else await reply(200, result);
+        } catch (error) {
+          if (!res.headersSent) throw error;
+          res.end();
+        }
         return;
       }
       if (url.pathname === "/api/router/event-sources" && !url.search && (req.method === "GET" || req.method === "POST")) {

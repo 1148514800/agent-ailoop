@@ -15,29 +15,19 @@ type Setup = {
   connection: AiConnectionState;
   live: Live;
   act: Act;
-  addProject(): void;
+  addProject(agent?: string): void;
 };
 
 export function SimpleSettings({ work, connection, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
   const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
-  const assistant = live.state?.agents.find((agent) => agent.id === work.project?.execution?.agent);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
   return <>
     <Heading title="设置" />
     <div className="settings-grid simple-settings">
       <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
-      <Panel title="执行助手">
-        <div className="setup-copy">
-          <p>{live.state?.agents.map((agent) => agent.name).join("、") || "暂无已配置的助手。"}</p>
-          <p>{work.project?.execution && !work.project.error
-            ? "当前项目的助手 " + work.project.execution.name + " · " + (live.online && !live.error && assistant?.online ? "在线" : "待验证")
-            : work.project?.error || work.projectError || "请添加项目并选择执行助手。"}</p>
-          <Button onClick={addProject}>添加项目</Button>
-        </div>
-      </Panel>
-      <LocalAgents act={act} simple />
+      <LocalAgents act={act} simple agents={live.state?.agents} projects={work.projects} addProject={addProject} connected={!!live.online && !live.error} />
       <Panel title="远程控制">
         <div className="setup-copy">
           <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
@@ -66,6 +56,7 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
 
 export function SetupGuide({ work, connection, live, act, addProject, close, complete }: Setup & { close(): void; complete(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const [savedAgent, setSavedAgent] = useState<string>();
   const [selectedStep, setSelectedStep] = useState<number>();
   const projectReady = work.projects.some((project) => project.scope && project.execution && !project.error);
   const assistantReady = projectReady || !!live.state?.agents.length;
@@ -90,12 +81,13 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
       {step === 1 && <>
         <p>执行助手负责读取文件、修改代码、运行程序和完成实际任务。</p>
         <p>扫描能检查本机安装情况。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
-        <LocalAgents simple act={act} />
+        <LocalAgents simple act={act} agents={live.state?.agents} connected={!!live.online && !live.error} onSaved={id => { setSavedAgent(id); setSelectedStep(2); }} />
         <p>添加项目时选择助手即可使用默认执行设置。需要按任务选择模型时，可在高级模式编辑执行方案。</p>
       </>}
       {step === 2 && <>
         <p>选择一个本机工程目录，并指定负责该项目的助手。</p>
-        <Button onClick={addProject}>添加项目</Button>
+        {savedAgent && <p role="status">已添加 {live.state?.agents.find(agent => agent.id === savedAgent)?.name ?? savedAgent}，添加项目时会为你选中。</p>}
+        <Button onClick={() => addProject(savedAgent)}>添加项目</Button>
         {!assistantReady && <p>请先添加一个执行助手。</p>}
       </>}
     </div>

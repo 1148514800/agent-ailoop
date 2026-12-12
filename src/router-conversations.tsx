@@ -1,10 +1,10 @@
 import { ArrowUp, Bot, Folder, SlidersHorizontal } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterProject } from "../shared/router.ts";
 import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
-import { api, messageOf } from "./data.ts";
+import { api, ApiError, messageOf } from "./data.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import { TaskSubscriptions } from "./task-subscriptions.tsx";
 import { TaskMarkdown } from "./task-markdown.tsx";
@@ -12,6 +12,30 @@ import { TaskMarkdown } from "./task-markdown.tsx";
 const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
 type Draft = { requestId: string; content: string; executionProfile?: string };
+
+async function postMessage(session: string, csrf: string, draft: Draft, preview: (value: string) => void): Promise<RouterTurn> {
+  const response = await fetch("/api" + path + "/" + session + "/messages", {
+    method: "POST", credentials: "same-origin", body: JSON.stringify(draft),
+    headers: { "content-type": "application/json", "x-console-csrf": csrf, accept: "application/x-ndjson" },
+  });
+  if (!response.ok) throw new ApiError(response.status, (await response.json()).error || "消息未发送。");
+  if (!response.headers.get("content-type")?.includes("application/x-ndjson")) return response.json();
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("连接中断，尚未确认最终回复。重试将核对原消息。");
+      const lines = (pending + value).split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) {
+        const frame = JSON.parse(line);
+        if (frame.turn?.requestId === draft.requestId) return frame.turn;
+        if (typeof frame.answer === "string") preview(frame.answer);
+      }
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+}
 
 export function useConversations(csrf: string, enabled: boolean) {
   const [items, setItems] = useState<RouterConversation[]>([]);
@@ -217,13 +241,13 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
   const [recheck, setRecheck] = useState(0);
   const root = path + "/" + id;
   useEffect(() => {
-    if (!id) return;
+    if (!id || draft) return;
     const stop = new AbortController();
     void api<RouterConversationPage>(root + (task ? "?focus=" + encodeURIComponent(task) : ""), { csrf, signal: stop.signal }).then(setPage, (failure) => {
       if (!stop.signal.aborted) setError(messageOf(failure));
     });
     return () => stop.abort();
-  }, [csrf, id, root, recheck, task]);
+  }, [csrf, id, root, recheck, task, draft]);
   const conversation = page?.conversation;
   const currentProject = conversation
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
@@ -237,23 +261,57 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
     finally { setBusy(false); }
   }
 
+  const [preview, setPreview] = useState("");
+  const created = useRef<RouterConversation | null>(null);
+  const mounted = useRef(true);
+  const composer = useRef<HTMLFormElement>(null);
+  const follow = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    function scroll() { follow.current = document.documentElement.scrollHeight - innerHeight - scrollY < 120; }
+    window.addEventListener("scroll", scroll);
+    return () => { mounted.current = false; window.removeEventListener("scroll", scroll); };
+  }, []);
+  useLayoutEffect(() => {
+    if (follow.current) composer.current?.scrollIntoView({ block: "nearest" });
+  }, [preview, draft, page]);
+
   function send(again?: Draft) {
     const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
       ...(message.startsWith("请发起独立新任务，关联任务 ") && { executionProfile: linkedPlan }) };
-    if (!next.content) return;
+    if (busy || !next.content) return;
+    follow.current = true;
+    composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
     setDraft(next);
+    setPreview("");
+    if (!again && !draft) setMessage("");
     void action(async () => {
-      const record = id ? null : await api<RouterConversation>(path, { csrf, body: {
-        projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat",
-      } });
-      const sessionId = record?.id ?? id;
-      if (!sessionId) return;
-      try { await api(path + "/" + sessionId + "/messages", { csrf, body: next }); }
-      finally { if (record) open(record.id); }
-      setDraft(null);
-      setMessage("");
-      setRecheck((value) => value + 1);
-      changed();
+      try {
+        if (!id && !created.current) {
+          const record = await api<RouterConversation>(path, { csrf, body: {
+            projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat",
+          } });
+          created.current = record;
+          if (mounted.current) {
+            setPage({ conversation: record, turns: [], before: null });
+            open(record.id);
+          }
+        }
+        const sessionId = id ?? created.current!.id;
+        const turn = await postMessage(sessionId, csrf, next, setPreview);
+        changed();
+        if (!mounted.current) return;
+        setPage(old => old && { ...old, turns: [...old.turns.filter(t => t.requestId !== turn.requestId), turn] });
+        setDraft(null);
+        setPreview("");
+      } catch (failure) {
+        setPreview("");
+        if (failure instanceof ApiError && [400, 401, 403, 404].includes(failure.status)) {
+          setDraft(null);
+          if (!again && !failure.message.includes("凭据")) setMessage(old => old || next.content);
+        }
+        throw failure;
+      }
     });
   }
 
@@ -276,15 +334,15 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
   }, [pending, recovering, busy]);
 
   const strategy = <label><SlidersHorizontal size={15} /> <select aria-label="执行策略" value={conversation?.policy ?? policy}
-        disabled={conversation?.archived != null || (!currentProject && (conversation?.policy ?? policy) === "chat")}
+        disabled={busy || !!draft || conversation?.archived != null || (!currentProject && (conversation?.policy ?? policy) === "chat")}
         onChange={(event) => {
           const next = event.target.value as ExecutionPolicy;
           if (conversation) edit({ policy: next }); else setPolicy(next);
         }}>
         <option value="chat">仅聊天</option><option value="smart">智能执行</option>
       </select></label>;
-  return <section className={"conversation-panel " + (id ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
-    <header>
+  return <section className={"conversation-panel " + (id || draft ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
+    {(id || !draft) && <header>
       {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
       <h1>{conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
       {!id && <p className="muted">直接聊天，或选择项目后交给助手执行。</p>}
@@ -300,7 +358,7 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
         </button>
       </> : null}
       {id && conversation && !conversation.global && strategy}
-    </header>
+    </header>}
     {conversation?.global && conversation.archived === null && <GlobalScopeFields projects={projects} value={conversation.global} busy={busy}
       save={(scope) => void action(async () => {
         await api(root + "/scope", { csrf, body: scope });
@@ -313,7 +371,7 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
       setPage({ ...previous, turns: [...previous.turns, ...page.turns] });
     })}>更早的消息</button>}
     <div className="conversation-messages">
-      {page?.turns.map((turn) => <article key={turn.requestId} className="conversation-turn">
+      {page?.turns.filter(turn => turn.requestId !== draft?.requestId).map((turn) => <article key={turn.requestId} data-request-id={turn.requestId} className="conversation-turn">
         <div className="conversation-user"><p>{turn.content}</p></div>
         {turn.relatedRef && <small>关联原任务 {turn.relatedRef}</small>}
         {turn.answer && <div className="conversation-answer"><small><Bot size={16} />Autoloop</small><TaskMarkdown value={turn.answer} /></div>}
@@ -349,8 +407,16 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
           onClick={() => send({ requestId: turn.requestId, content: turn.content, executionProfile: turn.executionProfile })}>重试原消息</button>}
       </article>)}
+      {draft && <div className="conversation-turn" aria-busy={busy}>
+        <div className="conversation-user"><p>{draft.content}</p></div>
+        <div className="conversation-answer" role="status">
+          <small><Bot size={16} />Autoloop</small>
+          {busy ? <p className="live-answer">{preview || "正在思考…"}</p> :
+            <p>发送未确认。可以用原请求重试。</p>}
+        </div>
+      </div>}
     </div>
-    {(!id || conversation?.archived === null) && <form className="conversation-compose" onSubmit={(event) => { event.preventDefault(); send(); }}>
+    {(!id || conversation?.archived === null) && <form className="conversation-compose" ref={composer} onSubmit={(event) => { event.preventDefault(); send(); }}>
       {message.startsWith("请发起独立新任务，关联任务 ") && <label>新任务执行方案
         <select disabled={busy || !!draft} value={linkedPlan} onChange={(event) => setLinkedPlan(event.target.value)}>
           <option value="auto">按新任务匹配</option>
@@ -358,10 +424,15 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
           {currentProject?.plans?.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={"plan:" + id}>{name}</option>)}
         </select>
       </label>}
-      <textarea aria-label="会话消息" placeholder={id ? "继续对话…" : "描述你的任务，或提出一个问题…"} maxLength={4000} value={message} disabled={busy || !!draft}
-        onChange={(event) => setMessage(event.target.value)} />
+      <textarea aria-label="会话消息" placeholder={id ? "继续对话…" : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
+        onChange={(event) => setMessage(event.target.value)}
+        onKeyDown={event => {
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          event.preventDefault();
+          if (!pending && !draft && !event.repeat) send();
+        }} />
 
-      {!id && <div className="compose-options"><label><Folder size={15} /><select aria-label="会话项目" value={target} onChange={(event) => { setTarget(event.target.value); setPolicy("chat"); }}>
+      {!id && !draft && <div className="compose-options"><label><Folder size={15} /><select aria-label="会话项目" value={target} onChange={(event) => { setTarget(event.target.value); setPolicy("chat"); }}>
         <option value="">普通聊天（不绑定项目）</option>
         {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
       </select></label>{strategy}</div>}
