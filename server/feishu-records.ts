@@ -1,3 +1,4 @@
+import { immediateTransaction } from "./sqlite.ts";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
@@ -37,17 +38,7 @@ export async function openFeishuRecords(home: string) {
       due INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id, stage)
     );
   `);
-  function transaction<T>(work: () => T) {
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const value = work();
-      db.exec("COMMIT");
-      return value;
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-  }
+  const transaction = immediateTransaction(db);
   const task = (id: string) => db.prepare("SELECT * FROM tasks WHERE id=?").get(id) as FeishuTask | undefined;
   const enqueue = (id: string, stage: string, text: string) => {
     db.prepare("INSERT OR IGNORE INTO outbox(id,stage,text) VALUES(?,?,?)").run(id, stage, text);

@@ -5,7 +5,6 @@ import { classifyGlobal, globalRecall, planData, recallRows, selectGlobalPlan, s
 import { memoryDates } from "./router-memory-search.ts";
 import type { Grant } from "./router-global-store.ts";
 import type { GlobalOperationInput, MemorySource } from "../shared/router-global.ts";
-import { taskLabels as registryStates } from "../shared/router-progress.ts";
 import { consumeRouterFacts } from "./router-facts.ts";
 import { createRouterEvents, parseEventRoutes } from "./router-events.ts";
 import { existsSync } from "node:fs";
@@ -28,6 +27,7 @@ import { isPlanChoice } from "./execution-plans.ts";
 import { validProject } from "./router-rule-config.ts";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const exactTask = /^(查询|查看|补充|继续|停止)\s*(T[1-9]\d*|Run\s*#?\s*[1-9]\d*)(?:\s*[：:]\s*([\s\S]+))?$/i;
 const MAX = Number.MAX_SAFE_INTEGER;
 type Prepared = { execution: ExecuteDecision; executionProfile?: string; proposal?: string; policyRevision?: number; planProof?: string; configuration?: string };
 const requestId = (value: unknown) => {
@@ -114,7 +114,7 @@ export function createRouterMemory(options: {
     ref.startsWith("T") ? db().byRef(record.id, Number(ref.slice(1)), before) : db().byRun(record.id, Number(ref), before);
 
   async function fastPath(record: ReturnType<typeof session>, row: StoredTurn, signal: AbortSignal) {
-    const explicit = /^(查询|查看|补充|继续|停止)\s*(T[1-9]\d*|Run\s*#?\s*[1-9]\d*)(?:\s*[：:]\s*([\s\S]+))?$/i.exec(row.content);
+    const explicit = exactTask.exec(row.content);
     if (!explicit) return undefined;
     const verb = explicit[1];
     const ref = explicit[2].toUpperCase().replace(/^RUN\s*#?\s*/, "");
@@ -364,8 +364,9 @@ export function createRouterMemory(options: {
     checkScope();
     const bindings = await readBindings(catalog);
     checkScope();
+    const registry = { projects: bindings.map(({ id }) => id), bindings, identity };
     const query = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) =>
-      taskPage(database, { projects: bindings.map(({ id }) => id), bindings, identity, before: MAX, limit: 12, ...filters }, privateValues);
+      taskPage(database, { ...registry, before: MAX, limit: 12, ...filters }, privateValues);
     const list = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) => {
       const { stats, items, next } = query(filters);
       const heading = `共 ${stats.total} 项 Task，本次显示 ${items.length} 项。${next ? "还有更多记录，可在此会话的全局任务中筛选并翻页。" : ""}`;
@@ -388,7 +389,7 @@ export function createRouterMemory(options: {
         `待确认或人工核对的 Task 共 ${attention.stats.total} 项，显示 ${attention.items.length} 项。`,
         ...attention.items.map(statusLine),
         ...(running.next || attention.next ? ["还有更多记录，可在此会话的全局任务中筛选并翻页。"] : []),
-        `另有 ${query({ state: "unverified" }).stats.total} 项任务状态待核对。`,
+        `另有 ${database.global.stats(registry).unverified} 项任务状态待核对。`,
       ].join("\n\n"));
     }
     if (/^(?:今天完成了哪些任务|查看今天完成的任务|查询今天完成的任务)$/u.test(command)) {
@@ -402,12 +403,12 @@ export function createRouterMemory(options: {
         (result.next ? "\n\n可在「全局任务」按执行中筛选查看其余记录。" : "")) : finish("中台状态待核对，暂不能统计执行中的项目。");
     }
     if (/^有多少事项需要(?:我)?确认$/u.test(command)) {
-      const stats = query().stats;
+      const stats = database.global.stats(registry);
       return finish(`有 ${stats.confirmationItems} 项已核对的待确认事项（审批卡或有效订阅提议），状态待核对的 Task 共 ${stats.unverified} 项。` +
         (identity ? "" : " 中台离线，暂不能核对实时审批。"));
     }
 
-    const exact = /^(查询|查看|继续|补充|停止)\s*(T[1-9]\d*|Run\s*#?\s*[1-9]\d*)(?:\s*[：:]\s*([\s\S]+))?$/i.exec(row.content);
+    const exact = exactTask.exec(row.content);
     const explicit = mentionedTasks(row.content);
     const runs = mentionedRuns(row.content);
     if (exact) {
@@ -660,7 +661,7 @@ export function createRouterMemory(options: {
       const project = url.searchParams.get("project") ?? "";
       const [updatedBefore, before] = cursor ? cursor.split(":").map(Number) : [MAX, MAX];
       if (!Number.isSafeInteger(updatedBefore) || updatedBefore < 1 || !Number.isSafeInteger(before) || before < 1 || (project && !validProject(project)) ||
-          (state && !Object.hasOwn(registryStates, state) && !["unverified", "active", "attention", "event", "running"].includes(state))) {
+          (state && !Object.hasOwn(taskLabels, state) && !["unverified", "active", "attention", "event", "running"].includes(state))) {
         throw new RouterError(400, "任务筛选条件无效。");
       }
       const scopeId = url.searchParams.get("scope");

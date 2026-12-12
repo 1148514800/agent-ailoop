@@ -7,7 +7,7 @@ import { cleanMemory, redactData } from "./router-context.ts";
 import type { RouterHandler } from "./router-dispatch.ts";
 import type { createRouterEvents } from "./router-events.ts";
 import type { OperationData } from "./router-global-store.ts";
-import { globalRecall, taskPage } from "./router-global.ts";
+import { globalRecall } from "./router-global.ts";
 import type { openRouterMemory } from "./router-memory-store.ts";
 import type { Policy } from "./router-proactive-store.ts";
 import { modelText, RouterError, type RouterModelConfig } from "./router.ts";
@@ -144,7 +144,7 @@ export function createProactive(options: {
         if (!permits(item.id) || signal.aborted) continue;
         const payload = JSON.parse(item.payload);
         if (selected.signal === "timer") {
-          const { stats } = taskPage(database, { projects: [selected.project], bindings: [selected.pin], identity: hub, before: Number.MAX_SAFE_INTEGER, limit: 0 }, []);
+          const stats = database.global.stats({ projects: [selected.project], bindings: [selected.pin], identity: hub });
           store.change(item.id, "new", "notified", `项目 ${selected.project} 的定时汇总 · 共 ${stats.total} 个任务，执行中 ${stats.running}，排队 ${stats.queued}，已完成 ${stats.completed}，待确认 ${stats.confirmationItems}，状态待核对 ${stats.unverified}。`);
           continue;
         }

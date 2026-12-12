@@ -10,7 +10,7 @@ import { eventRule, typeMatches, type Rule } from "../agent-autoloop/kernel/rule
 import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
-import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult, TaskRequirements } from "../shared/router.ts";
+import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult } from "../shared/router.ts";
 import type { Fact, RunState, State } from "../shared/types.ts";
 import type { taskProjection } from "../agent-autoloop/kernel/query.ts";
 import type { Hub } from "./hub.ts";
