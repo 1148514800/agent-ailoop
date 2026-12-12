@@ -82,6 +82,15 @@ function providerPatch(provider: DshProvider, model: string, effort: string, imp
   ]);
 }
 
+export async function savedProviderId(ref: string) {
+  if (!refPattern.test(ref)) return;
+  try {
+    const patch = JSON.parse(await readFile(join(store(), ref, "route.yml"), "utf8"));
+    const id = patch.find((item: { id: string }) => item.id === "agent-default-model")?.config?.provider;
+    if (typeof id === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(id)) return id;
+  } catch { /* A missing snapshot may still be replaced explicitly. */ }
+}
+
 export async function writeDshProvider(provider: DshProvider, secret: string, model: string, effort: string, imported?: ImportedDshModel) {
   const directory = join(store(), provider.ref);
   await mkdir(store(), { recursive: true, mode: 0o700 });

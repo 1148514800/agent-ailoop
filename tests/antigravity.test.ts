@@ -52,6 +52,7 @@ test("scanner and worker: detect, register, validate model, dispatch, resume and
   await assert.rejects(localAgent(body, emptyRules, "worker", signal, []), /受限权限/);
   const { agentId, agent } = await localAgent({ ...body, access: "full" }, emptyRules, "worker", signal, []);
   assert.equal(agent.use, "antigravity");
+  assert.ok(agent.program);
   assert.equal(await realpath(agent.program), await realpath(program));
   await validateAntigravityPlan(agent.program, "fixture-plain-model", "medium", signal);
   await assert.rejects(validateAntigravityPlan(agent.program, "gemini-3.6-flash-low", "high", signal), /强度/);

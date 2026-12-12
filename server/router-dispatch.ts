@@ -19,10 +19,10 @@ import { projectedProgress, taskProgress } from "../shared/router-progress.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
-import { antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
-import { prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
+import { discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
+import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
 import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
-import { isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -190,7 +190,64 @@ export function createRouter(options: {
     await guardRevision(hub, rules, signal);
     const secrets = await safeSecrets(hub);
     return { agents: Object.fromEntries(Object.keys(rules.agents).filter((id) => !secrets.some((key) => id.includes(key)))
-      .map((id) => [id, publicExecution(executionConfig(rules, id)!, secrets)])) };
+      .map((id) => {
+        const agent = editableAgent(rules, id, hub.localWorker);
+        return [id, { ...publicExecution(executionConfig(rules, id)!, secrets),
+          ...(agent && { access: agent.access, revision: digest(JSON.stringify(agent)) }) }];
+      })) };
+  }
+
+  async function agentOptions(body: Record<string, unknown>, signal: AbortSignal) {
+    const [rules, hub] = await Promise.all([loadRules(), options.loadHub()]);
+    await guardRevision(hub, rules, signal);
+    const agent = typeof body.id === "string" && editableAgent(rules, body.id, hub.localWorker);
+    if (!agent || digest(JSON.stringify(agent)) !== body.revision) throw new RouterError(409, "助手配置已变化，请刷新后再编辑。");
+    return { workers: [agent.worker], agents: [],
+      ...(agent.use === "codex" && { codexModels: (await modelOptions(signal)).models }),
+      ...(agent.use === "antigravity" && { currentCatalog: await antigravityCatalog(agent.program, signal) }),
+      ...(agent.use === "dsh" && { dshCatalog: await dshCatalog(),
+        providerId: agent.providerRef && await savedProviderId(agent.providerRef) }) };
+  }
+
+  async function discoverAgents(signal: AbortSignal) {
+    const hub = await options.loadHub();
+    const worker = hub.localWorker;
+    if (!worker) return { added: [], needsApproval: false };
+    const initial = await loadRules();
+    await guardRevision(hub, initial, signal);
+    const scans = (await discoverDefaults(initial, worker, signal)).filter(item => item.adapter && item.program);
+    if (!scans.length) return { added: [], needsApproval: false };
+    const file = rulesFile();
+    return withProjectLock(file, signal, async () => {
+      const before = await configSnapshot(file);
+      if (!before) throw new RouterError(503, "找不到规则文件。");
+      const rules = parseRouterRules(before.raw);
+      await guardRevision(hub, rules, signal, true);
+      const secrets = await safeSecrets(hub);
+      const rawRules = JSON.parse(before.raw);
+      const added: string[] = [];
+      let needsApproval = false;
+      for (const item of scans) {
+        if (Object.values(rules.agents).some(a => a.worker === worker && a.use === item.kind)) continue;
+        if (item.kind === "antigravity") { needsApproval = true; continue; }
+        if (secrets.some(key => item.program!.includes(key) || item.name.includes(key))) continue;
+        const id = newAgentId(rules, item.kind);
+        let name = item.name;
+        for (let i = 2; Object.values(rules.agents).some(a => a.name === name); i++) name = item.name + " " + i;
+        rawRules.agents[id] = { name, worker, use: item.kind, program: item.program, access: "read" };
+        added.push(name);
+      }
+      if (added.length) {
+        const raw = JSON.stringify(rawRules, null, 2) + "\n";
+        const prepared = parseRouterRules(raw);
+        await replaceConfig(file, before, raw, async () => {
+          if (signal.aborted || (await options.loadHub()).localWorker !== worker) throw new RouterError(409, "本机执行位置已变化。");
+          await guardRevision(hub, rules, signal);
+        });
+        await confirmLoaded(hub, prepared, file, raw);
+      }
+      return { added, needsApproval };
+    });
   }
 
   async function projects(signal: AbortSignal, inventoryOnly = false, strict = false) {
@@ -554,8 +611,15 @@ export function createRouter(options: {
       const rules = parseRouterRules(before.raw);
       const active = await guardRevision(hub, rules, signal);
       const secrets = await safeSecrets(hub);
-      const { model = "", effort = "", source, ...registration } = body;
-      const { agentId, agent } = await localAgent(registration, rules, hub.localWorker, signal, secrets);
+      const { model = "", effort = "", source, editId, revision, ...registration } = body;
+      if (editId !== undefined && (typeof editId !== "string" || !Object.hasOwn(rules.agents, editId) ||
+          digest(JSON.stringify(rules.agents[editId])) !== revision)) {
+        throw new RouterError(409, "助手配置已被修改，请刷新后再试。");
+      }
+      const { agentId, agent } = await localAgent(registration, rules, hub.localWorker, signal, secrets, editId);
+      const previous = editId === undefined ? undefined : rules.agents[editId];
+      const keep = source === "keep" && agent.use === "dsh" && previous?.providerRef;
+      if (keep && (model || effort)) throw new RouterError(400, "更换模型时请重新选择本机供应商。");
       const levels = agent.use === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"];
       if (typeof model !== "string" || typeof effort !== "string" ||
           (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
@@ -565,7 +629,7 @@ export function createRouter(options: {
       }
       if (agent.use === "antigravity") await validateAntigravityPlan(agent.program, model, effort, signal);
       let route: Awaited<ReturnType<typeof prepareDshProvider>> | undefined;
-      if (agent.use === "dsh" && (source !== undefined || model || effort)) {
+      if (!keep && agent.use === "dsh" && (source !== undefined || model || effort)) {
         if (!active.agentProviderDefaults) throw new RouterError(503, "请先重启本机中台以启用 DSH 助手模型。");
         if (!model || !source) throw new RouterError(400, "请选择 DSH 本机供应商和模型。");
         const imported = await configuredDshRoute(source, model, effort);
@@ -573,12 +637,21 @@ export function createRouter(options: {
         if ([agent.name, model].some(value => value.includes(route!.secret))) throw new RouterError(400, "助手设置包含凭据。");
       }
       const rawRules = JSON.parse(before.raw);
-      rawRules.agents[agentId] = { ...agent, ...(model && { model }), ...(effort && { effort }),
-        ...(route && { providerRef: route.provider.ref }) };
+      const saved = previous ? rawRules.agents[agentId] : agent;
+      saved.access = agent.access;
+      if (!keep) {
+        if (model) saved.model = model; else delete saved.model;
+        if (effort) saved.effort = effort; else delete saved.effort;
+        if (route) saved.providerRef = route.provider.ref; else delete saved.providerRef;
+      }
+      rawRules.agents[agentId] = saved;
+      const stage = previous && await prepareAgentPlans(agentId, rules, rawRules);
       const raw = JSON.stringify(rawRules, null, 2) + "\n";
       const prepared = parseRouterRules(raw);
       if (route) await writeDshProvider(route.provider, route.secret, model, effort, route.imported);
+      let commitPlans;
       try {
+        commitPlans = await stage?.();
         await replaceConfig(file, before, raw, async () => {
           if (signal.aborted) throw new RouterError(408, "注册已取消。");
           await guardRevision(hub, rules, signal);
@@ -587,6 +660,7 @@ export function createRouter(options: {
         if (route) await removeUnpublishedDshProvider(route.provider);
         throw error;
       }
+      await commitPlans?.();
       await confirmLoaded(hub, prepared, file, raw);
       return { agentId };
     });
@@ -764,7 +838,7 @@ export function createRouter(options: {
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, agentOptions, discoverAgents, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;

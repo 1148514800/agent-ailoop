@@ -27,7 +27,7 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
     <Heading title="设置" />
     <div className="settings-grid simple-settings">
       <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
-      <LocalAgents act={act} simple agents={live.state?.agents} projects={work.projects} addProject={addProject} connected={!!live.online && !live.error} />
+      <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} projects={work.projects} addProject={addProject} connected={!!live.online && !live.error} />
       <Panel title="远程控制">
         <div className="setup-copy">
           <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
@@ -80,8 +80,8 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
       {step === 0 && <AiConnection connection={connection} guided saved={() => { work.reloadProjects(); setSelectedStep(undefined); }} />}
       {step === 1 && <>
         <p>执行助手负责读取文件、修改代码、运行程序和完成实际任务。</p>
-        <p>扫描能检查本机安装情况。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
-        <LocalAgents simple act={act} agents={live.state?.agents} connected={!!live.online && !live.error} onSaved={id => { setSavedAgent(id); setSelectedStep(2); }} />
+        <p>打开控制台时会自动添加支持只读权限的本机助手。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
+        <LocalAgents simple act={act} agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} onSaved={id => { setSavedAgent(id); setSelectedStep(2); }} />
         <p>添加项目时选择助手即可使用默认执行设置。需要按任务选择模型时，可在高级模式编辑执行方案。</p>
       </>}
       {step === 2 && <>

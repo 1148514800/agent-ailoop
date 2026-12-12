@@ -155,6 +155,8 @@ const routerActions = new Map<string, RouterAction>([
   ["GET /api/router/plans", (router, signal) => router.listPlans(signal)],
   ["GET /api/router/projects", (router, signal) => router.projects(signal)],
   ["GET /api/router/project-options", (router, signal) => router.projectOptions(signal)],
+  ["POST /api/router/agents/options", (router, signal, body) => router.agentOptions(body, signal)],
+  ["POST /api/router/agents/discover", (router, signal) => router.discoverAgents(signal)],
   ["POST /api/router/agents", (router, signal, body) => router.registerAgent(body, signal)],
   ["POST /api/router/message", (router, signal, body) => router(body, signal, "auto")],
   ["POST /api/router/task", (router, signal, body) => router(body, signal, "direct")],
@@ -370,6 +372,7 @@ export function createConsole(options: {
       }
       const action = !url.search && routerActions.get(req.method + " " + url.pathname);
       if (action) {
+        if (!local && url.pathname.startsWith("/api/router/agents")) throw new RequestError(403, "只能在本机管理助手。");
         if (!options.router) throw new RouterError(503, "控制台未加载 AI Router。");
         const signal = requestSignal(true);
         const result = await action(options.router, signal, req.method === "POST" ? await readObject(req) : {}, origin);

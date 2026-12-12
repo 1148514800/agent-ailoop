@@ -74,6 +74,45 @@ export function planRule(entry: Entry, rules: Rules, project: string) {
   return expected;
 }
 
+// Keep explicit plan settings when the underlying assistant changes. The old
+// rules remain available to historical jobs. Only previously valid bindings move.
+export async function prepareAgentPlans(id: string, previous: Rules, raw: Rules) {
+  const { entries, snapshot } = await readPlans();
+  const rules = parseRouterRules(encode(raw));
+  const agentVersion = digest(JSON.stringify(rules.agents[id]));
+  let changed = false;
+  const next = entries.map(entry => {
+    const { plan } = entry;
+    if (plan.agentId !== id || agentVersion === entry.agentVersion ||
+        entry.agentVersion !== digest(JSON.stringify(previous.agents[id]))) return entry;
+    const variants: Record<string, string> = Object.create(null);
+    for (const project of plan.projects) {
+      if (!planRule(entry, previous, project)) continue;
+      const base = rules.rules.find(rule => rule.name === ruleName(project));
+      if (!base || !eventRule(base)) continue;
+      const candidate = variant(base, plan, rules, project);
+      const prior = rules.rules.find(rule => rule.name === candidate.name);
+      if (overlaps(rules, candidate) || (prior && JSON.stringify(prior) !== JSON.stringify(candidate))) {
+        throw new RouterError(409, "关联方案存在规则冲突，助手没有保存。");
+      }
+      if (!prior) raw.rules.push(candidate);
+      variants[project] = candidate.name;
+    }
+    changed = true;
+    return { ...entry, agentVersion, variants, verified: {}, plan: { ...plan, capabilities: [] } };
+  });
+  if (!changed) return;
+  const file = planFile(rulesFile());
+  const revision = rulesRevision(parseRouterRules(encode(raw)));
+  return async () => {
+    const pending = encode({ active: entries, pending: { revision, entries: next } });
+    await replaceConfig(file, snapshot, pending);
+    const staged = await configSnapshot(file);
+    if (staged?.raw !== pending) throw new RouterError(409, "方案已变化，请刷新后再试。");
+    return () => replaceConfig(file, staged, encode(next));
+  };
+}
+
 export function isProactiveAgent(agent: Rules["agents"][string] | undefined, hub: Hub) {
   return process.platform === "darwin" && !!agent && agent.use === "codex-proactive" && agent.access === "read" &&
     !!hub.localWorker && agent.worker === hub.localWorker && !agent.program && !agent.command &&

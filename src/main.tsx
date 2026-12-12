@@ -1,9 +1,10 @@
+import { AntigravityPending } from "./local-agents.tsx";
 import { ServiceSettingsPanel } from "./service-settings.tsx";
 import { WatchdogDashboard } from "./watchdog.tsx";
 import { ProactiveWork, RouterInbox } from "./router-proactive.tsx";
 import { GlobalWorkbench } from "./router-global.tsx";
 import type { RouterConversation } from "../shared/router-memory.ts";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
 import type { Pause } from "../shared/types.ts";
@@ -146,6 +147,20 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       await live.refresh();
     }
   };
+  const [approvalNeeded, setApprovalNeeded] = useState(false);
+  const discovery = useRef("");
+  useEffect(() => {
+    if (!online || !state || live.error || discovery.current === csrf) return;
+    discovery.current = csrf;
+    void api<{ added: string[]; needsApproval: boolean }>("/router/agents/discover", { csrf, body: {} })
+      .then(async ({ added, needsApproval }) => {
+        setApprovalNeeded(needsApproval);
+        if (added.length) await live.refresh();
+        const messages = [added.length ? "已按只读权限添加 " + added.join("、") + "。可在设置中编辑。" : "",
+          needsApproval ? "Antigravity 需要完全访问，请在设置中确认。" : ""];
+        if (messages.some(Boolean)) setToast(messages.join(""));
+      }).catch(() => setToast("助手自动检测未完成。可在设置中重新扫描。"));
+  }, [online, !!state, live.error, csrf]);
   const sendRouter: SendRouterMessage = async (body, mode, signal) => {
     try {
       const result = await api<RouterResult>(mode === "direct" ? "/router/task" : "/router/message", { body, csrf, signal });
@@ -193,7 +208,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const targetProject = activeTask
     ? taskTarget?.visit === route.visit && taskTarget.epoch === live.epoch ? taskTarget.id : ""
     : work.projectId;
-  return <div className={`layout ${rail ? "" : "rail-closed"} ${pid === "router" ? "router-layout" : ""}`}>
+  return <AntigravityPending.Provider value={approvalNeeded}><div className={`layout ${rail ? "" : "rail-closed"} ${pid === "router" ? "router-layout" : ""}`}>
     {mobileNav && <button className="nav-scrim" type="button" aria-label="关闭导航" onClick={() => setMobileNav(false)} />}
     <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`} aria-label="工作台侧栏">
       <a className="brand-link" href="#router" aria-label="Autoloop 新建会话" onClick={(event) => { event.preventDefault(); freshConversation(); }}><Brand simple={simple} /></a>
@@ -288,7 +303,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       added={(id) => { work.setProjectId(id); freshTask(); }} />
     {toast && <div className="toast"><Notice>{toast}<button type="button" onClick={() => setToast("")} aria-label="关闭提示"><X size={15} /></button></Notice></div>}
     {action && <Confirm action={action} disabled={writeDisabled} close={() => setAction(null)} complete={(message) => { setAction(null); setToast(message); }} />}
-  </div>;
+  </div></AntigravityPending.Provider>;
 }
 
 function App() {

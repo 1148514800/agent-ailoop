@@ -17,8 +17,8 @@ const agyLogin = "Antigravity 尚未登录。请在终端运行 agy 完成登录
 
 async function agyCall(program: string, args: string[], signal: AbortSignal) {
   const [command, argv] = (await import("../agent-autoloop/host/command.ts")).commandLine([program, ...args]);
-  const { stdout, stderr } = await run(command, argv, { cwd: homedir(), signal, timeout: 5000, maxBuffer: 1024 * 1024,
-    windowsHide: true, env: { ...process.env, ...agyEnv(process.env, true) } });
+  const { stdout, stderr } = await run(command, argv, { cwd: homedir(), signal, timeout: args.includes("models") || args.includes("--print=/effort") ? 20_000 : 5_000,
+    maxBuffer: 1024 * 1024, windowsHide: true, env: { ...process.env, ...agyEnv(process.env, true) } });
   return argv.includes("--help") ? stdout + "\n" + stderr : stdout;
 }
 
@@ -74,7 +74,7 @@ async function executable(kind: LocalAgentKind) {
   return null;
 }
 
-async function inspect(kind: LocalAgentKind, signal: AbortSignal): Promise<Omit<AgentScan["agents"][number], "registered" | "executionVerified">> {
+async function inspect(kind: LocalAgentKind, signal: AbortSignal, includeModels = true): Promise<Omit<AgentScan["agents"][number], "registered" | "executionVerified">> {
   const program = await executable(kind);
   if (!program) return { kind, name: names[kind], program, version: null, adapter: false, capabilities: [], reason: "未找到 CLI。请安装后重新扫描。" };
   const call = async (args: string[]) => {
@@ -91,7 +91,7 @@ async function inspect(kind: LocalAgentKind, signal: AbortSignal): Promise<Omit<
   const adapter = !!version && capabilities.length === expected.length && (kind !== "antigravity" || help.includes("stream-json"));
   const reason = !version ? "CLI 无法启动或未返回版本。请检查安装及脚本执行权限。"
     : adapter ? null : "CLI 缺少适配器所需选项。请检查版本及帮助输出。";
-  const catalog = kind === "antigravity" && adapter ? await antigravityCatalog(program, signal) : undefined;
+  const catalog = includeModels && kind === "antigravity" && adapter ? await antigravityCatalog(program, signal) : undefined;
   return { kind, name: names[kind], program, version, adapter, capabilities, reason,
     ...(catalog && { catalog, authentication: catalog.issue === agyLogin ? "required" as const : "unverified" as const }) };
 }
@@ -105,8 +105,25 @@ export async function scanAgents(rules: Rules, workerName: string | undefined, s
   }) };
 }
 
+export function editableAgent(rules: Rules, id: string, worker?: string) {
+  const a = Object.hasOwn(rules.agents, id) && rules.agents[id];
+  return a && worker && a.worker === worker && !a.command && kinds.some(kind => kind === a.use) ? a : undefined;
+}
+
+export async function discoverDefaults(rules: Rules, worker: string, signal: AbortSignal) {
+  const missing = kinds.filter(kind => !Object.values(rules.agents).some(a => a.worker === worker && a.use === kind));
+  return Promise.all(missing.map(kind => inspect(kind, signal, false)));
+}
+
+export function newAgentId(rules: Rules, kind: LocalAgentKind) {
+  const prefix = kind + "-local";
+  let id = prefix;
+  for (let suffix = 2; Object.hasOwn(rules.agents, id); suffix++) id = prefix + "-" + suffix;
+  return id;
+}
+
 export async function localAgent(
-  body: Record<string, unknown>, rules: Rules, workerName: string | undefined, signal: AbortSignal, secrets: string[],
+  body: Record<string, unknown>, rules: Rules, workerName: string | undefined, signal: AbortSignal, secrets: string[], editId?: string,
 ) {
   const { kind, name, worker, access } = body;
   const adapter = kinds.find((item) => item === kind);
@@ -117,11 +134,14 @@ export async function localAgent(
   if (adapter === "antigravity" && access !== "full") {
     throw new RouterError(409, "Antigravity 当前不支持受限权限。请选择完全访问并确认其权限范围。");
   }
+  if (editId !== undefined) {
+    const current = editableAgent(rules, editId, workerName);
+    if (!current || current.use !== adapter || current.name !== name) throw new RouterError(409, "助手身份已变化，请刷新列表。");
+    return { agentId: editId, agent: { ...current, access } };
+  }
   const scan = await inspect(adapter, signal);
   if (!scan.program || !scan.adapter) throw new RouterError(409, "本机 CLI 尚未通过对应适配器检查。");
-  const prefix = adapter + "-local";
-  let agentId = prefix;
-  for (let suffix = 2; Object.hasOwn(rules.agents, agentId); suffix++) agentId = prefix + "-" + suffix;
+  const agentId = newAgentId(rules, adapter);
   if (Object.values(rules.agents).some((agent) => agent.name === name.trim())) throw new RouterError(409, "该 Agent 名称已登记。");
   return { agentId, agent: { name: name.trim(), use: adapter, program: scan.program, worker: workerName, access } };
 }
