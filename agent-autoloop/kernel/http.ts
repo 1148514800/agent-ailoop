@@ -15,6 +15,7 @@ export type Services = {
   commit: string;
   dispatch(type: string, args: any[], now: number, check?: (latest: View) => void): any;
   state(now: number, before?: number): unknown;
+  maintenance?(change?: { phase: string; token?: unknown }, authorize?: (view: View) => void): unknown;
   /** What a pause has kept from a rule since it began and nothing has made up yet, newest first: how many, and the
    * latest of them, or all of them. */
   skipped(rule: string, since: string, everything?: boolean): { count: number; events: Row[] };
@@ -170,6 +171,7 @@ async function work(call: Call) {
   const providers = url.searchParams.get("providers") === "1";
   const continuations = url.searchParams.get("continuations") === "1";
   for (;;) {
+    if (request.signal.aborted) return json({ job: null, cancel: [] });
     if (!whose(services.view(), "worker", token)) throw new AuthError("密钥已失效");
     const wantsWork = !request.signal.aborted && url.searchParams.get("capacity") !== "0";
     const job = wantsWork ? act(call, "claimNext", worker, claim, providers, continuations) : null;
@@ -284,6 +286,17 @@ async function route(call: Call): Promise<Response> {
   const { method } = request;
   const path = call.url.pathname;
   if (method === "GET" && path === "/healthz") return json({ ok: true, commit: services.commit });
+  if (path === "/v1/maintenance" && services.maintenance && ["GET", "POST"].includes(method)) {
+    const owner = requireKey(call, "owner");
+    if (method === "GET") return json(services.maintenance());
+    const change = await readJson(request);
+    if (!change || !["normal", "draining", "frozen"].includes(change.phase)) throw new InputError("维护状态无效");
+    return json(
+      services.maintenance(change, (latest) => {
+        if (whose(latest, "owner", token) !== owner) throw new AuthError("密钥已失效");
+      }),
+    );
+  }
   // A key's name is whatever `key new` was given; it only has to stay one path segment when encoded.
   const key = /^\/v1\/keys\/(source|worker|channel|owner)\/([^/]+)$/.exec(path);
   if (method === "DELETE" && key) {

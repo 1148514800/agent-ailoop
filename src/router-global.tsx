@@ -1,37 +1,21 @@
-import { useEffect, useState } from "react";
+import { usePolling } from "./live.ts";
+import { useState } from "react";
 import type { GlobalOperation, GlobalScope, GlobalTaskPage } from "../shared/router-global.ts";
 import type { RouterProject } from "../shared/router.ts";
 import { taskLabels } from "../shared/router-progress.ts";
-import { api, messageOf } from "./data.ts";
 
-export function GlobalWorkbench({ csrf, projects, revision, scope, open, create }: {
-  csrf: string; projects: RouterProject[]; revision: number; scope?: string; open(id: string, task?: string): void; create(): void;
+export function GlobalWorkbench({ projects, revision, scope, open, create }: {
+  projects: RouterProject[]; revision: number; scope?: string; open(id: string, task?: string): void; create(): void;
 }) {
   const [project, setProject] = useState("");
   const [state, setState] = useState("");
   const [history, setHistory] = useState(false);
   const [search, setSearch] = useState("");
   const [before, setBefore] = useState<string | null>(null);
-  const [page, setPage] = useState<GlobalTaskPage | null>(null);
-  const [error, setError] = useState("");
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const timer = window.setInterval(() => setTick((value) => value + 1), 3000);
-    return () => clearInterval(timer);
-  }, []);
-  useEffect(() => {
-    const abort = new AbortController();
-    const params = new URLSearchParams({ project, state, search, ...(history && { binding: "history" }), ...(before && { before }), ...(scope && { scope }) });
-    const timer = window.setTimeout(() => {
-      void api<GlobalTaskPage>("/router/conversations/global-tasks?" + params, { csrf, signal: abort.signal })
-        .then((data) => { setPage(data); setError(""); }, (failure) => {
-          if (!abort.signal.aborted) { setPage(null); setError(messageOf(failure)); }
-        });
-    }, 180);
-    return () => { abort.abort(); clearTimeout(timer); };
-  }, [csrf, project, state, search, before, revision, scope, tick, history]);
+  const params = new URLSearchParams({ project, state, search, ...(history && { binding: "history" }), ...(before && { before }), ...(scope && { scope }) });
+  const { data: page, error } = usePolling<GlobalTaskPage>("/router/conversations/global-tasks?" + params, 6000, revision, 180);
 
-  return <section className="conversation-panel" aria-label="全局任务工作台">
+  return <section className="conversation-panel task-index" aria-label="全局任务工作台">
     <header><h1>全局任务</h1><button onClick={create}>新建全局会话</button></header>
     <div className="global-filters">
       <label>项目 <select value={project} onChange={(e) => { setProject(e.target.value); setBefore(null); }}>
@@ -47,8 +31,8 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
     </div>
     {error && <p role="alert">{error}</p>}
     {page && !page.connected && <p role="status">中台状态待同步，已保存的结果仅供参考。</p>}
-    {page && <p aria-label="任务统计">
-      可见项目 {scope ? page.stats.visibleProjects : projects.length} 个 · 匹配 {page.stats.total} 项任务 · 本页 {page.items.length} 项
+    {page && <p className="task-stats" aria-label="任务统计">
+      <strong>可见项目 {scope ? page.stats.visibleProjects : projects.length} 个 · 匹配 {page.stats.total} 项任务 · 本页 {page.items.length} 项</strong>
       {page.next && " · 还有更多记录"}<br />
       {page.connected && <>执行中 {page.stats.running} · 排队或待执行 {page.stats.queued} · 待审批 {page.stats.approval}
         {" · 需人工核对 "}{page.stats.review}{" · 已完成 "}{page.stats.completed}{" · "}</>}
@@ -56,15 +40,13 @@ export function GlobalWorkbench({ csrf, projects, revision, scope, open, create 
       等待事件 {page.stats.event} 项任务，可与执行状态重叠 · 待确认事项 {page.stats.confirmationItems} 项
     </p>}
     <div className="global-task-list">
-      {page?.items.map((task) => <article className="conversation-turn" key={task.id}>
-        <button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
-        <p>{task.objective}</p>
-        <small>{task.status === "unverified" ? "状态待核对 · 上次记录 " + new Date(task.updated).toLocaleString() : taskLabels[task.status]}
-          {task.approvals > 0 && " · 等待审批 " + task.approvals}
-          {task.waiting > 0 && " · 等待事件 " + task.waiting}
-          {task.proposals > 0 && " · 待确认订阅 " + task.proposals}
-          {task.assistant && " · " + task.assistant}
-          {task.plan && " · " + task.plan}</small>
+      {page?.items.map((task) => <article className="conversation-task" key={task.id}>
+        <div className="task-line"><button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
+          <span data-state={task.status}>{task.status === "unverified" ? "状态待核对" : taskLabels[task.status]}</span></div>
+        <strong>{task.objective}</strong>
+        <small>{[task.status === "unverified" && "上次记录 " + new Date(task.updated).toLocaleString("zh-CN"),
+          task.approvals > 0 && "等待审批 " + task.approvals, task.waiting > 0 && "等待事件 " + task.waiting,
+          task.proposals > 0 && "待确认订阅 " + task.proposals, task.assistant, task.plan].filter(Boolean).join(" · ")}</small>
         {task.summary && <p>{task.stale && "上次核对摘要："}{task.summary}</p>}
       </article>)}
       {page && !page.items.length && <p>没有匹配的任务。</p>}

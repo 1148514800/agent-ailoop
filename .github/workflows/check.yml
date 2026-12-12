@@ -82,6 +82,9 @@ jobs:
           fi
           npm run build
         shell: bash
+      - name: Verify managed upgrade and rollback on Unix
+        if: runner.os != 'Windows'
+        run: node scripts/verify-rc2-upgrade.mjs
       - name: Verify Windows launcher
         if: runner.os == 'Windows'
         timeout-minutes: 8

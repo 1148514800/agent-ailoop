@@ -618,3 +618,9 @@ Owner 任务投影现在同时返回 `executionMatches`，用于区分丢失原�
 Hub 在可核对的 Router 持续任务 Job 上附加可选的 `subscriptionRequests: true`。Worker 识别该标记后，允许 Agent 在末尾结构化回执中附加最多五项 `subscribe`。每项为 `workflow_run.completed`，需要小写 `repo`、完整 `sha` 和 1 到 168 小时的 `expires_in_hours`。可填写正整数 `workflow_id`、`run_id` 和 `attempt`。归属由可信 Run 决定，回执没有可指定 Task、项目、目录、权限或密钥的字段。Worker 收到缺少能力标记的旧 Job 时不会提交该字段。
 
 Hub 以现有轮次凭据鉴权，在成功回执事实中保存提议。轮次处于失败、取消或已请求停止状态时，提议不生效。重复回执使用原有回执哈希校验。本人任务投影在核对任务原始事件后按 Run 返回提议。响应的 `subscriptionBefore` 可用于下一页的 `proposalsBefore`。Hub 保存提议和真实轮次状态，控制台负责决定是否授权并建立订阅。旧 Worker 照常提交其支持的回执，Hub 的事实版本保持 1。
+
+### 本机维护
+
+本人密钥可用 `GET /v1/maintenance` 读取 `phase`、`token`。用 `POST /v1/maintenance` 提交 `{"phase":"draining"}` 排空。Hub 返回同一次维护的随机 token。带该 token 提交 `{"phase":"frozen","token":"…"}`，Hub 在数据库写事务中检查执行中及未知结果的 Run。带同一 token 提交 `{"phase":"normal","token":"…"}` 恢复。维护状态随 Hub 数据库保留。
+
+维护期间接单接口继续接收心跳并返回已有停止请求，新领取返回空任务。开始记录、结果回执、停止及查询仍可使用。新事件、续办和其他可能产生新工作的请求返回 409，外部来源可以保留原事件编号并在恢复后重投。定时触发等待恢复。排队任务保留原编号。旧版 Hub 没有此端点，调用方应将该状态视为无法证明静止。

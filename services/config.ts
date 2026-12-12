@@ -63,3 +63,9 @@ export function token(create = false) {
 export const mac = (secret: string, ...parts: string[]) => createHmac("sha256", secret).update(JSON.stringify(parts)).digest("hex");
 export const sameSignature = (given: string, expected: string) =>
   /^[a-f0-9]{64}$/.test(given) && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+
+export function serviceEnvironment() {
+  const environment = { ...process.env, AGENT_AUTOLOOP_HOME: home };
+  delete (environment as NodeJS.ProcessEnv).AUTOLOOP_BACKUP_PASSPHRASE;
+  return environment;
+}

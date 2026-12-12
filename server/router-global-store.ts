@@ -26,7 +26,8 @@ type OperationRow = { id: string; session: string; turn: string; revision: numbe
   data: string; origin_session: string | null };
 export type StoredOperation = Omit<OperationRow, "data"> & { data: OperationData };
 
-type IndexRow = {
+export type IndexRow = {
+  archived: number | null;
   id: string; sequence: number; project: string; session: string; title: string; objective: string;
   run: number | null; identity: string; updated: number; snapshot: string | null; dirty: number;
   related: number | null; waiting: number; proposals: number; scope: string; directoryIdentity: string; created: number;
@@ -68,9 +69,10 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
     db.prepare(`UPDATE router_messages SET status='cancelled',answer='全局会话执行授权已撤回。'
       WHERE status='ready' AND request_id IN (SELECT id FROM router_global_operations WHERE session=?)`).run(id);
   }
-  const select = `SELECT s.scope,s.identity AS directoryIdentity,m.created,t.id,m.sequence,s.project_id AS project,s.id AS session,s.title,m.content AS objective,m.run_id AS run,
+  const select = `SELECT s.archived,s.scope,s.identity AS directoryIdentity,m.created,t.id,m.sequence,s.project_id AS project,s.id AS session,s.title,m.content AS objective,m.run_id AS run,
     m.hub_identity AS identity,coalesce(p.updated,m.created) AS updated,p.data AS snapshot,
-    (q.task IS NOT NULL) AS dirty,
+    (q.task IS NOT NULL) AS dirty, p.status AS projectionStatus,
+    (s.policy='smart' AND s.archived IS NULL) AS permitted,
     (SELECT original.sequence FROM router_related_tasks link JOIN router_messages original ON original.request_id=link.task
       WHERE link.request=t.id) AS related,
     (SELECT count(*) FROM router_subscriptions sub WHERE sub.task=t.id AND sub.status='active' AND sub.expires>? AND sub.revision=s.policy_revision AND s.policy='smart' AND s.archived IS NULL
@@ -96,8 +98,8 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
         AND (?='' OR instr(lower(m.content),lower(?))>0 OR instr(lower(s.title),lower(?))>0 OR instr(lower(s.project_id),lower(?))>0
           OR 't'||m.sequence=lower(?) OR instr(lower(coalesce(json_extract(p.data,'$.summary'),'')),lower(?))>0)),
       classified AS (SELECT *,
-        CASE WHEN identity=? AND dirty=0 AND json_extract(snapshot,'$.status')<>'unknown'
-          THEN json_extract(snapshot,'$.status') ELSE 'unverified' END AS current,
+        CASE WHEN identity=? AND dirty=0 AND projectionStatus<>'unknown'
+          THEN projectionStatus ELSE 'unverified' END AS current,
         json_extract(snapshot,'$.finished') AS finished
         FROM indexed),
       matching AS (SELECT *,CASE WHEN current<>'unverified' THEN coalesce(json_extract(snapshot,'$.approvalCount'),json_array_length(snapshot,'$.approvals'),0) ELSE 0 END AS approvals
@@ -216,8 +218,13 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
     rows(input: RegistryQuery & { before: number; limit: number; updatedBefore?: number }) {
       const { sql, args } = registry(input);
       const updated = input.updatedBefore ?? Number.MAX_SAFE_INTEGER;
-      return db.prepare(sql + `SELECT * FROM matching WHERE updated<? OR (updated=? AND sequence<?)
-        ORDER BY updated DESC,sequence DESC LIMIT ?`).all(...args, updated, updated, input.before, input.limit) as IndexRow[];
+      return db.prepare(sql + `SELECT page.*, permitted AND NOT EXISTS (
+          SELECT 1 FROM router_task_actions a WHERE a.task_id=page.id
+            AND (a.status IN ('posting','unknown') OR (a.kind='cancel_task' AND a.status='queued'))
+        ) AS canAct FROM (
+          SELECT * FROM matching WHERE updated<? OR (updated=? AND sequence<?)
+          ORDER BY updated DESC,sequence DESC LIMIT ?
+        ) page ORDER BY updated DESC,sequence DESC`).all(...args, updated, updated, input.before, input.limit) as (IndexRow & { canAct: number })[];
     },
     ranked(input: RegistryQuery, terms: string[], named: string[], dates?: [number, number], relatedOnly = false) {
       const { sql, args } = registry(input);

@@ -24,3 +24,17 @@ Console 和 Watchdog 启用有界异常恢复。恢复记录存放在数据目�
 关闭浏览器或启动终端不结束后台组件。睡眠期间 CPU 与网络由系统挂起，唤醒后按实际网络状态重连。注销和关机可能结束用户进程，未确认的 Run 按原 Hub 和 Worker 账本核对。
 
 日志按 Hub、Worker、Console、Watchdog 和管理器区分。每个管理日志保留当前与上一片段，按时间及级别筛选。该日志记录生命周期及输出发生的时间，避免保存未经验证的任务正文。原组件日志仍在原位置。用 `npm run service -- diagnostics <新文件>` 导出环境、服务状态、版本及待核对数量。
+
+## RC2 维护与恢复
+
+```sh
+npm run service -- maintenance drain
+npm run service -- status
+npm run service -- maintenance resume
+```
+
+停止 Hub 或 Worker 时，管理器先向 Hub 申请排空。Hub 在写事务内关闭任务领取和提交，原有回执、查询和停止继续工作。等待中的 Run 保留，执行中、结果未知或本机账本尚未清理时需要继续核对。Hub 不支持维护协议时，管理器无法证明静止。登录自启动会保留维护状态。手动启动已纳管且通过身份核对的本机 Hub 可恢复正常停止前的冻结状态。
+
+管理器记录实例、工作树、最后观测的 PID 和恢复预算。重启后，原有存活进程显示为外部进程或待核对。需要先用原启动方式核对和停止原进程，再由管理器启动。PID 复用时继续保守等待。网页将接口就绪和监督健康分开显示，并单列 Hub 观测到的在线 Worker。
+
+升级失败后，可在原工作树核对现状，再运行 `npm run service -- maintenance review-upgrade`。该命令验证已保存的证明后清除升级待核对状态，随后可单独运行 `maintenance resume`。

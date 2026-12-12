@@ -5,7 +5,7 @@ import { GlobalWorkbench } from "./router-global.tsx";
 import type { RouterConversation } from "../shared/router-memory.ts";
 import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, Bot, ClipboardCheck, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
+import { Activity, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
 import type { Pause } from "../shared/types.ts";
 import { Approvals } from "./approvals.tsx";
 import { Dashboard } from "./dashboard.tsx";
@@ -56,7 +56,7 @@ function positiveId(value: string | null) {
 }
 
 function Brand({ simple }: { simple: boolean }) {
-  return <div className="brand"><img src="/mark.svg" alt="" width="39" height="39" /><div><strong>Autoloop</strong>{!simple && <small>AGENT 工作台</small>}</div></div>;
+  return <div className="brand"><img src="/mark.svg" alt="" width="30" height="30" /><div><strong>Autoloop</strong>{!simple && <small>AGENT 工作台</small>}</div></div>;
 }
 
 function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): void; theme: Theme; setTheme(value: Theme): void }) {
@@ -77,7 +77,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const [resumed, setResumed] = useState<Map<string, Pause>>(() => new Map());
   const live = useLive(expired);
   const { state, online } = live;
-  const work = useRouterWorkspace(state, live.epoch);
+  const work = useRouterWorkspace(state, live.epoch, !!live.error);
   const aiConnection = useAiConnection(csrf, expired);
   const ai = aiConnection.snapshot?.settings;
   const validProject = !work.loading && !work.projectError && !!work.project?.scope && !!work.project.execution && !work.project.error;
@@ -196,13 +196,13 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <div className="rail-primary">
         <button type="button" className="rail-command rail-new" onClick={freshConversation}>
           <SquarePen size={16} /><span>新建会话</span></button>
-        <button type="button" className="rail-command" onClick={() => navigate("#router?global=tasks")}>全局任务</button>
-        <button type="button" className="rail-command" onClick={() => navigate("#router?global=proactive")}>主动工作</button>
-        <a className="rail-command" href="#router?global=watchdog" onClick={() => setMobileNav(false)}>系统监督</a>
-        <a className="rail-command" href="#router?global=inbox" onClick={() => setMobileNav(false)}>待处理事项</a>
-        <button type="button" className="rail-command rail-new" disabled={routerPending} onClick={freshTask}>
-        <SquarePen size={16} /><span>新建任务</span></button>
-      <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
+        <button type="button" className="rail-command" disabled={routerPending} onClick={freshTask}>
+          <Plus size={16} />新建任务</button>
+        <button type="button" className="rail-command" aria-current={globalTasks ? "page" : undefined} onClick={() => navigate("#router?global=tasks")}><ListTodo size={16} />全局任务</button>
+        <button type="button" className="rail-command" aria-current={proactive ? "page" : undefined} onClick={() => navigate("#router?global=proactive")}><Zap size={16} />主动工作</button>
+        <a className="rail-command" href="#router?global=watchdog" aria-current={watchdog ? "page" : undefined} onClick={() => setMobileNav(false)}><ShieldCheck size={16} />系统监督</a>
+        <a className="rail-command" href="#router?global=inbox" aria-current={inbox ? "page" : undefined} onClick={() => setMobileNav(false)}><Inbox size={16} />待处理事项</a>
+        <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
         if (routerPending) return;
         work.setProjectId(project.id);
         if (independent) freshTask(); else freshConversation();
@@ -225,7 +225,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <header className="topbar">
         <div className="breadcrumb"><Button className="icon-button mobile-menu" icon={Menu} aria-label="打开导航" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)} />
           <Button className="icon-button desktop-menu" icon={PanelLeft} aria-label={rail ? "折叠侧栏" : "展开侧栏"} aria-expanded={rail} onClick={() => setRail(!rail)} />
-          <strong>{pid === "router" ? (detailId ? "任务详情" : independent ? "新建任务" : "持续会话") : pageName}</strong></div>
+          <strong>{pid === "router" ? (detailId ? "任务详情" : independent ? "新建任务" : globalTasks || inbox || watchdog || proactive ? "工作台" : "持续会话") : pageName}</strong></div>
         <div className="top-actions">
           {simple ? <a href="#settings" className="connection-status-link" title={availability.tip}><Badge tone={availability.tone} dot>{availability.label}</Badge></a>
             : <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? "中台在线" : online === false ? "中台离线" : "检测中"}</Badge>}
@@ -237,14 +237,14 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <Button className="icon-button" icon={theme === "dark" ? Sun : Moon} aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"} title={theme === "dark" ? "切换浅色主题" : "切换深色主题"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")} />
         </div>
       </header>
-      <main className={pid === "router" ? "content router-content" : "content"} id="main-content">
+      <main className={pid === "router" ? "content router-content" : pid === "settings" ? "content settings-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
-        {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} csrf={csrf} projects={work.projects} revision={state?.seq ?? 0}
+        {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} projects={work.projects} revision={state?.seq ?? 0}
           scope={route.query.get("scope") ?? undefined}
           open={openConversation} create={() => void newGlobalConversation()} />}
         {pid === "router" && proactive && <ProactiveWork csrf={csrf} projects={work.projects} open={openConversation} />}
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
-        {pid === "router" && inbox && <RouterInbox csrf={csrf} cards={state?.cards ?? []} />}
+        {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
         {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel key={conversationId || "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
           open={openConversation} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
@@ -259,7 +259,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addProject} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel></div></>}<EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></> : state ? <>
+            </Panel></div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}

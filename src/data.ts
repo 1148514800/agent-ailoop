@@ -54,3 +54,4 @@ export const amount = new Intl.NumberFormat("zh-CN");
 export const cost = (value: number) => value > 0 && value < 0.01 ? "< US$0.01" : "US$" + value.toFixed(2);
 export const agentName = (state: State, id: string) => state.agents.find((agent) => agent.id === id)?.name ?? id;
 export const labelOf = (fact: Fact) => factLabels[fact.type] ?? "日志变更";
+export const feishuLabels = { disabled: "未启用", setup: "待配置", connecting: "正在连接", listening: "正在监听", reconnecting: "正在重连" };

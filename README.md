@@ -1,6 +1,6 @@
 # Agent Autoloop Console
 
-**v1.0.0 RC** 提供独立 Watchdog、本机后台运行及加密备份。 [安装](docs/INSTALLATION.md) · [服务管理](docs/SERVICE_MANAGEMENT.md) · [备份升级](docs/BACKUP_AND_UPGRADE.md) · [验收报告](docs/V1.0.0_REPORT.md)
+**v1.0.0 RC2** 增加 Hub 维护门禁、升级事实连续性核对和加密备份改进。 [RC2 验收报告](docs/V1.0.0_RC2_REPORT.md) · [安装](docs/INSTALLATION.md) · [服务管理](docs/SERVICE_MANAGEMENT.md) · [备份升级](docs/BACKUP_AND_UPGRADE.md) · [验收报告](docs/V1.0.0_REPORT.md)
 
 v0.5.1 的持续会话默认「仅聊天」。在项目会话中启用「智能执行」后，可从任务卡片补充要求、继续原会话或停止任务。补充会等待当前 Run 安全结束，审批和原会话身份由 Hub 与 Worker 核验。查看 [快速使用指南](docs/QUICK_START.md) 和 [验收报告](docs/V0.5.1_REPORT.md)。
 

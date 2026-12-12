@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { usePolling } from "./live.ts";
+import { useState } from "react";
 import type { Incident, WatchdogPage, WatchdogSettings } from "../shared/watchdog.ts";
 import { api, messageOf } from "./data.ts";
 
@@ -48,32 +49,14 @@ function Settings({ page, save }: { page: WatchdogPage; save(settings: WatchdogS
   </details>;
 }
 export function WatchdogDashboard({ csrf }: { csrf: string }) {
-  const [data, setData] = useState<WatchdogPage>();
   const [error, setError] = useState("");
   const [filters, setFilters] = useState({ state: "", severity: "", project: "", kind: "" });
   const [before, setBefore] = useState("");
-  const [refresh, setRefresh] = useState(0);
   const [confirm, setConfirm] = useState<string>();
   const query = new URLSearchParams({ ...filters, before }).toString();
-  useEffect(() => {
-    if (!csrf) return;
-    const stop = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const update = async () => {
-      try {
-        const page = await api<WatchdogPage>("/watchdog?" + query, { signal: stop.signal });
-        if (!stop.signal.aborted) { setData(page); setError(""); }
-      } catch (fail) {
-        if (!stop.signal.aborted) { setData(undefined); setError(messageOf(fail)); }
-      } finally {
-        if (!stop.signal.aborted) timer = setTimeout(update, 5000);
-      }
-    };
-    void update();
-    return () => { stop.abort(); clearTimeout(timer); };
-  }, [csrf, query, refresh]);
+  const { data, error: loadError, refresh } = usePolling<WatchdogPage>("/watchdog?" + query, 5000);
   async function write(path: string, body: object) {
-    try { await api("/watchdog" + path, { csrf, body }); setConfirm(undefined); setRefresh((value) => value + 1); }
+    try { await api("/watchdog" + path, { csrf, body }); setConfirm(undefined); setError(""); refresh(); }
     catch (failure) { setError(messageOf(failure)); }
   }
   function item(incident: Incident) {
@@ -98,7 +81,7 @@ export function WatchdogDashboard({ csrf }: { csrf: string }) {
   }
   return <section className="conversation-panel" aria-label="系统监督">
     <h1>系统监督</h1>
-    {error && <p role="alert">{error}</p>}
+    {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {data && <>
       <p>{modes[data.settings.mode]} · 最近检查 {stamp(data.at)}</p>
       {data.settings.mode !== "monitor" && data.incidents.some(({ state, severity }) => state === "open" && severity !== "info") &&

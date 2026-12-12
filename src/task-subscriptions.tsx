@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { usePolling } from "./live.ts";
+import { useState } from "react";
 import type { SubscriptionRequest } from "../agent-autoloop/protocol/validate.ts";
 import type { RouterEventRecord, TaskSubscription } from "../shared/router-events.ts";
 import { api, messageOf } from "./data.ts";
@@ -15,8 +16,8 @@ export function TaskSubscriptions({ route, csrf, canSubscribe, rootRun, currentS
   route: string; csrf: string; canSubscribe: boolean; rootRun: number | null; currentStage: number | null; currentStatus?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [data, setData] = useState<{ available: string[]; subscriptions: TaskSubscription[]; events: RouterEventRecord[];
-    proposals: { run: number; position: number; request: SubscriptionRequest; status: string; reason: string | null }[] }>();
+  const { data, error: loadError, refresh } = usePolling<{ available: string[]; subscriptions: TaskSubscription[]; events: RouterEventRecord[];
+    proposals: { run: number; position: number; request: SubscriptionRequest; status: string; reason: string | null }[] }>(route, open ? 4000 : 12000);
   const [repo, setRepo] = useState("");
   const [sha, setSha] = useState("");
   const [hours, setHours] = useState(24);
@@ -26,23 +27,13 @@ export function TaskSubscriptions({ route, csrf, canSubscribe, rootRun, currentS
   const [historyHours, setHistoryHours] = useState(0);
   const [issue, setIssue] = useState("");
   const [busy, setBusy] = useState(false);
-  const [revision, refresh] = useState(0);
-  useEffect(() => {
-    const abort = new AbortController();
-    const load = () => void api<NonNullable<typeof data>>(route, { csrf, signal: abort.signal }).then((value) => {
-      if (!abort.signal.aborted) setData(value);
-    }, (error) => { if (!abort.signal.aborted) setIssue(messageOf(error)); });
-    load();
-    const timer = window.setInterval(load, open ? 4000 : 12000);
-    return () => { abort.abort(); clearInterval(timer); };
-  }, [open, csrf, route, revision]);
   async function submit(body: object, clear = false) {
     setBusy(true);
     setIssue("");
     try {
       await api(route, { csrf, body });
       if (clear) setSha("");
-      refresh((old) => old + 1);
+      refresh();
     } catch (error) { setIssue(messageOf(error)); }
     finally { setBusy(false); }
   }
@@ -105,7 +96,7 @@ export function TaskSubscriptions({ route, csrf, canSubscribe, rootRun, currentS
           <button type="button" disabled={busy} onClick={() => void submit({ event: event.id, approve: false })}>忽略事件</button>
         </div>}
       </div>)}
-      {issue && <p role="alert">{issue}</p>}
+      {(issue || loadError) && <p role="alert">{issue || loadError}</p>}
     </details>
   </>;
 }

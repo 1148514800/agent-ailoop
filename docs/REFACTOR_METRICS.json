@@ -1,0 +1,226 @@
+{
+  "dfdf996": {
+    "trials": [
+      {
+        "byRunMs": 0.14850000000001273,
+        "statsMs": 1.801417000000015,
+        "pageMs": 4.2256660000000466,
+        "consoleStartupMs": 98.138958,
+        "initialAssets": 622017,
+        "chatMs": 94.3230410000001,
+        "taskMs": 857.293416,
+        "consoleCpu": 0,
+        "consoleRssKiB": 127920,
+        "idleRequests": 3,
+        "stateMs": 6.2118330000012065,
+        "modelCalls": 2,
+        "promptChars": 3628,
+        "promptTokens": 1817,
+        "eventsMs": 322.8312499999993,
+        "twoProjectsMs": 13.14220800000112
+      },
+      {
+        "byRunMs": 0.14879199999998605,
+        "statsMs": 1.6767909999999802,
+        "pageMs": 4.078666999999996,
+        "consoleStartupMs": 97.72995800000001,
+        "initialAssets": 622017,
+        "chatMs": 104.8269580000001,
+        "taskMs": 849.815709,
+        "consoleCpu": 0,
+        "consoleRssKiB": 140544,
+        "idleRequests": 3,
+        "stateMs": 5.747499999997672,
+        "modelCalls": 2,
+        "promptChars": 3628,
+        "promptTokens": 1817,
+        "eventsMs": 322.85641699999906,
+        "twoProjectsMs": 13.189875000000029
+      },
+      {
+        "byRunMs": 0.14833400000000552,
+        "statsMs": 1.684082999999987,
+        "pageMs": 4.145207999999968,
+        "consoleStartupMs": 96.05891599999995,
+        "initialAssets": 622017,
+        "chatMs": 99.37950000000001,
+        "taskMs": 859.4422090000003,
+        "consoleCpu": 0,
+        "consoleRssKiB": 139792,
+        "idleRequests": 3,
+        "stateMs": 7.460999999999331,
+        "modelCalls": 2,
+        "promptChars": 3628,
+        "promptTokens": 1817,
+        "eventsMs": 329.60083400000076,
+        "twoProjectsMs": 13.48687499999869
+      }
+    ],
+    "initialRequests": {
+      "/api/session": 1,
+      "/api/state": 1,
+      "/api/health": 1,
+      "/api/router/projects": 2,
+      "/api/router/config": 1,
+      "/api/router/conversations": 1,
+      "/api/stream": 1
+    },
+    "byRunPlan": [
+      "SEARCH router_messages USING INDEX router_messages_session (session_id=? AND sequence<?)",
+      "LIST SUBQUERY 1",
+      "SEARCH router_task_actions USING INDEX router_task_actions_pending (status=?)",
+      "CREATE BLOOM FILTER"
+    ],
+    "managedStartupMs": [
+      1125.544833,
+      1073.404125,
+      1069.412583,
+      1063.796417,
+      1080.6056660000002
+    ],
+    "hubOnlyTrials": [
+      {
+        "eventsMs": 290.108834,
+        "twoProjectsMs": 4.9783330000000205
+      },
+      {
+        "eventsMs": 288.580583,
+        "twoProjectsMs": 4.497291000000018
+      },
+      {
+        "eventsMs": 298.867875,
+        "twoProjectsMs": 4.8034170000000245
+      },
+      {
+        "eventsMs": 290.27441699999997,
+        "twoProjectsMs": 4.628499999999974
+      },
+      {
+        "eventsMs": 291.648166,
+        "twoProjectsMs": 4.690124999999966
+      },
+      {
+        "eventsMs": 290.92091700000003,
+        "twoProjectsMs": 4.480415999999991
+      },
+      {
+        "eventsMs": 316.545417,
+        "twoProjectsMs": 4.751582999999982
+      }
+    ]
+  },
+  "954059b": {
+    "trials": [
+      {
+        "byRunMs": 0.037583000000012134,
+        "statsMs": 1.0542910000000063,
+        "pageMs": 2.5561670000000163,
+        "consoleStartupMs": 89.95129199999997,
+        "initialAssets": 457825,
+        "chatMs": 98.14687499999991,
+        "taskMs": 857.4334170000002,
+        "consoleCpu": 0.1,
+        "consoleRssKiB": 138544,
+        "idleRequests": 2,
+        "stateMs": 7.233625000000757,
+        "modelCalls": 2,
+        "promptChars": 2968,
+        "promptTokens": 1453,
+        "eventsMs": 343.36625000000276,
+        "twoProjectsMs": 19.520166999998764
+      },
+      {
+        "byRunMs": 0.03987500000002342,
+        "statsMs": 1.137042000000008,
+        "pageMs": 2.7600830000000087,
+        "consoleStartupMs": 93.64491700000008,
+        "initialAssets": 457825,
+        "chatMs": 99.77933299999995,
+        "taskMs": 856.1377499999999,
+        "consoleCpu": 0,
+        "consoleRssKiB": 138048,
+        "idleRequests": 2,
+        "stateMs": 5.831624999998894,
+        "modelCalls": 2,
+        "promptChars": 2968,
+        "promptTokens": 1453,
+        "eventsMs": 315.2313329999997,
+        "twoProjectsMs": 16.292208000002574
+      },
+      {
+        "byRunMs": 0.038374999999973625,
+        "statsMs": 1.1077909999999918,
+        "pageMs": 2.6207080000000076,
+        "consoleStartupMs": 93.9459579999999,
+        "initialAssets": 457825,
+        "chatMs": 99.25750000000016,
+        "taskMs": 859.5646669999996,
+        "consoleCpu": 0,
+        "consoleRssKiB": 138432,
+        "idleRequests": 2,
+        "stateMs": 6.441166000000521,
+        "modelCalls": 2,
+        "promptChars": 2968,
+        "promptTokens": 1453,
+        "eventsMs": 345.71137499999895,
+        "twoProjectsMs": 13.133375000001251
+      }
+    ],
+    "initialRequests": {
+      "/api/session": 1,
+      "/api/state": 1,
+      "/api/health": 1,
+      "/api/router/config": 1,
+      "/api/router/conversations": 1,
+      "/api/stream": 1,
+      "/api/router/projects": 1
+    },
+    "byRunPlan": [
+      "MERGE (UNION ALL)",
+      "LEFT",
+      "SEARCH router_messages USING INDEX router_messages_by_run (session_id=? AND run_id=? AND rowid<?)",
+      "RIGHT",
+      "SEARCH router_messages USING INDEX router_messages_session (session_id=? AND sequence=? AND rowid<?)",
+      "LIST SUBQUERY 2",
+      "SEARCH a USING COVERING INDEX router_accepted_run (run_id=?)",
+      "SEARCH m USING COVERING INDEX sqlite_autoindex_router_messages_1 (request_id=?)"
+    ],
+    "managedStartupMs": [
+      1049.03825,
+      1051.90825,
+      1042.287459,
+      1038.194333,
+      1056.5076250000002
+    ],
+    "hubOnlyTrials": [
+      {
+        "eventsMs": 289.392,
+        "twoProjectsMs": 4.6794590000000085
+      },
+      {
+        "eventsMs": 286.930792,
+        "twoProjectsMs": 4.844250000000045
+      },
+      {
+        "eventsMs": 291.09404200000006,
+        "twoProjectsMs": 4.570750000000032
+      },
+      {
+        "eventsMs": 292.380666,
+        "twoProjectsMs": 4.6704579999999964
+      },
+      {
+        "eventsMs": 287.70425,
+        "twoProjectsMs": 4.6929589999999735
+      },
+      {
+        "eventsMs": 294.796958,
+        "twoProjectsMs": 5.074916999999971
+      },
+      {
+        "eventsMs": 312.66941699999995,
+        "twoProjectsMs": 6.000708999999972
+      }
+    ]
+  }
+}

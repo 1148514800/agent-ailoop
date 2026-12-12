@@ -101,6 +101,7 @@ function sessionRise(entry: Entry, { session, sessionUsage }: Reading) {
 function agentEnvironment(entry: Entry) {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
+    if (name === "AUTOLOOP_BACKUP_PASSPHRASE") continue;
     if (/^(AGENT_AUTOLOOP_|CLAUDECODE$|CLAUDE_CODE_|CODEX_(?!HOME$))/.test(name)) continue;
     env[name] = value;
   }

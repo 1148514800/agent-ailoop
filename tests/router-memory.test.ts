@@ -156,3 +156,23 @@ test("known active, disabled and environment signing keys never become chat reco
   assert.doesNotMatch(JSON.stringify(reply), new RegExp(active));
   assert.doesNotMatch(JSON.stringify(await route("/" + session.id)), new RegExp([active, disabled, env].join("|")));
 });
+
+test("a tight context budget includes escaped strings and the first history field exactly once", () => {
+  const previous = process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS;
+  process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS = "1000";
+  try {
+    const source = { session: "s", project: "p", created: 1 };
+    const context = buildRouterContext({ model: "fixture", allowExecution: false, secrets: ["private-test"], tasks: [],
+      turns: [{ content: '"\\'.repeat(120), answer: "private-test", status: "done" }],
+      constraints: [{ ...source, content: "仅阅读" }],
+      history: Array.from({ length: 10 }, (_, sequence) => ({ ...source, sequence, content: "回忆".repeat(40) })) });
+    assert.ok(context.data.length <= 1000);
+    const parsed = JSON.parse(context.data);
+    assert.equal(parsed.messages[1].content, "[已隐藏]");
+    assert.equal(parsed.history[0].kind, "constraint");
+    assert.ok(parsed.history.length > 1 && parsed.history.length < 11);
+  } finally {
+    if (previous === undefined) delete process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS;
+    else process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS = previous;
+  }
+});

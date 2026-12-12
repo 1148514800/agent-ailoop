@@ -28,6 +28,7 @@ export type Timer = { rule: string; lane: string; key: string; about: string; at
 export type State = {
   rulesRevision?: string;
   hubIdentity?: string;
+  maintenance?: "normal" | "draining" | "frozen";
   seq: number; now: string; timezone: string; totals: Totals; spending?: { today: Spending; week: Spending };
   runs: Run[]; cards: Card[]; recentCards: Card[]; lines: Rule[]; agents: Agent[]; channels: Channel[];
   sources: { id: string; name: string; events: number }[];

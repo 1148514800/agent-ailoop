@@ -1,8 +1,9 @@
+import { usePolling } from "./live.ts";
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
 import { AiConnection } from "./ai-connection.tsx";
 import type { AiConnectionState } from "./ai-connection.tsx";
-import { api } from "./data.ts";
+import { feishuLabels } from "./data.ts";
 import type { Live } from "./live.ts";
 import { LocalAgents } from "./local-agents.tsx";
 import type { RouterWorkspace } from "./router-workspace.tsx";
@@ -17,34 +18,15 @@ type Setup = {
   addProject(): void;
 };
 
-const feishuLabels = { disabled: "未启用", setup: "待配置", connecting: "正在连接", listening: "正在监听", reconnecting: "正在重连" };
-
 export function SimpleSettings({ work, connection, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
-  const [feishu, setFeishu] = useState<FeishuChatStatus | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    const refresh = () => void api<FeishuChatStatus>("/feishu/status", { signal: controller.signal })
-      .then(setFeishu).catch(() => { if (!controller.signal.aborted) setFeishu(null); });
-    refresh();
-    const timer = window.setInterval(refresh, 5000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, []);
+  const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
   const assistant = live.state?.agents.find((agent) => agent.id === work.project?.execution?.agent);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
   return <>
     <Heading title="设置" />
     <div className="settings-grid simple-settings">
-      <Panel title="常规">
-        <div className="setup-copy">
-          <div className="segmented" aria-label="主题">
-            <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
-            <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
-          </div>
-          <Button onClick={advanced}>切换高级模式</Button>
-        </div>
-      </Panel>
       <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
       <Panel title="执行助手">
         <div className="setup-copy">
@@ -55,6 +37,7 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
           <Button onClick={addProject}>添加项目</Button>
         </div>
       </Panel>
+      <LocalAgents act={act} simple />
       <Panel title="远程控制">
         <div className="setup-copy">
           <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
@@ -64,7 +47,15 @@ export function SimpleSettings({ work, connection, live, act, addProject, theme,
           <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
         </div>
       </Panel>
-      <LocalAgents act={act} simple />
+      <Panel title="常规">
+        <div className="setup-copy">
+          <div className="segmented" aria-label="主题">
+            <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
+            <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+          </div>
+          <Button onClick={advanced}>切换高级模式</Button>
+        </div>
+      </Panel>
       <Panel title="帮助"><div className="setup-copy">
         <TextLink to="#help">快速使用与常见问题</TextLink>
         <Button onClick={guide}>打开首次使用引导</Button>

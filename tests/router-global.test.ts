@@ -305,3 +305,33 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
     assert.deepEqual(counters, projects);
   } finally { await memory.close(); }
 });
+
+test("run lookup respects the conversation cursor, accepted receipts and current action gates", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-run-index-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = openRouterMemory(dir);
+  try {
+    const { id } = db.create("alpha", scope, "alpha");
+    db.setPolicy(id, "smart");
+    const first = register(db, id, 1, "original");
+    db.facts.reset(proof, 1);
+    const [dirty] = db.facts.pending();
+    db.facts.publish(first.requestId, dirty.version, { ...snapshot(1),
+      control: { id: first.requestId, ref: "T1", title: "check", stage: 1, assistant: "Codex", actions: [],
+        canResume: true, canStop: false, canFollowUp: false, canRestart: false } }, true);
+    const page = (history = false) => taskPage(db, { identity: proof, before: 999, limit: 5, history }, []).items[0];
+    assert.equal(page().canResume, true);
+    assert.equal(page(true).canResume, false);
+    const action = db.saveAction(first.requestId, randomUUID(), "resume_task", "continue", false);
+    assert.ok(db.startAction(action.requestId));
+    assert.equal(page().canResume, false);
+    db.finishAction(action.requestId, "accepted", "", 5, 7);
+    const second = register(db, id, 7, "other origin");
+    assert.equal(db.byRun(id, 7, second.sequence)?.requestId, first.requestId);
+    assert.equal(db.byRun(id, 7, second.sequence + 1)?.requestId, second.requestId);
+    assert.equal(db.byRun(id, 7, first.sequence), undefined);
+    assert.equal(db.byRun(db.create("alpha", scope, "alpha").id, 7, 999), undefined);
+    db.archive(id, true);
+    assert.ok(taskPage(db, { identity: proof, before: 999, limit: 5 }, []).items.every(item => !item.canResume));
+  } finally { db.close(); }
+});

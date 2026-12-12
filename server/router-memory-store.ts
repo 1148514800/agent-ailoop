@@ -1,3 +1,4 @@
+import { immediateTransaction } from "./sqlite.ts";
 import { watchdogSnapshot } from "./watchdog-snapshot.ts";
 import type { InboxItem } from "../shared/router-proactive.ts";
 import { proactiveReliabilitySchema, proactiveSchema, proactiveStore } from "./router-proactive-store.ts";
@@ -28,7 +29,8 @@ const sessions = `id,title,project_id AS projectId,scope AS projectScope,identit
 const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch_id AS dispatchId,digest,content,allow_execution AS allowExecution,
   answer,status,lease,decision,hub_identity AS hubIdentity,event_id AS eventId,run_id AS runId,created`;
 
-const supervisionIndexes = `
+const queryIndexes = `
+  CREATE INDEX IF NOT EXISTS router_accepted_run ON router_task_actions(run_id,task_id) WHERE status='accepted';
   CREATE INDEX IF NOT EXISTS router_watchdog_messages ON router_messages(status) WHERE status IN ('checking','unknown','blocked');
   CREATE INDEX IF NOT EXISTS router_watchdog_conflicts ON router_subscriptions(conflict_event) WHERE conflict_event IS NOT NULL;
   CREATE INDEX IF NOT EXISTS router_watchdog_issued ON router_proactive_activity(policy,issued) WHERE automatic=1;
@@ -69,30 +71,14 @@ export function openRouterMemory(home: string) {
     throw new Error("Invalid Router memory journal");
   }
   const db = new DatabaseSync(file);
-  function transaction<T>(work: () => T): T {
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = work();
-      db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-  }
+  const transaction = immediateTransaction(db);
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()!.user_version;
-      if (version === 9) return;
-      if (version === 8) { db.exec(proactiveReliabilitySchema); return; }
-      if (version === 7) { db.exec(proactiveSchema + proactiveReliabilitySchema); return; }
-      if (version === 6) { db.exec(reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
-      if (version === 5) { db.exec(factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
-      if (version === 4) { db.exec(eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
-      if (version === 3) { db.exec(eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
-      if (version === 2) { db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema); return; }
-      if (version !== 0 && version !== 1) throw new Error("Unsupported Router memory version");
+      const upgrades = [eventSchema, eventUpgrade, eventHardeningUpgrade, factSchema + globalSchema,
+        reliabilitySchema, proactiveSchema, proactiveReliabilitySchema];
+      if (typeof version !== "number" || version < 0 || version > upgrades.length + 2) throw new Error("Unsupported Router memory version");
       if (version === 0) db.exec(`
         CREATE TABLE router_sessions (
           id TEXT PRIMARY KEY, title TEXT NOT NULL, project_id TEXT, scope TEXT, identity TEXT,
@@ -109,7 +95,7 @@ export function openRouterMemory(home: string) {
         CREATE INDEX router_messages_by_run ON router_messages(session_id,run_id) WHERE run_id IS NOT NULL;
         CREATE INDEX router_messages_linked ON router_messages(session_id, sequence DESC) WHERE event_id IS NOT NULL;
       `);
-      db.exec(`
+      if (version < 2) db.exec(`
         ALTER TABLE router_sessions ADD COLUMN policy TEXT NOT NULL DEFAULT 'chat' CHECK (policy IN ('chat','smart'));
         ALTER TABLE router_sessions ADD COLUMN policy_revision INTEGER NOT NULL DEFAULT 0;
         CREATE TABLE router_tasks (
@@ -129,9 +115,9 @@ export function openRouterMemory(home: string) {
         INSERT INTO router_tasks(id,session_id,origin)
           SELECT request_id,session_id,request_id FROM router_messages WHERE event_id IS NOT NULL;
       `);
-      db.exec(eventSchema + eventUpgrade + eventHardeningUpgrade + factSchema + globalSchema + reliabilitySchema + proactiveSchema + proactiveReliabilitySchema);
+      for (const upgrade of upgrades.slice(Math.max(0, version - 2))) db.exec(upgrade);
     });
-    db.exec(supervisionIndexes);
+    db.exec(queryIndexes);
   } catch (error) {
     db.close();
     throw error;
@@ -309,8 +295,8 @@ export function openRouterMemory(home: string) {
     },
     list(before: number, beforeId: string, search: string, archived: boolean) {
       return db.prepare(`SELECT ${sessions} FROM router_sessions
-        WHERE (archived IS NOT NULL)=? AND (updated<? OR (updated=? AND id>?)) AND instr(lower(title),lower(?))>0
-        ORDER BY updated DESC,id LIMIT 41`).all(Number(archived), before, before, beforeId, search) as unknown as Session[];
+        WHERE archived IS ${archived ? "NOT " : ""}NULL AND (updated<? OR (updated=? AND id>?)) AND instr(lower(title),lower(?))>0
+        ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, search) as unknown as Session[];
     },
     create(projectId: string | null, scope: string | null, identity: string | null, projects?: string[]) {
       const id = randomUUID();
@@ -347,9 +333,13 @@ export function openRouterMemory(home: string) {
         .get(id, sequence, before) as StoredTurn | undefined;
     },
     byRun(id: string, run: number, before: number) {
-      return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<? AND (run_id=? OR request_id IN (
-          SELECT task_id FROM router_task_actions WHERE run_id=? AND status='accepted'))
-        ORDER BY sequence DESC LIMIT 1`).get(id, before, run, run) as StoredTurn | undefined;
+      // Both branches must apply the same session and cursor bounds, even if a Run ID was reused.
+      const scoped = `SELECT ${turns} FROM router_messages WHERE session_id=$id AND sequence<$before`;
+      return db.prepare(`${scoped} AND run_id=$run
+        UNION ALL ${scoped} AND sequence IN (
+          SELECT m.sequence FROM router_task_actions a JOIN router_messages m ON m.request_id=a.task_id
+          WHERE a.run_id=$run AND a.status='accepted')
+        ORDER BY sequence DESC LIMIT 1`).get({ $id: id, $before: before, $run: run }) as StoredTurn | undefined;
     },
     linked(id: string, before: number) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<?

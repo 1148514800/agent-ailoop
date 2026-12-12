@@ -28,14 +28,15 @@ const configHint = (config?: ExecutionConfig) => config ? [config.name, config.m
 
 function ResultText({ value, label }: { value: string; label: string }) {
   const [feedback, setFeedback] = useState("");
+  const text = responseText(value);
   return <section className="task-response">
     <div className="task-section-heading"><h2>{label}</h2>
-      {responseText(value) && <button className="task-quiet" type="button" onClick={async () => {
-        try { await navigator.clipboard.writeText(responseText(value)); setFeedback("已复制"); }
+      {text && <button className="task-quiet" type="button" onClick={async () => {
+        try { await navigator.clipboard.writeText(text); setFeedback("已复制"); }
         catch { setFeedback("无法复制"); }
       }}><Copy size={14} />{feedback || "复制结果"}</button>}
     </div>
-    {responseText(value) ? <TaskMarkdown value={value} /> : <p className="muted">当前没有可显示的内容。</p>}
+    {text ? <TaskMarkdown value={value} /> : <p className="muted">当前没有可显示的内容。</p>}
   </section>;
 }
 
