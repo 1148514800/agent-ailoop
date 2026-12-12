@@ -205,6 +205,20 @@ try {
   await saved.getByText("在线", { exact: true }).waitFor();
   await saved.getByText(/fixture-codex.*high/).waitFor();
   assert.equal(await page.locator(".agent-setup").getByRole("button", { name: /添加项目/ }).count(), 0);
+  const scanResponse = page.waitForResponse(response => response.url().endsWith("/agents/scan"));
+  await button(page, "扫描本机助手").click();
+  const scanned = (await (await scanResponse).json()).agents.filter(agent => agent.kind === "codex");
+  assert.equal(scanned.length, 1);
+  assert.deepEqual(scanned[0].registered, ["codex-local"]);
+  await page.getByText("扫描结果", { exact: true }).waitFor();
+  assert.equal(await page.locator(".agent-setup .summary-list li").filter({ hasText: /codex/i }).count(), 0);
+  const duplicate = await page.request.post(edited.url(), {
+    data: { name: "  cODeX  ", kind: "codex", worker: before["codex-local"].worker, access: "read" },
+    headers: { origin: address, "x-console-csrf": edited.request().headers()["x-console-csrf"] },
+  });
+  assert.equal(duplicate.status(), 409);
+  assert.match((await duplicate.json()).error, /同名助手/);
+  assert.equal(Object.keys(JSON.parse(await readFile(process.env.AGENT_AUTOLOOP_RULES, "utf8")).agents).length, 2);
   await button(saved, "编辑 Codex").click();
   await saved.locator("form").waitFor();
   await button(page, "编辑 DeepSeek Harness").click();

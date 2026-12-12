@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, stat } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -98,11 +98,26 @@ async function inspect(kind: LocalAgentKind, signal: AbortSignal, includeModels 
 
 export async function scanAgents(rules: Rules, workerName: string | undefined, signal: AbortSignal, verified: ReadonlySet<string>) {
   const scans = await Promise.all(kinds.map((kind) => inspect(kind, signal)));
-  return { workers: workerName ? [workerName] : [], agents: scans.map((scan) => {
-    const matches = Object.entries(rules.agents).filter(([, agent]) => agent.use === scan.kind && agent.worker === workerName &&
-      (!agent.program || agent.program === scan.program));
-    return { ...scan, registered: matches.map(([id]) => id), executionVerified: matches.some(([id]) => verified.has(id)) };
-  }) };
+  const agents = await Promise.all(scans.map(async (scan) => {
+    const matches: string[] = [];
+    const resolved = scan.program && await realpath(scan.program).catch(() => null);
+    for (const [id, agent] of Object.entries(rules.agents)) {
+      if (agent.use !== scan.kind || agent.worker !== workerName || agent.command) continue;
+      if (!agent.program || agent.program === scan.program ||
+          (resolved && isAbsolute(agent.program) && await realpath(agent.program).catch(() => null) === resolved)) {
+        matches.push(id);
+      }
+    }
+    return { ...scan, registered: matches, executionVerified: matches.some(id => verified.has(id)) };
+  }));
+  return { workers: workerName ? [workerName] : [], agents };
+}
+
+const nameKey = (value: string) => value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+
+export function agentNameTaken(rules: Rules, name: string) {
+  const key = nameKey(name);
+  return Object.values(rules.agents).some(agent => nameKey(agent.name) === key);
 }
 
 export function editableAgent(rules: Rules, id: string, worker?: string) {
@@ -139,9 +154,9 @@ export async function localAgent(
     if (!current || current.use !== adapter || current.name !== name) throw new RouterError(409, "助手身份已变化，请刷新列表。");
     return { agentId: editId, agent: { ...current, access } };
   }
+  if (agentNameTaken(rules, name)) throw new RouterError(409, "已添加同名助手。请直接编辑已有助手，或为其他配置使用不同的名称。");
   const scan = await inspect(adapter, signal);
   if (!scan.program || !scan.adapter) throw new RouterError(409, "本机 CLI 尚未通过对应适配器检查。");
   const agentId = newAgentId(rules, adapter);
-  if (Object.values(rules.agents).some((agent) => agent.name === name.trim())) throw new RouterError(409, "该 Agent 名称已登记。");
   return { agentId, agent: { name: name.trim(), use: adapter, program: scan.program, worker: workerName, access } };
 }

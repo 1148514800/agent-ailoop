@@ -82,7 +82,10 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
       .catch(() => { if (!controller.signal.aborted) setDefaults({}); });
     return () => controller.abort();
   }, [agentIds, revision, reload]);
-  const candidates = result?.agents.filter((item) => item.adapter) ?? [];
+  // Saved assistants already have their own editable row above the scan.
+  const scanRows = result?.agents.filter(item => !simple || !item.adapter || !item.registered.length) ?? [];
+  const candidates = scanRows.filter(item => item.adapter);
+  const available = candidates.filter(item => !item.registered.length).length;
   useEffect(() => {
     if (selected && !editing) {
       form.current?.scrollIntoView({ block: "nearest" });
@@ -228,8 +231,9 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
     {busy && !loadingId && !selected && <p className="agent-feedback" role="status">正在检查本机工具，请稍候…</p>}
     {result && !editing && <div className="router-form" ref={results}>
       <strong>扫描结果</strong>
-      <small>找到 {candidates.length} 个可添加的工具。{!candidates.length && "请确认终端能运行下列命令，再重新扫描。"}</small>
-      <ul className="summary-list">{result.agents.map((item) => <li key={item.kind}>
+      <small>{available ? "发现 " + available + " 个未添加的工具。" : "没有发现新的可用工具。"}
+        {simple && result.agents.some(item => item.registered.length > 0) && "已添加的助手可在上方直接编辑。"}</small>
+      <ul className="summary-list">{scanRows.map((item) => <li key={item.kind}>
         <div><strong>{item.name}</strong>
           {simple && <small>{item.registered.length ? "已添加 · " + item.registered.map(id => agents?.find(a => a.id === id)?.name ?? id).join("、") : item.program && "尚未添加此工具"}</small>}
           <small>终端命令 <code>{commands[item.kind]}</code></small>

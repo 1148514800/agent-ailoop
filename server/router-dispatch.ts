@@ -19,7 +19,7 @@ import { projectedProgress, taskProgress } from "../shared/router-progress.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
-import { discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
+import { agentNameTaken, discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
 import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
 import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
 import { prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
@@ -233,7 +233,7 @@ export function createRouter(options: {
         if (secrets.some(key => item.program!.includes(key) || item.name.includes(key))) continue;
         const id = newAgentId(rules, item.kind);
         let name = item.name;
-        for (let i = 2; Object.values(rules.agents).some(a => a.name === name); i++) name = item.name + " " + i;
+        for (let i = 2; agentNameTaken(rules, name); i++) name = item.name + " " + i;
         rawRules.agents[id] = { name, worker, use: item.kind, program: item.program, access: "read" };
         added.push(name);
       }
