@@ -583,6 +583,48 @@ try {
     console.log("真实 macOS Worker 和 Codex 已从签名测试事件完成自动只读检查，并回传网页报告。");
   }
 
+  // A private, project-free conversation exercises the shared rail without changing any project.
+  const rail = page.getByRole("complementary", { name: "工作台侧栏" });
+  await rail.getByRole("button", { name: "新建会话", exact: true }).click();
+  await panel.getByLabel("会话项目").selectOption("");
+  await send("侧栏删除验收");
+  const chatUrl = page.url();
+  const row = rail.locator(".history-row").filter({ hasText: "侧栏删除验收" });
+  await row.waitFor();
+  assert.equal(await rail.getByText(/历史会话|普通聊天/).count(), 0);
+  const sideTitles = () => rail.locator(".history-row").allTextContents();
+  const titles = await sideTitles();
+  await rail.getByRole("button", { name: "新建任务", exact: true }).click();
+  await panel.waitFor({ state: "detached" });
+  assert.deepEqual(await sideTitles(), titles);
+  await row.hover();
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "重命名" }).waitFor();
+  if (process.argv.includes("--screenshots")) await page.screenshot({ path: join(output,"sidebar-menu.png") });
+  await page.keyboard.press("Escape");
+  await page.getByRole("menu").waitFor({ state: "detached" });
+  await row.hover();
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "重命名" }).click();
+  const modal = page.getByRole("dialog");
+  await modal.getByLabel("名称").fill("新的会话标题");
+  await modal.getByRole("button", { name: "保存" }).click();
+  const renamed = rail.locator(".history-row").filter({ hasText: "新的会话标题" });
+  await renamed.waitFor();
+  await page.reload();
+  await renamed.getByText("新的会话标题").click();
+  await panel.getByRole("heading", { name: "新的会话标题" }).waitFor();
+  await renamed.hover();
+  await renamed.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "删除" }).click();
+  await modal.getByRole("button", { name: "删除" }).click();
+  await renamed.waitFor({ state: "detached" });
+  await page.reload();
+  await rail.getByText("项目", { exact: true }).waitFor();
+  assert.equal(await renamed.count(), 0);
+  const removedId = new URLSearchParams(new URL(chatUrl).hash.split("?")[1]).get("conversation");
+  assert.equal((await page.request.get(base + "/api/router/conversations/" + removedId)).status(), 404);
+  console.log("通过。两种入口侧栏一致，重命名和删除刷新后仍生效。");
   await page.goto(original);
   const old = join(home, "game-box");
   await rename(old, old + "-old");

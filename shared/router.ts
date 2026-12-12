@@ -59,6 +59,7 @@ export type ExecutionPlan = {
 };
 
 export type RouterHistory = {
+  sidebar?: { title?: string; hidden?: boolean };
   projectId: string; projectScope: string; message: string; needsPlan: boolean; planName?: string;
   execution?: ExecutionConfig; run: Run;
   approvals: { id: number; title: string }[];

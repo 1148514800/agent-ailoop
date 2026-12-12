@@ -29,7 +29,11 @@ const sessions = `id,title,project_id AS projectId,scope AS projectScope,identit
 const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch_id AS dispatchId,digest,content,allow_execution AS allowExecution,
   answer,status,lease,decision,hub_identity AS hubIdentity,event_id AS eventId,run_id AS runId,created`;
 
+// Presentation metadata only. Original Hub facts and operation receipts remain immutable.
 const queryIndexes = `
+  CREATE TABLE IF NOT EXISTS router_sidebar (
+    item TEXT PRIMARY KEY, title TEXT, deleted INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
   CREATE INDEX IF NOT EXISTS router_accepted_run ON router_task_actions(run_id,task_id) WHERE status='accepted';
   CREATE INDEX IF NOT EXISTS router_watchdog_messages ON router_messages(status) WHERE status IN ('checking','unknown','blocked');
   CREATE INDEX IF NOT EXISTS router_watchdog_conflicts ON router_subscriptions(conflict_event) WHERE conflict_event IS NOT NULL;
@@ -293,10 +297,30 @@ export function openRouterMemory(home: string) {
         return action(request)!;
       });
     },
+    removed(id: string) {
+      return !!db.prepare("SELECT 1 FROM router_sidebar WHERE item=? AND deleted=1").get("chat:" + id);
+    },
+    sidebarTask(dispatch: string) {
+      if (db.prepare("SELECT 1 FROM router_messages WHERE dispatch_id=?").get(dispatch)) return { hidden: true };
+      const row = db.prepare("SELECT title, deleted FROM router_sidebar WHERE item=?").get("task:" + dispatch);
+      return row?.deleted ? { hidden: true } : row?.title ? { title: String(row.title) } : undefined;
+    },
+    editSidebarTask(dispatch: string, title: string | null) {
+      if (db.prepare("SELECT 1 FROM router_messages WHERE dispatch_id=?").get(dispatch))
+        throw new RouterError(409, "请直接编辑该任务所属的会话。");
+      const result = db.prepare(`INSERT INTO router_sidebar(item,title,deleted) VALUES(?,?,?)
+        ON CONFLICT(item) DO UPDATE SET title=excluded.title,deleted=excluded.deleted WHERE deleted=0`)
+        .run("task:" + dispatch, title, Number(title === null));
+      if (!result.changes) throw new RouterError(409, "该记录已删除。");
+    },
     list(before: number, beforeId: string, search: string, archived: boolean) {
+      const run = Number(/^(?:run\s*)?#?([1-9]\d*)$/i.exec(search.trim())?.[1]);
       return db.prepare(`SELECT ${sessions} FROM router_sessions
-        WHERE archived IS ${archived ? "NOT " : ""}NULL AND (updated<? OR (updated=? AND id>?)) AND instr(lower(title),lower(?))>0
-        ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, search) as unknown as Session[];
+        WHERE archived IS ${archived ? "NOT " : ""}NULL
+        AND NOT EXISTS (SELECT 1 FROM router_sidebar WHERE item='chat:'||router_sessions.id AND deleted=1)
+        AND (updated<? OR (updated=? AND id>?)) AND (instr(lower(title),lower(?))>0 OR (? > 0 AND EXISTS (
+          SELECT 1 FROM router_messages WHERE session_id=router_sessions.id AND run_id=?
+        ))) ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, search, run || 0, run || 0) as unknown as Session[];
     },
     create(projectId: string | null, scope: string | null, identity: string | null, projects?: string[]) {
       const id = randomUUID();
@@ -311,8 +335,13 @@ export function openRouterMemory(home: string) {
     rename(id: string, title: string) {
       db.prepare("UPDATE router_sessions SET title=? WHERE id=?").run(title, id);
     },
-    archive(id: string, archived: boolean) {
+    archive(id: string, archived: boolean, remove = false) {
       transaction(() => {
+        if (remove) {
+          if (!archived || db.prepare("SELECT 1 FROM router_messages WHERE session_id=? AND status IN ('thinking','checking','unknown')").get(id))
+            throw new RouterError(409, "请先核对尚未完成的消息。");
+          db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,1)").run("chat:" + id);
+        }
         db.prepare("UPDATE router_sessions SET archived=?,policy_revision=policy_revision+1 WHERE id=?").run(archived ? Date.now() : null, id);
         if (archived) discardSession(id);
       });

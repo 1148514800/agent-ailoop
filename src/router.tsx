@@ -244,7 +244,7 @@ export function RouterPanel({ visible, reset, id, state, epoch, visit, setTaskTa
     </div>}
     {thread && <article className="router-result">
       <header className="task-title">
-        <h1>{taskTitle(original ?? "", id ? (simple ? "任务详情" : "任务 #" + id) : "新任务")}</h1>
+        <h1>{work.history.find(item => item.run.id === id)?.sidebar?.title ?? taskTitle(original ?? "", id ? (simple ? "任务详情" : "任务 #" + id) : "新任务")}</h1>
         <p>{[history ? "原任务项目 " + projectName : projectName, !simple && !busy && run ? "Run #" + run.id : null].filter(Boolean).join(" · ")}
           {history && !work.loading && !historicalProject && <span> · 历史项目（已移除或目录已变更）</span>}</p>
       </header>

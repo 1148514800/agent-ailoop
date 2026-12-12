@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Folder, History, Plus, Search, X } from "lucide-react";
+import { FolderOpen, Folder, History, Plus, Search, X } from "lucide-react";
 import { routerProjectOf } from "../shared/router.ts";
 import type { RouterHistory, RouterProject } from "../shared/router.ts";
 import type { State } from "../shared/types.ts";
 import { api, messageOf, runLabels, runStatus } from "./data.ts";
 import { mergeRuns } from "./model.ts";
+import { HistoryActions } from "./history-actions.tsx";
+import type { useConversations } from "./router-conversations.tsx";
+import type { Action } from "./ui.tsx";
 import { RouterProjectDialog } from "./router-project-dialog.tsx";
 import type { Act } from "./runs.tsx";
 import { Button, Confirm, Notice } from "./ui.tsx";
@@ -99,10 +102,17 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
   return {
     projects: currentProjects, project, projectId, setProjectId, classifierModel, loading: projectsPending, projectError,
     reloadProjects: () => { setLoading(true); setReload((value) => value + 1); },
+    changeTitle(id: number, sidebar: RouterHistory["sidebar"]) {
+      setCache(prev => {
+        const record = prev.entries[id];
+        return prev.epoch !== epoch || !record ? prev :
+          { ...prev, entries: { ...prev.entries, [id]: { ...record, sidebar } } };
+      });
+    },
     history: runs.flatMap((run) => {
       const entry = entries[run.id];
-      if (!entry) return [];
-      return [{ ...entry, run, title: taskTitle(entry.message, "任务 #" + run.id) }];
+      if (!entry || entry.sidebar?.hidden) return [];
+      return [{ ...entry, run, title: entry.sidebar?.title ?? taskTitle(entry.message, "任务 #" + run.id) }];
     }),
     cursor, paging, historyError, loadOlder,
     retryHistory: () => { setHistoryError(""); setRetry((value) => value + 1); },
@@ -112,7 +122,9 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
 
 export type RouterWorkspace = ReturnType<typeof useRouterWorkspace>;
 
-export function ProjectSidebar({ work, active, targetProject, select, open, add, remove, simple }: {
+export function ProjectSidebar({ work, active, targetProject, select, open, add, remove, simple,
+  list, conversation, openConversation, leave, csrf }: {
+  list: ReturnType<typeof useConversations>; conversation: string | null; openConversation(id: string): void; leave(): void; csrf: string;
   simple: boolean;
   work: RouterWorkspace; active: number | null; targetProject: string; select(project: RouterProject): void; open(id: number): void;
   add(): void; remove(project: RouterProject): void;
@@ -120,8 +132,35 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
   const [search, setSearch] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<string | null>(null);
+  const [action, setAction] = useState<Action | null>(null);
+  const [more, setMore] = useState(false);
   const filter = search?.trim().toLowerCase() ?? "";
-  const matching = work.history.filter(({ title, run }) => title.toLowerCase().includes(filter) ||
+  function edit(title: string, deleting: boolean, current: boolean, target: { chat: string } | { run: number; dispatch: string }) {
+    const chat = "chat" in target;
+    const label = chat ? "会话" : "任务记录";
+    setAction({
+      title: deleting ? "删除" + label + "？" : "重命名" + label,
+      description: deleting ? "将从历史列表删除「" + title + "」。" +
+        (chat ? "会话订阅和未提交的操作将撤销。" : "") + "已派发的任务不会停止，项目文件与执行记录会保留。" : "设置侧栏中显示的名称。",
+      fields: deleting ? undefined : [{ label: "名称", name: "title", value: title, max: 100, required: true }],
+      confirm: deleting ? "删除" : "保存", danger: deleting,
+      async run(values) {
+        const body = deleting ? { remove: true as const } : { title: values.title };
+        if ("chat" in target) await list.update(target.chat, body);
+        else {
+          const sidebar = await api<RouterHistory["sidebar"]>("/router/conversations/sidebar/" + target.dispatch, { csrf, body });
+          work.changeTitle(target.run, sidebar);
+        }
+        if (deleting && current) leave();
+        return "";
+      },
+    });
+  }
+  function query(value: string | null) {
+    setSearch(value); list.setSearch(value ?? "");
+    if (value === null) list.setArchived(false);
+  }
+  const matching = list.archived ? [] : work.history.filter(({ title, run }) => title.toLowerCase().includes(filter) ||
     String(run.id).includes(filter.replace(/^run\s*#?\s*|^#/, "")));
   const activeScopes = new Set(work.projects.flatMap((project) => project.scope ? [project.id + ":" + project.scope] : []));
   const grouped = new Map<string, typeof matching>();
@@ -131,56 +170,78 @@ export function ProjectSidebar({ work, active, targetProject, select, open, add,
     if (entries) entries.push(entry);
     else grouped.set(key, [entry]);
   }
+  const chats = list.items;
+  const scopeOf = (item: typeof chats[number]) => item.projectId + ":" + item.projectScope;
+  const recent = chats.filter(item => !activeScopes.has(scopeOf(item)));
+  const chatLink = (item: typeof chats[number]) => <div className="history-row" key={item.id}>
+    <button className="rail-command" type="button" title={item.title} aria-current={conversation === item.id ? "page" : undefined}
+      onClick={() => openConversation(item.id)}><span>{item.title}</span></button>
+    <HistoryActions title={item.title} choose={remove => edit(item.title, remove, conversation === item.id, { chat: item.id })} />
+  </div>;
   const archived = new Map([...grouped].filter(([key]) => !activeScopes.has(key)));
   const taskLink = ({ run, title }: typeof matching[number]) => {
     const [label, tone] = runLabels[runStatus(run)] ?? runLabels.unknown;
     const stageLabel = "初始轮次 · " + label;
-    return <a key={run.id} className="project-task" href={"#router/" + run.id} title={simple ? title : title + " · Run #" + run.id + " · " + stageLabel}
+    const dispatch = run.events[0]?.subject?.slice(5);
+    return <div key={run.id} className="history-row"><a className="project-task" href={"#router/" + run.id} title={simple ? title : title + " · Run #" + run.id + " · " + stageLabel}
       aria-current={active === run.id ? "page" : undefined} onClick={(event) => { event.preventDefault(); open(run.id); }}>
       <span className={"task-dot task-dot-" + (tone === "green" ? "neutral" : tone)} aria-hidden={simple || undefined} aria-label={simple ? undefined : stageLabel} /><span>{title}</span>
-    </a>;
+    </a>
+      {dispatch && <HistoryActions title={title} choose={remove => edit(title, remove, active === run.id, { run: run.id, dispatch })} />}
+    </div>;
   };
   return <>
-    <button className="rail-command" type="button" aria-expanded={search !== null} onClick={() => setSearch(search === null ? "" : null)}>
-      <Search size={16} /><span>搜索任务</span>
+    <button className="rail-command" type="button" aria-expanded={search !== null} onClick={() => query(search === null ? "" : null)}>
+      <Search size={16} /><span>搜索任务和会话</span>
     </button>
     {search !== null && <div className="rail-search"><input aria-label="搜索已加载任务" autoFocus value={search}
-      placeholder={simple ? "搜索任务标题" : "标题或 Run ID"} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => {
-        if (event.key === "Escape") setSearch(null);
-      }} /></div>}
+      placeholder="会话、任务或 Run ID" onChange={(event) => query(event.target.value)} onKeyDown={(event) => {
+        if (event.key === "Escape") query(null);
+      }} /><label><input type="checkbox" checked={list.archived} onChange={e => list.setArchived(e.target.checked)} /> 仅看已归档会话</label></div>}
+    {action && <Confirm action={action} close={() => setAction(null)} complete={() => setAction(null)} disabled={false} />}
+    {!!recent.length && <section className="rail-recent" aria-label="最近">
+      <div className="rail-section-label">最近</div>
+      {(more || filter ? recent : recent.slice(0, 8)).map(chatLink)}
+      {!filter && recent.length > 8 && <button className="rail-older" onClick={() => setMore(!more)}>{more ? "收起" : "展开显示"}</button>}
+    </section>}
     <div className="rail-projects">
       <div className="rail-section-label">项目</div>
       <div className="project-scroll">
         {work.projects.map((project) => {
           const children = project.scope ? grouped.get(project.id + ":" + project.scope) ?? [] : [];
-          if (filter && !children.length) return null;
-          const expanded = !!filter || !(collapsed[project.id] ?? project.id !== targetProject);
-          const Icon = expanded ? ChevronDown : ChevronRight;
+          const sessions = chats.filter(item => scopeOf(item) === project.id + ":" + project.scope);
+          if ((filter || list.archived) && !children.length && !sessions.length) return null;
+          const expanded = !!filter || list.archived || !(collapsed[project.id] ??
+            (project.id !== targetProject && !sessions.some(item => item.id === conversation)));
+          const Icon = expanded ? FolderOpen : Folder;
           return <div key={project.id} className="rail-project">
             <div className="project-row" data-selected={targetProject === project.id}>
               <button type="button" className="project-toggle" aria-label={(expanded ? "折叠 " : "展开 ") + project.name}
-                aria-expanded={expanded} onClick={() => setCollapsed((previous) => ({ ...previous, [project.id]: expanded }))}><Icon size={14} /></button>
+                aria-expanded={expanded} onClick={() => setCollapsed((previous) => ({ ...previous, [project.id]: expanded }))}><Icon size={17} /></button>
               <button type="button" className="project-name" title={project.name} aria-pressed={targetProject === project.id}
-                onClick={() => { select(project); setMenu(null); setCollapsed((previous) => ({ ...previous, [project.id]: false })); }}><Folder size={16} /><span>{project.name}</span></button>
+                onClick={() => { select(project); setMenu(null); setCollapsed((previous) => ({ ...previous, [project.id]: false })); }}><span>{project.name}</span></button>
               {project.directory && <button type="button" className="project-menu-button" aria-label={"管理项目 " + project.name} aria-expanded={menu === project.id}
                 onClick={() => setMenu(menu === project.id ? null : project.id)}>···</button>}
             </div>
             {menu === project.id && <div className="project-menu">
               <button type="button" onClick={() => { setMenu(null); remove(project); }}>移除项目</button>
             </div>}
-            {expanded && (children.length ? children.map(taskLink) : <p className="rail-empty">暂无已加载任务</p>)}
+            {expanded && [...sessions.map(item => ({ at: item.updated, row: chatLink(item) })),
+              ...children.map(item => ({ at: Date.parse(item.run.createdAt), row: taskLink(item) }))]
+              .sort((a, b) => b.at - a.at).map(item => item.row)}
           </div>;
         })}
         {!!archived.size && <details className="archived-projects" open={filter || [...archived.values()].flat().some(({ run }) => run.id === active) ? true : undefined}>
           <summary><History size={15} /> 历史项目</summary>
           {[...archived].map(([scope, children]) => <div key={scope}><p className="rail-empty" title={children[0].projectId}>{children[0].projectId}</p>{children.map(taskLink)}</div>)}
         </details>}
-        {filter && !matching.length && <p className="rail-empty">没有匹配的已加载任务</p>}
+        {(filter || list.archived) && !matching.length && !chats.length && <p className="rail-empty">没有匹配的记录</p>}
+        {list.before && <button type="button" className="rail-older" onClick={() => { setMore(true); void list.loadMore(); }}>更多会话</button>}
         {work.historyError && <div className="rail-empty">{work.historyError} <button type="button" onClick={work.retryHistory}>重试</button></div>}
         {!!work.cursor && <button type="button" className="rail-older" disabled={work.paging} onClick={() => void work.loadOlder()}>{work.paging ? "正在加载…" : "加载更早任务"}</button>}
       </div>
-      <button className="rail-command rail-add" type="button" onClick={add}><Plus size={16} /><span>添加项目</span></button>
     </div>
+    <button className="rail-command rail-add" type="button" onClick={add}><Plus size={16} /><span>添加项目</span></button>
   </>;
 }
 

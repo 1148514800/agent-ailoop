@@ -725,7 +725,22 @@ export function createRouterMemory(options: {
       if (body.policy === "smart") db().setPolicy(created.id, "smart");
       return publicSession(session(created.id));
     }
+    if (parts.length === 2 && parts[0] === "sidebar" && method === "POST") {
+      const dispatch = requestId(parts[1]);
+      requireFields(body, "title", "remove");
+      if (Object.keys(body).length !== 1) throw new RouterError(400, "请选择一项操作。");
+      if (body.remove === true) {
+        db().editSidebarTask(dispatch, null);
+        return { hidden: true };
+      }
+      if (typeof body.title !== "string" || !body.title.trim() || body.title.length > 100 || !body.title.isWellFormed())
+        throw new RouterError(400, "请输入 1 到 100 字的名称。");
+      const title = cleanMemory(body.title.trim(), await secrets());
+      db().editSidebarTask(dispatch, title);
+      return { title };
+    }
     const record = session(requestId(parts[0]));
+    if (db().removed(record.id)) throw new RouterError(404, "该会话已删除。");
     if (parts.length === 2 && parts[1] === "scope" && method === "POST") {
       requireFields(body, "projects", "execution");
       if (!db().global.scope(record.id) || record.archived !== null) throw new RouterError(409, "该会话不能修改全局范围。");
@@ -775,8 +790,12 @@ export function createRouterMemory(options: {
         before: entries.length > pageSize ? entries[pageSize - 1].sequence : null } satisfies RouterConversationPage;
     }
     if (parts.length === 1 && method === "POST") {
-      requireFields(body, "title", "archived", "policy");
+      requireFields(body, "title", "archived", "policy", "remove");
       if (Object.keys(body).length !== 1) throw new RouterError(400, "请一次修改一项会话设置。");
+      if (body.remove === true) {
+        db().archive(record.id, true, true);
+        return { removed: true };
+      }
       if (typeof body.title === "string" && body.archived === undefined && body.title.trim() && body.title.length <= 100 && body.title.isWellFormed()) {
         db().rename(record.id, cleanMemory(body.title.trim(), await secrets()));
       } else if (typeof body.archived === "boolean" && body.title === undefined) db().archive(record.id, body.archived);
@@ -871,6 +890,7 @@ export function createRouterMemory(options: {
       return database.proactive.master(false, database.proactive.settings().parallel, Date.now(),
         () => matchPauseEvidence(evidence, database.supervision())) ? "paused" : "changed";
     },
+    sidebarTask: (dispatch: string) => db().sidebarTask(dispatch),
     receiveEvent: events.receive,
     eventSettings: events.settings,
     start() {

@@ -1,3 +1,4 @@
+import { CircleHelp, Cable, SlidersHorizontal, Radio } from "lucide-react";
 import { usePolling } from "./live.ts";
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
@@ -18,38 +19,42 @@ type Setup = {
   addProject(agent?: string): void;
 };
 
-export function SimpleSettings({ work, connection, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
+export function SimpleSettings({ work, connection, live, act, theme, changeTheme, advanced, guide }: Omit<Setup, "addProject"> & {
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
   const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
   return <>
     <Heading title="设置" />
-    <div className="settings-grid simple-settings">
-      <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
-      <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} projects={work.projects} addProject={addProject} connected={!!live.online && !live.error} />
-      <Panel title="远程控制">
-        <div className="setup-copy">
-          <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
-          <p>飞书确认通知 {feishuApproval ? (feishuApproval.online ? "在线" : "离线") : live.state ? "未配置" : "状态待检查"}。</p>
-          {feishu?.error && <p role="alert">{feishu.error}</p>}
-          {feishu?.entry === "listening" && <p>{feishu.receive === "verified" ? "已收到授权私聊。" : "私聊接收待验证。"}</p>}
-          <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
-        </div>
-      </Panel>
-      <Panel title="常规">
-        <div className="setup-copy">
-          <div className="segmented" aria-label="主题">
-            <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
-            <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+    <div className="settings-grid simple-settings preferences">
+      <div className="preferences-stack">
+        <Panel icon={Cable} title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
+        <Panel icon={Radio} title="远程控制">
+          <div className="setup-copy">
+            <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
+            <p>飞书确认通知 {feishuApproval ? (feishuApproval.online ? "在线" : "离线") : live.state ? "未配置" : "状态待检查"}。</p>
+            {feishu?.error && <p role="alert">{feishu.error}</p>}
+            {feishu?.entry === "listening" && <p>{feishu.receive === "verified" ? "已收到授权私聊。" : "私聊接收待验证。"}</p>}
+            <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
           </div>
-          <Button onClick={advanced}>切换高级模式</Button>
-        </div>
-      </Panel>
-      <Panel title="帮助"><div className="setup-copy">
-        <TextLink to="#help">快速使用与常见问题</TextLink>
-        <Button onClick={guide}>打开首次使用引导</Button>
-      </div></Panel>
+        </Panel>
+        <Panel icon={SlidersHorizontal} title="常规">
+          <div className="setup-copy">
+            <div className="segmented" aria-label="主题">
+              <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
+              <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+            </div>
+            <Button onClick={advanced}>切换高级模式</Button>
+          </div>
+        </Panel>
+      </div>
+      <div className="preferences-stack">
+        <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} />
+        <Panel icon={CircleHelp} title="帮助"><div className="setup-copy">
+          <TextLink to="#help">快速使用与常见问题</TextLink>
+          <Button onClick={guide}>打开首次使用引导</Button>
+        </div></Panel>
+      </div>
     </div>
   </>;
 }
@@ -82,7 +87,7 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
         <p>执行助手负责读取文件、修改代码、运行程序和完成实际任务。</p>
         <p>打开控制台时会自动添加支持只读权限的本机助手。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
         <LocalAgents simple act={act} agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} onSaved={id => { setSavedAgent(id); setSelectedStep(2); }} />
-        <p>添加项目时选择助手即可使用默认执行设置。需要按任务选择模型时，可在高级模式编辑执行方案。</p>
+
       </>}
       {step === 2 && <>
         <p>选择一个本机工程目录，并指定负责该项目的助手。</p>

@@ -1,3 +1,4 @@
+import { Server } from "lucide-react";
 import { usePolling } from "./live.ts";
 import { useState } from "react";
 import { api, messageOf } from "./data.ts";
@@ -29,7 +30,7 @@ export function ServiceSettingsPanel({ csrf }: { csrf: string }) {
   const [error, setError] = useState("");
   const service = snapshot?.service;
   return <section className="panel" aria-label="后台运行">
-    <h2>后台运行</h2>
+    <h2><Server size={17} aria-hidden="true" />后台运行</h2>
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {snapshot && <p>{service ? "服务管理器在线" : "服务管理器未连接"} · 登录后自动启动{snapshot.login ? "已启用" : "未启用"}</p>}
     {service?.maintenance && <p>维护 · {maintenance[service.maintenance]}{service.work &&

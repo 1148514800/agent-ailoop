@@ -1,3 +1,4 @@
+import { GitBranch } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { RouterProject } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
@@ -45,7 +46,7 @@ export function EventSourceSettings({ csrf, projects }: { csrf: string; projects
   }
 
   return <section className="panel" aria-label="GitHub 事件来源">
-    <h2>GitHub 事件来源</h2>
+    <h2><GitBranch size={17} aria-hidden="true" />GitHub 事件来源</h2>
     <p>环境变量配置优先。自动订阅只适用于此仓库和所选项目，默认关闭。</p>
     {sources.map((source) => <div className="conversation-control-form" key={source.repo}>
       <strong>{source.repo}</strong>

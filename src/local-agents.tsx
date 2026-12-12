@@ -1,5 +1,6 @@
+import { Bot, CodeXml, Orbit, Terminal, Sparkles, ScanSearch } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type RouterProject, type AntigravityCatalog, type ExecutionConfig, type DshCatalogEntry } from "../shared/router.ts";
+import { CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type AntigravityCatalog, type ExecutionConfig, type DshCatalogEntry } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
 import type { Agent } from "../shared/types.ts";
 import type { Act } from "./runs.tsx";
@@ -55,9 +56,9 @@ function LocalDshModel({ catalog, busy, editing, providerId }: {
 
 const commands = { codex: "codex", claude: "claude", dsh: "dsh", antigravity: "agy" };
 
-export function LocalAgents({ act, simple = false, agents, projects, addProject, onSaved, connected, revision }: {
-  act: Act; simple?: boolean; agents?: Agent[]; projects?: RouterProject[]; connected?: boolean; revision?: string;
-  addProject?(id: string): void; onSaved?(id: string): void;
+export function LocalAgents({ act, simple = false, agents, onSaved, connected, revision }: {
+  act: Act; simple?: boolean; agents?: Agent[]; connected?: boolean; revision?: string;
+  onSaved?(id: string): void;
 }) {
   const needsApproval = useContext(AntigravityPending);
   const results = useRef<HTMLDivElement>(null);
@@ -83,16 +84,16 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
   }, [agentIds, revision, reload]);
   const candidates = result?.agents.filter((item) => item.adapter) ?? [];
   useEffect(() => {
-    if (selected) {
+    if (selected && !editing) {
       form.current?.scrollIntoView({ block: "nearest" });
-      if (!editing) form.current?.querySelector<HTMLInputElement>('input[name="name"]')?.select();
+      form.current?.querySelector<HTMLInputElement>('input[name="name"]')?.select();
     }
   }, [selected, editing]);
   useEffect(() => {
     if (result && !editing && !notice && !selected) results.current?.scrollIntoView({ block: "nearest" });
   }, [result, notice, editing, selected]);
   async function edit(config: Defaults) {
-    setLoadingId(config.agent); setBusy(true); setError(""); setNotice(""); setSelected(""); setResult(null);
+    setEditing(undefined); setLoadingId(config.agent); setBusy(true); setError(""); setNotice(""); setSelected(""); setResult(null);
     try {
       const options = await act<Options>("/router/agents/options", { id: config.agent, revision: config.revision });
       setResult(options); setEditing(config); setPermission(config.access ?? "read"); setSelected(config.use as LocalAgentKind);
@@ -115,68 +116,7 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
     catch (error) { setError(messageOf(error)); }
     finally { setBusy(false); }
   }
-  return <Panel className="agent-setup" title={simple ? "执行助手" : "本机 Agent"} extra={<Button busy={busy} onClick={() => void scan()}>{simple ? "扫描本机助手" : "扫描本机 Agent"}</Button>}>
-    {agents && <div className="agent-library">
-      <strong>{agents ? "已添加 " + agents.length + " 个助手" : "暂时无法读取助手列表"}</strong>
-      {!connected && <p role="status">服务未连接，在线状态待核对。</p>}
-      {agents?.map(agent => {
-        const config = defaults[agent.id];
-        const bound = projects?.filter(project => project.execution?.agent === agent.id ||
-          project.plans?.some(plan => plan.enabled && plan.execution.agent === agent.id) ||
-          Object.values(project.profiles ?? {}).some(profile => profile.agent === agent.id)).map(project => project.name);
-        return <div key={agent.id} className="saved-agent">
-          <div><strong>{agent.name}</strong><small>{agent.use} · {agent.worker}{config?.access && " · " + accessLabel[config.access]}</small>
-            {config && <small>模型 · {config.model ?? "工具默认"}　思考强度 · {config.effort ?? "工具默认"}</small>}
-            {config?.use === "dsh" && !config.model && <small>使用桌面版第三方 API 时，请点「编辑」选择供应商。</small>}
-            {bound && <small>{bound.length ? "负责项目 · " + bound.join("、") : "尚未关联项目"}</small>}
-            <small>{agent.totals.done ? "有完成记录" : "首次执行待验证"}</small>
-          </div>
-          <div><Badge dot tone={connected && agent.online ? "green" : "neutral"}>{!connected ? "待核对" : agent.online ? "服务在线" : "服务离线"}</Badge>
-            {config?.revision && <Button disabled={busy} aria-label={"编辑 " + agent.name} onClick={() => void edit(config)}>{loadingId === agent.id ? "读取模型中…" : "编辑"}</Button>}
-            {addProject && <Button aria-label={"为 " + agent.name + " 添加项目"} onClick={() => addProject(agent.id)}>添加项目</Button>}
-          </div>
-        </div>;
-      })}
-      {needsApproval && !agents.some(agent => agent.use === "antigravity" && defaults[agent.id]?.revision) &&
-        <div className="saved-agent"><div><strong>Google Antigravity</strong><small>已检测到，需要完全访问权限，尚未添加。</small></div>
-          <Button disabled={busy} onClick={() => void scan(true)}>配置权限</Button></div>}
-      <small>在线表示执行服务已连接。助手的登录状态需要通过实际任务验证。</small>
-    </div>}
-    <details key={String(!!agents?.length)} className="agent-steps" open={!agents?.length}>
-      <summary>如何添加并使用助手</summary>
-      <ol>
-        <li>安装助手的命令行工具，在终端打开并按提示登录。使用 Codex 时输入 <code>codex</code>，Antigravity 输入 <code>agy</code>。</li>
-        <li>打开控制台时自动添加支持只读的工具。点「编辑」调整权限和模型。需要完全访问的 Antigravity 请点「配置权限」并手动授权。</li>
-        <li>添加项目时选中已保存的助手和项目文件夹。新建会话，选择项目，切换到「智能执行」。</li>
-      </ol>
-      <small>建议先试「只读查看 README.md，告诉我标题」。可以在添加助手时选模型和思考强度。</small>
-    </details>
-    {notice && <Notice>{notice}</Notice>}
-    {busy && !selected && <p className="agent-feedback" role="status">正在检查本机工具，请稍候…</p>}
-    {result && <div className="router-form" ref={results}>
-      {!editing && <>
-      <strong>扫描结果</strong>
-      <small>找到 {candidates.length} 个可添加的工具。{!candidates.length && "请确认终端能运行下列命令，再重新扫描。"}</small>
-      <ul className="summary-list">{result.agents.map((item) => <li key={item.kind}>
-        <div><strong>{item.name}</strong>
-          {simple && <small>{item.registered.length ? "已添加 · " + item.registered.map(id => agents?.find(a => a.id === id)?.name ?? id).join("、") : item.program && "尚未添加此工具"}</small>}
-          <small>终端命令 <code>{commands[item.kind]}</code></small>
-          {!simple && item.program && <small className="local-agent-path">{item.program} · {item.version ?? "版本未知"}</small>}
-          {!simple && item.registered.length > 0 && <small>已注册 {item.registered.join("、")}</small>}
-          {item.reason && <small>{item.reason}</small>}
-          {item.authentication === "required" && <small>请在终端运行 agy，完成 Google 登录或配置官方认证。</small>}
-          {item.authentication === "unverified" && !item.executionVerified && <small>实际执行时确认 CLI 授权。</small>}
-          {!simple && item.capabilities.length > 0 && <small>已确认 CLI 选项 {item.capabilities.join("、")}</small>}
-          {item.program && <small>{item.executionVerified ? "已有成功执行记录" : "真实任务待验证"}</small>}
-        </div>
-        <Badge tone={item.adapter ? "green" : "neutral"}>
-          {!item.program ? "未发现" : item.adapter ? simple ? "已检测到" : "适配器检查通过" : "已安装，检查未通过"}
-        </Badge>
-        {item.adapter && <Button disabled={busy || !result.workers.length} onClick={() => { setSelected(item.kind); setPermission(item.kind === "antigravity" ? "" : "read"); setNotice(""); setError(""); }}>{item.registered.length ? "另加一个" : simple ? "添加助手" : "添加 Agent"}</Button>}
-      </li>)}</ul>
-      {!result.workers.length && <p className="muted">{simple ? "本机执行服务尚未配置。请先启动本机服务。" : "本机配置中没有已登记的 Worker。"}</p>}
-      </>}
-      {selected && <form ref={form} key={editing?.agent ?? selected} className="router-form" onSubmit={async (event) => {
+  const editor = result && selected && <form ref={form} key={editing?.agent ?? selected} className="router-form" onSubmit={async (event) => {
         event.preventDefault();
         const { route, initialRoute, ...body } = Object.fromEntries(new FormData(event.currentTarget));
         const provider = route && route !== "default" ? result.dshCatalog?.[Number(route)] : undefined;
@@ -194,10 +134,9 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
           refresh(value => value + 1);
           if (editing) {
             setNotice("已更新「" + editing.name + "」。");
-            results.current?.closest(".agent-setup")?.scrollIntoView({ block: "start" });
             setEditing(undefined); setResult(null); return;
           }
-          setNotice("已添加「" + body.name + "」。下一步，添加项目并选择这个助手。");
+          setNotice("已添加「" + body.name + "」。");
           results.current?.closest(".agent-setup")?.scrollIntoView({ block: "start" });
           onSaved?.(agentId);
           setResult(old => old && { ...old, agents: old.agents.map(item => item.kind === selected
@@ -206,7 +145,7 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
         finally { setBusy(false); }
       }}>
         <strong>{editing ? "编辑 " + editing.name : "添加 " + candidates.find(a => a.kind === selected)?.name}</strong>
-        {editing && <small>修改会应用到使用此助手的项目和待领取任务。正在执行的任务沿用原配置，旧会话可能需要重新开始。</small>}
+        {editing && <small>更改会应用到新任务和排队中的任务，旧会话可能需要重启。</small>}
         <div className="router-controls">
           {editing ? <>
             <input type="hidden" name="name" value={editing.name} />
@@ -235,16 +174,81 @@ export function LocalAgents({ act, simple = false, agents, projects, addProject,
                 {(selected === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"]).map(level => <option key={level}>{level}</option>)}
               </select></label>
             </>}
-          <small>项目使用默认配置时生效。单独指定的执行方案优先。可用强度取决于模型。</small>
+          <small>项目单独指定的执行方案优先。</small>
         </fieldset>
         {permission === "read" && <p>只读适合检查和解答问题。要修改工程文件，请选择「工作区可写」。</p>}
         {permission === "edit" && <p>允许修改工作区文件。请先用测试项目确认效果。</p>}
         {permission === "full" && <p role="alert">完全访问可能影响项目外的文件。请确认你信任此助手。</p>}
         {selected === "antigravity" && <p>此权限允许 agy 按自己的设置访问本机，范围可能超过当前项目。命令启用 agy 的终端沙盒选项，原生审批仍有效。只读和工作区限写暂未验证。</p>}
+        {error && <ErrorLine>{error}</ErrorLine>}
         <div className="router-actions"><Button onClick={() => { setSelected(""); if (editing) { setResult(null); setEditing(undefined); } }} disabled={busy}>取消</Button>
           <Button type="submit" variant="primary" busy={busy}>{editing ? "保存修改" : simple ? "保存助手" : "注册 Agent"}</Button></div>
-      </form>}
+      </form>;
+  return <Panel icon={Bot} className="agent-setup" title={simple ? "执行助手" : "本机 Agent"} extra={<Button icon={ScanSearch} disabled={busy} onClick={() => void scan()}>{simple ? "扫描本机助手" : "扫描本机 Agent"}</Button>}>
+    {agents && <div className="agent-library">
+      <span className="sr-only">已添加 {agents.length} 个助手</span>
+      {!connected && <p role="status">服务未连接，在线状态待核对。</p>}
+      {agents.map(agent => {
+        const config = defaults[agent.id];
+        const expanded = editing?.agent === agent.id;
+        const Icon = agent.use === "codex" ? CodeXml : agent.use === "dsh" ? Terminal : agent.use === "antigravity" ? Orbit : Sparkles;
+        const subtitle = [agent.use, config?.model ?? "默认模型", config?.effort].filter(Boolean).join(" · ");
+        return <div key={agent.id} className="saved-agent" data-expanded={expanded}>
+          <div className="assistant-row">
+            <span className="assistant-avatar" data-kind={agent.use}><Icon size={18} /></span>
+            <div className="assistant-label"><strong>{agent.name}</strong><small title={subtitle}>{subtitle}</small></div>
+            {config?.access && <span className="assistant-permission">{accessLabel[config.access]}</span>}
+            <span className="assistant-online" data-online={!!connected && agent.online}
+              title={connected && agent.online ? "执行服务在线，登录状态以实际任务为准" : "执行服务未连接"}>
+              {!connected ? "待核对" : agent.online ? "在线" : "离线"}
+            </span>
+            {config?.revision && <Button disabled={busy} aria-expanded={expanded} aria-label={(expanded ? "收起 " : "编辑 ") + agent.name}
+              onClick={() => {
+                if (!expanded) return void edit(config);
+                setEditing(undefined); setSelected(""); setResult(null); setError("");
+              }}>{loadingId === agent.id ? "读取中…" : expanded ? "收起" : "编辑"}</Button>}
+          </div>
+          {expanded && editor}
+        </div>;
+      })}
+      {needsApproval && !agents.some(agent => agent.use === "antigravity" && defaults[agent.id]?.revision) &&
+        <div className="assistant-row"><div className="assistant-label"><strong>Google Antigravity</strong><small>已检测到，需要完全访问权限，尚未添加。</small></div>
+          <Button disabled={busy} onClick={() => void scan(true)}>配置权限</Button></div>}
     </div>}
-    {error && <ErrorLine>{error}</ErrorLine>}
+    <details key={String(!!agents?.length)} className="agent-steps" open={!agents?.length}>
+      <summary>如何添加并使用助手</summary>
+      <ol>
+        <li>安装助手的命令行工具，在终端打开并按提示登录。使用 Codex 时输入 <code>codex</code>，Antigravity 输入 <code>agy</code>。</li>
+        <li>打开控制台时自动添加支持只读的工具。点「编辑」调整权限和模型。需要完全访问的 Antigravity 请点「配置权限」并手动授权。</li>
+        <li>添加项目时选中已保存的助手和项目文件夹。新建会话，选择项目，切换到「智能执行」。</li>
+      </ol>
+      <small>建议先试「只读查看 README.md，告诉我标题」。可以在添加助手时选模型和思考强度。</small>
+    </details>
+    {notice && <Notice>{notice}</Notice>}
+    {busy && !loadingId && !selected && <p className="agent-feedback" role="status">正在检查本机工具，请稍候…</p>}
+    {result && !editing && <div className="router-form" ref={results}>
+      <strong>扫描结果</strong>
+      <small>找到 {candidates.length} 个可添加的工具。{!candidates.length && "请确认终端能运行下列命令，再重新扫描。"}</small>
+      <ul className="summary-list">{result.agents.map((item) => <li key={item.kind}>
+        <div><strong>{item.name}</strong>
+          {simple && <small>{item.registered.length ? "已添加 · " + item.registered.map(id => agents?.find(a => a.id === id)?.name ?? id).join("、") : item.program && "尚未添加此工具"}</small>}
+          <small>终端命令 <code>{commands[item.kind]}</code></small>
+          {!simple && item.program && <small className="local-agent-path">{item.program} · {item.version ?? "版本未知"}</small>}
+          {!simple && item.registered.length > 0 && <small>已注册 {item.registered.join("、")}</small>}
+          {item.reason && <small>{item.reason}</small>}
+          {item.authentication === "required" && <small>请在终端运行 agy，完成 Google 登录或配置官方认证。</small>}
+          {item.authentication === "unverified" && !item.executionVerified && <small>实际执行时确认 CLI 授权。</small>}
+          {!simple && item.capabilities.length > 0 && <small>已确认 CLI 选项 {item.capabilities.join("、")}</small>}
+          {item.program && <small>{item.executionVerified ? "已有成功执行记录" : "真实任务待验证"}</small>}
+        </div>
+        <Badge tone={item.adapter ? "green" : "neutral"}>
+          {!item.program ? "未发现" : item.adapter ? simple ? "已检测到" : "适配器检查通过" : "已安装，检查未通过"}
+        </Badge>
+        {item.adapter && <Button disabled={busy || !result.workers.length} onClick={() => { setSelected(item.kind); setPermission(item.kind === "antigravity" ? "" : "read"); setNotice(""); setError(""); }}>{item.registered.length ? "另加一个" : simple ? "添加助手" : "添加 Agent"}</Button>}
+      </li>)}</ul>
+      {!result.workers.length && <p className="muted">{simple ? "本机执行服务尚未配置。请先启动本机服务。" : "本机配置中没有已登记的 Worker。"}</p>}
+      {editor}
+    </div>}
+    {error && !editor && <ErrorLine>{error}</ErrorLine>}
   </Panel>;
 }

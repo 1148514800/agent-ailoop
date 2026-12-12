@@ -42,11 +42,13 @@ export function useConversations(csrf: string, enabled: boolean) {
   const [search, setSearch] = useState("");
   const [archived, setArchived] = useState(false);
   const [before, setBefore] = useState<string | null>(null);
+  const generation = useRef(0);
   const list = useCallback(async (cursor: string | null, signal?: AbortSignal) => {
+    const request = ++generation.current;
     const query = new URLSearchParams({ search, archived: archived ? "1" : "0" });
     if (cursor) query.set("before", cursor);
     const result = await api<SessionList>(path + "?" + query, { csrf, signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || request !== generation.current) return;
     setItems((old) => {
       if (!cursor) return result.items;
       const seen = new Set(old.map(item => item.id));
@@ -61,32 +63,13 @@ export function useConversations(csrf: string, enabled: boolean) {
     return () => { stop.abort(); clearTimeout(timer); };
   }, [enabled, list, search]);
   return { items, search, setSearch, archived, setArchived, before,
+    async update(id: string, body: { title: string } | { remove: true }) {
+      const result = await api<RouterConversation>(path + "/" + id, { csrf, body });
+      generation.current++;
+      setItems(old => "remove" in body ? old.filter(item => item.id !== id) :
+        old.map(item => item.id === id ? { ...item, title: result.title } : item));
+    },
     loadMore: () => list(before).catch(() => {}), refresh: () => list(null).catch(() => {}) };
-}
-
-export function ConversationSidebar({ list, active, projects, open }: {
-  list: ReturnType<typeof useConversations>; active: string | null; projects: RouterProject[]; open(id: string): void;
-}) {
-  const groups = new Map<string, RouterConversation[]>();
-  const names = new Map(projects.map((p) => [p.id + ":" + p.scope, p.name]));
-  for (const item of list.items) {
-    const label = item.projectId ? names.get(item.projectId + ":" + item.projectScope) ??
-      item.projectId + "（原项目）" : "普通聊天";
-    const entries = groups.get(label);
-    if (entries) entries.push(item);
-    else groups.set(label, [item]);
-  }
-  return <section className="conversation-rail" aria-label="历史会话">
-    <div className="rail-section-label">历史会话</div>
-    <input type="search" aria-label="搜索会话" placeholder="搜索会话" value={list.search} onChange={(event) => list.setSearch(event.target.value)} />
-    <label><input type="checkbox" checked={list.archived} onChange={(event) => list.setArchived(event.target.checked)} /> 已归档</label>
-    {[...groups].map(([title, entries]) => <div key={title} className="conversation-group">
-      <small>{title}</small>
-      {entries.map((item) => <button key={item.id} type="button" className="rail-command" aria-current={active === item.id ? "page" : undefined}
-        title={item.title} onClick={() => open(item.id)}>{item.title}</button>)}
-    </div>)}
-    {list.before && <button type="button" onClick={list.loadMore}>更多会话</button>}
-  </section>;
 }
 
 const actionTitle: Record<TaskActionKind, string> = {
@@ -224,10 +207,10 @@ function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): T
   return actions;
 }
 
-export function ConversationPanel({ csrf, id, task, projects, selected, revision, open, changed }: {
+export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, selected, revision, open, changed }: {
   task?: string | null;
   csrf: string; id: string | null; projects: RouterProject[]; selected: string; revision: number;
-  open(id: string): void; changed(): void;
+  sidebarTitle?: string; open(id: string): void; changed(): void;
 }) {
   const [page, setPage] = useState<RouterConversationPage | null>(null);
   const [target, setTarget] = useState(projects.some(({ id, scope, error }) => id === selected && scope && !error) ? selected : "");
@@ -344,11 +327,11 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
   return <section className={"conversation-panel " + (id || draft ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
     {(id || !draft) && <header>
       {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
-      <h1>{conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
+      <h1>{sidebarTitle ?? conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
       {!id && <p className="muted">直接聊天，或选择项目后交给助手执行。</p>}
       {conversation ? <>
         <span>{currentProject?.name ?? (conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
-        {title === null ? <button type="button" onClick={() => setTitle(conversation.title)}>重命名</button> :
+        {title === null ? <button type="button" onClick={() => setTitle(sidebarTitle ?? conversation.title)}>重命名</button> :
           <form onSubmit={(event) => { event.preventDefault(); edit({ title }); }}>
             <input aria-label="会话名称" maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} />
             <button disabled={busy || !title.trim()}>保存名称</button>

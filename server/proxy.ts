@@ -415,6 +415,8 @@ export function createConsole(options: {
         if (target.stream) throw new Error("Invalid stream response");
         if (target.historyRun) {
           const history = routerHistory(target.historyRun, value as Fact[]);
+          const dispatch = history?.run.events[0]?.subject?.slice(5);
+          if (history && dispatch && !target.chain) history.sidebar = options.routerMemory?.sidebarTask(dispatch);
           if (!history || !target.chain) return await reply(200, history, hub);
           const chain = await routerChain(history, value as Fact[], async (id) => {
             try {

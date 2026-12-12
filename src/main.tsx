@@ -10,7 +10,7 @@ import { Activity, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDas
 import type { Pause } from "../shared/types.ts";
 import { Approvals } from "./approvals.tsx";
 import { Dashboard } from "./dashboard.tsx";
-import { ConversationPanel, ConversationSidebar, useConversations } from "./router-conversations.tsx";
+import { ConversationPanel, useConversations } from "./router-conversations.tsx";
 import { RouterPanel } from "./router.tsx";
 import type { SendRouterMessage } from "./router.tsx";
 import { ProjectDialogs, ProjectSidebar, useRouterWorkspace } from "./router-workspace.tsx";
@@ -180,7 +180,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const activeTask = pid === "router" ? detailId : null;
   const independent = !!detailId || route.query.get("independent") === "1";
   const conversationId = independent ? null : route.query.get("conversation");
-  const conversations = useConversations(csrf, pid === "router" && !independent);
+  const conversations = useConversations(csrf, true);
   const freshConversation = () => { setConversationReset((value) => value + 1); navigate("#router"); };
   const openConversation = (id: string, task?: string) => navigate("#router?conversation=" + encodeURIComponent(id) +
     (task ? "&task=" + encodeURIComponent(task) : ""));
@@ -221,13 +221,12 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         <button type="button" className="rail-command" aria-current={proactive ? "page" : undefined} onClick={() => navigate("#router?global=proactive")}><Zap size={16} />主动工作</button>
         <a className="rail-command" href="#router?global=watchdog" aria-current={watchdog ? "page" : undefined} onClick={() => setMobileNav(false)}><ShieldCheck size={16} />系统监督</a>
         <a className="rail-command" href="#router?global=inbox" aria-current={inbox ? "page" : undefined} onClick={() => setMobileNav(false)}><Inbox size={16} />待处理事项</a>
-        <ProjectSidebar simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
+        <ProjectSidebar list={conversations} conversation={conversationId} openConversation={openConversation}
+        leave={() => navigate("#router")} csrf={csrf} simple={simple} work={work} active={activeTask} targetProject={targetProject} select={(project) => {
         if (routerPending) return;
         work.setProjectId(project.id);
         if (independent) freshTask(); else freshConversation();
       }} open={(id) => navigate("#router/" + id)} add={addProject} remove={(project) => { setMobileNav(false); setRemoving(project); }} />
-        {pid === "router" && !independent && <ConversationSidebar list={conversations} active={conversationId}
-          projects={work.projects} open={openConversation} />}
       </div>
       <nav aria-label="主导航" className="rail-management">
         {!simple && <div className="rail-section-label">管理</div>}
@@ -264,7 +263,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {pid === "router" && proactive && <ProactiveWork csrf={csrf} projects={work.projects} open={openConversation} />}
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
         {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
-        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
+        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel sidebarTitle={conversations.items.find(item => item.id === conversationId)?.title} key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} selected={work.projectId} revision={state?.seq ?? 0}
           open={id => { setStartedHere(id); openConversation(id); }} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>
@@ -275,7 +274,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
         {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
-          pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} addProject={addForAgent} theme={theme}
+          pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
             </Panel></div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
