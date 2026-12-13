@@ -1,4 +1,4 @@
-import { ExecutionPicker, tiers, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
+import { ExecutionPicker, automaticLabel, tiers, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
 import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -249,7 +249,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
   const ChoiceIcon = tier ? tier.icon : choice ? Bot : Sparkles;
   const modeLabel = tier ? tier.label : choice ? "自选" : "自动匹配";
   const selectionLabel = choice ? staleChoice ? "请重新选择执行组合" : selectedChoice ? executionLabel(selectedChoice.config) : ""
-    : currentProject?.execution ? "默认 " + executionLabel(currentProject.execution) : "";
+    : currentProject ? automaticLabel(currentProject) : "";
   const summary = modeLabel + " · " + selectionLabel;
 
   async function action(work: () => Promise<void>) {
@@ -392,6 +392,9 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
               {" · "}{new Date(at).toLocaleString()}
             </li>)}</ul>
         </details>}
+        {turn.autoTier && <small className="tier-decision"><Sparkles size={14} />
+          自动匹配 · {turn.autoTier === "fast" ? "简单任务" : "复杂任务"} · {tiers[turn.autoTier].label}
+        </small>}
         {turn.eventId !== null && <TaskCard turn={turn} project={currentProject?.name ?? conversation?.projectId ?? undefined} root={root} csrf={csrf} revision={revision + recheck}
           policy={conversation?.archived === null ? conversation.policy : "chat"}
           related={(ref) => { setChoice(undefined); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}

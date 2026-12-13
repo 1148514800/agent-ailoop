@@ -42,6 +42,14 @@ function tierChoice(choices: Choice[], tier: ModelProfile) {
   return { item, suggested: !!item };
 }
 
+export function automaticLabel(project: RouterProject) {
+  const choices = projectChoices(project);
+  const saved = MODEL_PROFILES.filter(tier => choices.some(item => item.plan?.shortcut === tier || item.id === tier));
+  if (saved.length === 2) return "简单任务用 Fast，复杂任务用 Strong";
+  if (saved.length === 1) return saved[0] === "fast" ? "简单任务用 Fast，复杂任务按项目方案匹配" : "简单任务按项目方案匹配，复杂任务用 Strong";
+  return "按项目方案匹配，保存档位后可自动切换";
+}
+
 type Editor = { kind: "plan"; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut?: ModelProfile } |
   { kind: "agent"; id: string } | { kind: "profile"; profile: ModelProfile };
 type Props = {
@@ -58,8 +66,8 @@ export function ExecutionPicker(props: Props) {
   if (editor?.kind === "profile") return <ModelProfileDialog project={project} act={act} initialProfile={editor.profile}
     saved={saved} close={back} />;
   if (editor?.kind === "plan") return <PlanDialog projects={[project]} act={act} changed={changed} close={back}
-    manual={{ ...editor, project, use: (id, executionRevision) => {
-      choose({ executionProfile: "plan:" + id, executionRevision, tier: editor.shortcut });
+    manual={{ ...editor, project, use: (id, executionRevision, auto) => {
+      choose(auto ? undefined : { executionProfile: "plan:" + id, executionRevision, tier: editor.shortcut });
       changed();
     } }} />;
   return <ChoiceList {...props} edit={edit} />;
@@ -85,7 +93,7 @@ function ChoiceList({ project, selected, choose, close, edit }: Props & { edit(e
       <Button className="icon-button" icon={X} aria-label="关闭" onClick={close} /></div>
     <p>{project.name} · 仅用于新任务，续办沿用原配置</p>
     <button type="button" className="execution-auto" aria-pressed={!selected} onClick={() => choose()}>
-      <i><Sparkles size={18} /></i><span>自动匹配<small>按任务类型和难度选择项目方案</small></span>
+      <i><Sparkles size={18} /></i><span>自动匹配<small>{automaticLabel(project)}</small></span>
       {!selected && <Check size={18} />}
     </button>
     <div className="execution-tiers">
@@ -100,7 +108,7 @@ function ChoiceList({ project, selected, choose, close, edit }: Props & { edit(e
             onClick={() => item ? pick(item, tier) : configure()}>
             <strong><Icon size={17} />{label}</strong>
             <small>{hint}</small>
-            {item ? <><b>{item.config.name}{suggested && <em>推荐</em>}{active && <Check size={15} />}</b>
+            {item ? <><b>{item.config.name}{suggested && <em>建议 · 未保存</em>}{active && <Check size={15} />}</b>
               <small>{parameters(item.config)}</small></> : <b><Plus size={15} />设置档位</b>}
           </button>
           {item && <Button className="edit-option" icon={Pencil} aria-label={"编辑 " + profileLabel[tier]} title={"编辑 " + label} onClick={configure} />}

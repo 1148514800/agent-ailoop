@@ -688,6 +688,25 @@ export function createRouter(options: {
     return hubFingerprint(hub)!;
   }
 
+  // Resolve only saved project tiers. UI suggestions never authorize an automatic dispatch.
+  async function memoryTier(projectId: string, requirements: NonNullable<ExecuteDecision["requirements"]>) {
+    const tier = requirements.complexity === "simple" ? "fast" as const : "strong" as const;
+    const rules = await loadRules();
+    const { entries } = await readPlans();
+    const configured = entries.find(({ plan }) => plan.enabled && plan.shortcut === tier &&
+      plan.projects.length === 1 && plan.projects[0] === projectId);
+    if (configured) {
+      const match = matchingPlans([configured], rules, projectId)[0];
+      if (!match || match.plan.proactiveOnly) throw new RouterError(409, "项目档位已失效，请重新设置后提交。");
+      const { plan, rule } = match;
+      if (!plan.tasks.includes(requirements.type) || !requirements.tools.every(tool => plan.capabilities.includes(tool))) return;
+      return { tier, profile: "plan:" + plan.id, revision: executionVersion(rule, rules) };
+    }
+    if (requirements.tools.length) return;
+    const rule = profileRule(rules, projectId, tier);
+    if (rule) return { tier, profile: tier, revision: executionVersion(rule, rules) };
+  }
+
   async function memoryProject(projectId: string, scope: string) {
     const rules = await loadRules();
     const rule = projectRule(rules, projectId);
@@ -845,7 +864,7 @@ export function createRouter(options: {
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, agentOptions, discoverAgents, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryTier, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, agentOptions, discoverAgents, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;

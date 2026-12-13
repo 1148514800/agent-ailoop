@@ -30,7 +30,7 @@ import { validProject } from "./router-rule-config.ts";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const exactTask = /^(查询|查看|补充|继续|停止)\s*(T[1-9]\d*|Run\s*#?\s*[1-9]\d*)(?:\s*[：:]\s*([\s\S]+))?$/i;
 const MAX = Number.MAX_SAFE_INTEGER;
-type Prepared = { execution: ExecuteDecision; executionProfile?: string; proposal?: string; policyRevision?: number; planProof?: string; configuration?: string };
+type Prepared = { autoTier?: RouterTurn["autoTier"]; execution: ExecuteDecision; executionProfile?: string; proposal?: string; policyRevision?: number; planProof?: string; configuration?: string };
 const requestId = (value: unknown) => {
   if (typeof value !== "string" || !UUID.test(value)) throw new RouterError(400, "请求编号无效。");
   return value;
@@ -105,7 +105,8 @@ export function createRouterMemory(options: {
     const relation = db().events.related(entry.requestId);
     const sources = db().global.sources(entry.requestId);
     const operations = db().global.operations(entry.requestId).map((op) => visibleOperation(db(), op));
-    return { ...publicTurn(entry), ...(action && { action: visibleAction(action) }), ...relation, ...db().messageProfile(entry.requestId), ...(operations.length && { operations }), ...(sources.length && { sources }) };
+    const tier = entry.decision && (JSON.parse(entry.decision) as Prepared)?.autoTier;
+    return { ...publicTurn(entry), ...(tier === "fast" || tier === "strong" ? { autoTier: tier } : {}), ...(action && { action: visibleAction(action) }), ...relation, ...db().messageProfile(entry.requestId), ...(operations.length && { operations }), ...(sources.length && { sources }) };
   };
   const answerTask = async (record: ReturnType<typeof session>, row: StoredTurn | undefined, signal: AbortSignal) => {
     const result = row && await task(record, row, signal, true);
@@ -339,8 +340,13 @@ export function createRouterMemory(options: {
             throw new RouterError(400, "任务描述包含可能的凭据，请改写为单条明确任务。");
           }
           const proposal = description && description !== content ? description : undefined;
-          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: selectedProfile,
-            ...(selection && { planProof: "manual:" + selection.revision }) };
+          // Freeze the resolved version across confirmation and retries without changing the user's "auto" request identity.
+          const automatic = selectedProfile === "auto" && execution.requirements
+            ? await options.router.memoryTier(record.projectId!, execution.requirements) : undefined;
+          const pinned = selection ?? automatic;
+          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: pinned?.profile ?? selectedProfile,
+            ...(automatic && { autoTier: automatic.tier }),
+            ...(pinned && { planProof: "manual:" + pinned.revision }) };
           if (proposal) answer = "请确认是否派发以下任务描述：\n\n" + proposal;
         }
         entry = database.decide(id, entry.lease, stored ? "ready" : "done", answer, stored && JSON.stringify(stored), identity);

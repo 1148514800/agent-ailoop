@@ -148,7 +148,7 @@ export function TaskFields({ requirements, change }: { requirements: TaskRequire
 }
 
 export function PlanDialog({ projects, act, close, changed, manual }: {
-  manual?: { project: RouterProject; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut?: ModelProfile; use(id: string, revision: string): void };
+  manual?: { project: RouterProject; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut?: ModelProfile; use(id: string, revision: string, automatic: boolean): void };
   projects: RouterProject[]; act: Act; close(): void; changed(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -213,7 +213,7 @@ export function PlanDialog({ projects, act, close, changed, manual }: {
       <Button icon={X} className="icon-button" aria-label="关闭" onClick={close} disabled={busy} /></div>
     {!data && !error && <p className="muted">正在读取方案…</p>}
     {data && <>
-      {manual ? <p className="muted">{manual.project.name} · {manual.plan && !manual.plan.manualOnly ?
+      {manual ? <p className="muted">{manual.project.name} · {manual.shortcut ? (manual.shortcut === "fast" ? "自动匹配时用于简单任务" : "自动匹配时用于复杂任务") : manual.plan && !manual.plan.manualOnly ?
         "更改也会用于此方案的自动匹配" : "仅手动选择时使用，不修改助手默认值"}</p> :
       <label className="field">选择方案<select value={editing} disabled={busy} onChange={(event) => {
         setEditing(event.target.value);
@@ -223,10 +223,11 @@ export function PlanDialog({ projects, act, close, changed, manual }: {
         setProbeRun("");
       }}>
         <option value="">新增方案</option>
-        {data.plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.manualOnly ? "（手动）" : ""}{plan.enabled ? "" : "（已禁用）"}</option>)}
+        {data.plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.shortcut ? (plan.shortcut === "fast" ? "（会话 Fast）" : "（会话 Strong）") : plan.manualOnly ? "（手动）" : ""}{plan.enabled ? "" : "（已禁用）"}</option>)}
       </select></label>}
       <form key={editing} onSubmit={(event) => {
         event.preventDefault();
+        const automatic = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "auto";
         const fields = new FormData(event.currentTarget);
         const apiKey = event.currentTarget.elements.namedItem("dsh-key") as HTMLInputElement | null;
         const [profile, id] = String(fields.get("dsh-existing") ?? "").split("/");
@@ -248,7 +249,7 @@ export function PlanDialog({ projects, act, close, changed, manual }: {
           if (apiKey) apiKey.value = "";
           if (manual) {
             if (!saved.executionRevision) throw new Error("请刷新页面核对已保存的组合。");
-            manual.use(saved.id, saved.executionRevision);
+            manual.use(saved.id, saved.executionRevision, automatic);
             return;
           }
           await reload();
@@ -277,7 +278,8 @@ export function PlanDialog({ projects, act, close, changed, manual }: {
         </div>}
         {manual ? <div className="dialog-actions">
           <Button type="button" onClick={close} disabled={busy}>取消</Button>
-          <Button type="submit" variant="primary" busy={busy} disabled={!agent || loading}>保存并使用</Button>
+          <Button type="submit" variant={manual.shortcut ? "default" : "primary"} busy={busy} disabled={!agent || loading}>保存并使用</Button>
+          {manual.shortcut && <Button type="submit" value="auto" variant="primary" busy={busy} disabled={!agent || loading}>保存并自动匹配</Button>}
         </div> : <>
         <fieldset className="router-modes" disabled={busy}><legend>适用任务类型</legend>
           {TASK_TYPES.map((type) => <label key={type}><input type="checkbox" name="tasks" value={type}

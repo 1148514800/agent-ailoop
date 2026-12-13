@@ -54,7 +54,8 @@ const model = createServer(async (req, res) => {
   ] } : input === "补进报告的目录说明" ? { action: "follow_up", task_ref: data.tasks[0].taskRef, instruction: "请在报告里附上项目目录结构。" }
     : input === "把那个停掉" ? { action: "clarify", answer: "请明确要停止哪个任务。" }
     : input === "查询任务报告" ? { action: "query_task", task_ref: data.tasks[0].taskRef }
-    : input.includes("发起") ? { action: "execute", needs_plan: false, answer: "", requirements: { type: "general", tools: [], complexity: "simple" },
+    : input.includes("发起") ? { action: "execute", needs_plan: false, answer: "", requirements: { type: "general", tools: [],
+      complexity: input === "发起依赖上文的任务" ? "complex" : "simple" },
       ...(input === "发起依赖上文的任务" && { task: "只读复核测试项目 README.md，并报告项目代号。" }) }
     : { action: "reply", needs_plan: false, answer: input === "记得代号吗？" && data.messages.some(({ content }) => content.includes("琥珀星"))
       ? "记得，代号是琥珀星。" : "已收到这条消息。" };
@@ -236,7 +237,8 @@ try {
     await page.keyboard.press("Escape");
   }
   const execution = await send("发起隔离工程只读检查", true);
-  assert.match(execution.draft.executionProfile, /^plan:/);
+  assert.equal(execution.draft.executionProfile, "plan:" + modifiedCombo.id);
+  assert.equal(execution.turn.autoTier, undefined);
   assert.ok(execution.turn.runId);
   const job = (await hub.claimRouter()).job;
   assert.equal(job.run, execution.turn.runId);
@@ -280,10 +282,21 @@ try {
     assert.equal((await request(execution.url, { requestId: randomUUID(), content: "并发消息", allowExecution: false })).status(), 409);
   } finally { release(); }
   assert.ok((await waiting).ok());
-  await send("发起第二个隔离任务", true);
+  await assistant.click();
+  await chooser.getByRole("button", { name: "编辑 Strong" }).click();
+  const strongEditor = page.getByRole("dialog", { name: "设置 Strong 深度" });
+  await strongEditor.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
+  await strongEditor.getByLabel("自定义模型 ID").fill("fixture-strong");
+  await strongEditor.getByRole("button", { name: "保存并自动匹配" }).click();
+  await assistant.filter({ hasText: /自动匹配.*简单任务用 Fast，复杂任务用 Strong/ }).waitFor();
+  const simpleTask = await send("发起第二个隔离任务", true);
+  assert.equal(simpleTask.turn.autoTier, "fast");
+  assert.equal(simpleTask.draft.executionProfile, undefined);
+  await panel.getByText("自动匹配 · 简单任务 · Fast 快速", { exact: true }).waitFor();
   const second = (await hub.claimRouter()).job;
   assert.ok(second && second.run !== job.run);
-  assert.equal(second.agent.id, "router", "手动组合不参与自动匹配");
+  assert.deepEqual([second.agent.id, second.agent.model, second.agent.effort], ["router-codex", "fixture-fast", "medium"]);
+  assert.equal((await (await request(simpleTask.url, simpleTask.draft)).json()).runId, second.run);
   const secondCard = panel.getByRole("region", { name: "Agent 任务" }).filter({ hasText: "Run #" + second.run });
   const pending = await send("补进报告的目录说明");
   assert.equal(pending.turn.action?.kind, "follow_up");
@@ -320,6 +333,7 @@ try {
   const follow = await nextContinuation();
   assert.equal(follow.continuation, "resume");
   assert.equal(follow.session, "browser-fixture-native");
+  assert.equal(follow.agent.model, "fixture-fast");
   assert.equal(follow.context.events[0].detail, "请在报告里附上项目目录结构。");
   await secondCard.getByText("执行中", { exact: true }).waitFor();
   await hub.finish(follow, { outcome: "done", summary: "已添加目录结构", session: follow.session });
@@ -406,11 +420,14 @@ try {
 
   const proposal = await send("发起依赖上文的任务", true);
   assert.equal(proposal.turn.status, "ready");
+  assert.equal(proposal.turn.autoTier, "strong");
+  await panel.getByText("自动匹配 · 复杂任务 · Strong 深度", { exact: true }).waitFor();
   assert.equal((await hub.claimRouter()).job, null);
   await panel.getByRole("button", { name: "确认并派发" }).click();
   await panel.getByText("确认并派发", { exact: true }).waitFor({ state: "hidden" });
   const confirmed = (await hub.claimRouter()).job;
   assert.ok(confirmed);
+  assert.deepEqual([confirmed.agent.id, confirmed.agent.model, confirmed.agent.effort], ["router-codex", "fixture-strong", "high"]);
   assert.equal(confirmed.context.events[0].detail, "只读复核测试项目 README.md，并报告项目代号。");
   await hub.finish(confirmed, { outcome: "done", summary: "确认后的任务完成" });
 
@@ -752,6 +769,25 @@ try {
   await panel.getByRole("button", { name: "确认并派发" }).click();
   await panel.getByText(/助手或执行参数已变更/).waitFor();
   assert.equal((await hub.claimRouter(true)).job, null);
+  // An automatic choice is pinned independently of the manual selection on the previous turn.
+  await startInProject();
+  await panel.getByLabel("执行策略").selectOption("smart");
+  const autoPending = await send("发起依赖上文的任务");
+  assert.equal(autoPending.turn.autoTier, "strong");
+  assert.equal(autoPending.turn.status, "ready");
+  const inventory = await (await page.request.get(base + "/api/router/projects")).json();
+  const savedStrong = inventory.projects.find(item => item.id === "game-box").plans.find(plan => plan.shortcut === "strong");
+  const updated = await request(base + "/api/router/plans", {
+    id: savedStrong.id, name: "修改 Strong", agentId: savedStrong.agentId, model: "changed-strong",
+    effort: "high", tasks: ["general"], complexity: "any", projects: ["game-box"], enabled: true, priority: 0,
+  });
+  assert.ok(updated.ok(), await updated.text());
+  await page.reload();
+  await panel.getByText("自动匹配 · 复杂任务 · Strong 深度", { exact: true }).waitFor();
+  await panel.getByRole("button", { name: "确认并派发" }).click();
+  await panel.getByText(/助手或执行参数已变更/).waitFor();
+  assert.equal((await hub.claimRouter(true)).job, null);
+  console.log("通过。项目会话按难度匹配 Fast / Strong，手动选择优先，待确认时配置变更会阻止派发。");
   await page.goto(original);
   const old = join(home, "game-box");
   await rename(old, old + "-old");

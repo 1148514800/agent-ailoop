@@ -647,6 +647,8 @@ dialog::backdrop { background: var(--overlay); }
 .execution-summary[data-stale=true] span { color: var(--amber); }
 .conversation-panel .dialog { border-radius: 20px; padding: 22px; }
 .conversation-panel .dialog h2 { font-size: 1.2rem; }
+.conversation-panel .tier-decision { display: inline-flex; gap: 6px; align-items: center; color: var(--violet); }
+.conversation-panel .dialog-actions { flex-wrap: wrap; }
 .conversation-panel .dialog .button-primary { color: var(--bg); background: var(--text); }
 .conversation-panel .dialog form > div:has(> .field) { display: grid; gap: 10px; }
 .conversation-panel .dialog.execution-picker { width: min(520px, calc(100vw - 24px)); }
