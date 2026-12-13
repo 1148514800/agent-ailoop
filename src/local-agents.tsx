@@ -148,7 +148,7 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
         finally { setBusy(false); }
       }}>
         <strong>{editing ? "编辑 " + editing.name : "添加 " + candidates.find(a => a.kind === selected)?.name}</strong>
-        {editing && <small>新任务使用新配置。排队中的项目任务可能暂停并需人工核对，已领取的任务保留原配置，原会话可能无法续办。</small>}
+        {editing && <small>新任务使用新配置。排队任务的执行配置变化时，Hub 会取消该轮并提示人工核对，已领取的任务保留原配置，原会话可能无法续办。</small>}
         <div className="router-controls">
           {editing ? <>
             <input type="hidden" name="name" value={editing.name} />

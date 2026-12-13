@@ -295,14 +295,25 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
       { operations: { id: string; status: string }[] };
     assert.equal(plan.operations.length, 3);
     assert.equal(counters.length, 0);
+    // Public fields are unchanged. A hidden permission change invalidates the old proposal before submit.
+    projectList.find(item => item.id === "beta")!.executionRevisions.default = "e".repeat(64);
     const coordination = path + "/coordinate/" + id;
     const confirmed = await call(coordination, { selected: plan.operations.map(({ id }) => id) }) as typeof plan;
     assert.deepEqual(confirmed.operations.map(({ status }) => status), ["accepted", "blocked", "unknown"]);
     await call(path + "/scope", { projects, execution: [] });
+    assert.deepEqual(counters, ["alpha", "gamma"]);
+    // After posting, a different revision cannot trigger resubmission or prevent receipt lookup.
+    projectList.find(item => item.id === "gamma")!.executionRevisions.default = "f".repeat(64);
     gammaReceipt = true;
     const reconciled = await call(coordination, {}) as typeof plan;
     assert.deepEqual(reconciled.operations.map(({ status }) => status), ["accepted", "blocked", "accepted"]);
-    assert.deepEqual(counters, projects);
+    assert.deepEqual(counters, ["alpha", "gamma"]);
+    await call(path + "/scope", { projects, execution: projects });
+    const next = randomUUID();
+    const fresh = await call(path + "/messages", { requestId: next, content: "再次分别读取三个项目的 README" }) as typeof plan;
+    const refused = await call(path + "/coordinate/" + next, { selected: [fresh.operations[1].id] }) as typeof plan;
+    assert.equal(refused.operations[1].status, "blocked");
+    assert.deepEqual(counters, ["alpha", "gamma", "beta"]);
   } finally { await memory.close(); }
 });
 
