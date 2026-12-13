@@ -365,3 +365,156 @@ test("global proposals bind hidden agent permissions, provider, worker and appro
     unavailableTiers: ["fast"], executionRevisions: { default: "a".repeat(64) } },
     { type: "coding", tools: [], complexity: "simple" }), /档位已失效/);
 });
+
+test("unified project policies sync existing and new unified sessions, pass descriptions, enforce directory identity and revoke on change", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ailoop-unified-policy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let alphaIdentity = "alpha-dir-v1";
+  const contexts: string[] = [];
+  const projectList = [
+    { id: "alpha", name: "游戏盒子", scope, rule: "ai-project-alpha", executionRevisions: { default: "a".repeat(64), "plan:11111111-1111-4111-8111-111111111111": "b".repeat(64) },
+      execution: { agent: "codex", name: "Codex", use: "codex", worker: "local", model: "default-m", effort: "low", tier: null },
+      plans: [{ id: "11111111-1111-4111-8111-111111111111", name: "Strong", agentId: "codex", model: "strong-m", effort: "high",
+        tasks: ["coding", "research", "operation", "general"], complexity: "any", projects: [], enabled: true, priority: 0, capabilities: [], globalTier: "strong",
+        execution: { agent: "codex", name: "Codex", use: "codex", worker: "local", model: "strong-m", effort: "high", tier: null } }] },
+    { id: "beta", name: "后端服务", scope, rule: "ai-project-beta", executionRevisions: { default: "c".repeat(64) },
+      execution: { agent: "codex", name: "Codex", use: "codex", worker: "local", model: "beta-m", effort: "low", tier: null } },
+  ];
+  const submitted: { projectId: string; profile?: string; expectedPlan?: string }[] = [];
+  const router = {
+    projects: async () => ({ projects: projectList }),
+    memoryProject: async (id: string) => id === "alpha" ? alphaIdentity : "beta-dir-v1",
+    memoryTarget: async () => proof,
+    memorySubmit: async (body: { projectId: string; executionProfile?: string }, _signal: AbortSignal, _decision: unknown,
+      _hub: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string) => {
+      await authorize();
+      posting();
+      submitted.push({ projectId: body.projectId, profile: body.executionProfile, expectedPlan });
+      return { action: "execute", eventId: submitted.length, run: { id: submitted.length } };
+    },
+  } as unknown as RouterHandler;
+  const memory = createRouterMemory({ home: dir, router,
+    config: async () => ({ endpoint: new URL("http://127.0.0.1:1"), key: "isolated-unified-key", model: "fixture" }),
+    loadHub: async () => { throw Error("offline"); }, modelKeys: async () => [],
+    globalModel: async (_cfg, message, context, offered, _tasks, _signal, visible) => {
+      contexts.push(context);
+      if (message === "你好") return { action: "reply", answer: "你好，有什么可以帮你？" };
+      if (message === "汇总所有项目进展") return { action: "query", scope: "all" };
+      if (message === "看看后端进度") {
+        assert.ok(visible?.includes("beta"));
+        return { action: "query", project_ref: "beta" };
+      }
+      if (message.includes("像素游戏")) {
+        return { action: "coordinate", operations: [{ kind: "execute", project_ref: "alpha", objective: "新增计分板",
+          needs_plan: false, requirements: { type: "coding", complexity: "simple", tools: [] } }] };
+      }
+      if (message.includes("接口超时")) {
+        return { action: "coordinate", operations: [{ kind: "execute", project_ref: "beta", objective: "排查接口超时",
+          needs_plan: true, requirements: { type: "coding", complexity: "complex", tools: [] } }] };
+      }
+      if (message.includes("跨项目越权")) {
+        return { action: "coordinate", operations: [{ kind: "execute", project_ref: offered[0] ?? "beta", objective: "越权尝试",
+          needs_plan: false, requirements: { type: "coding", complexity: "simple", tools: [] } }] };
+      }
+      return { action: "clarify", answer: "请说明目标项目。" };
+    },
+  });
+  const call = (method: "GET" | "POST", suffix: string, body: Record<string, unknown> = {}): Promise<unknown> =>
+    memory.route(method, new URL("http://localhost/api/router/conversations" + suffix), body, new AbortController().signal);
+  try {
+    // 1. Default unified session starts with visible projects, no execution grants, and auto-titles on first message.
+    const unified = await call("POST", "", { unified: true }) as { id: string; title: string; policy: string; global: { projects: string[]; execution: string[]; unified?: boolean } };
+    assert.equal(unified.title, "新会话");
+    assert.equal(unified.policy, "chat");
+    assert.equal(unified.global.unified, true);
+    assert.deepEqual(unified.global.projects, ["alpha", "beta"]);
+    assert.deepEqual(unified.global.execution, []);
+    const hello = await call("POST", "/" + unified.id + "/messages", { requestId: randomUUID(), content: "你好" }) as { answer: string };
+    assert.equal(hello.answer, "你好，有什么可以帮你？");
+    const page1 = await call("GET", "/" + unified.id) as { conversation: { title: string } };
+    assert.equal(page1.conversation.title, "你好");
+
+    // 2. Unified project policy save rejects secrets and immediately syncs existing + new unified sessions.
+    await assert.rejects(call("POST", "/project-policies", {
+      projectId: "alpha", visible: true, allowExecution: true, description: "含密钥 sk-1234567890abcdef",
+    }), /凭据/);
+    const updated = await call("POST", "/project-policies", { items: [
+      { projectId: "alpha", visible: true, allowExecution: true, description: "像素游戏与计分系统" },
+      { projectId: "beta", visible: true, allowExecution: true, description: "订单与接口服务" },
+    ] }) as { policies: { projectId: string; executionValid: boolean; description: string }[] };
+    assert.equal(updated.policies.find((p) => p.projectId === "alpha")?.executionValid, true);
+    const synced = await call("GET", "/" + unified.id) as { conversation: { policy: string; global: { execution: string[] } } };
+    assert.equal(synced.conversation.policy, "smart");
+    assert.deepEqual(synced.conversation.global.execution, ["alpha", "beta"]);
+
+    // 3. New unified session inherits unified grants without per-session authorization.
+    const secondSession = await call("POST", "", { unified: true }) as { policy: string; global: { execution: string[] } };
+    assert.equal(secondSession.policy, "smart");
+    assert.deepEqual(secondSession.global.execution, ["alpha", "beta"]);
+
+    // 4. Cross-project tasks in the SAME chat window + project description passed to model + manual tier override!
+    const alphaReq = randomUUID();
+    const alphaTurn = await call("POST", "/" + unified.id + "/messages", {
+      requestId: alphaReq, content: "帮像素游戏加个计分板", executionProfile: "strong",
+    }) as { operations: { id: string; project: string; plan: string }[] };
+    assert.match(contexts.at(-1)!, /像素游戏与计分系统/);
+    assert.equal(alphaTurn.operations[0].project, "alpha");
+    assert.match(alphaTurn.operations[0].plan, /Strong.*strong-m/);
+    const alphaConfirmed = await call("POST", "/" + unified.id + "/coordinate/" + alphaReq, {
+      selected: [alphaTurn.operations[0].id],
+    }) as { operations: { status: string }[] };
+    assert.equal(alphaConfirmed.operations[0].status, "accepted");
+    assert.equal(submitted[0].profile, "plan:11111111-1111-4111-8111-111111111111");
+    assert.equal(submitted[0].expectedPlan, "manual:" + "b".repeat(64));
+
+    // Second project task in the SAME window, with pinned manual targetProject!
+    const betaReq = randomUUID();
+    const betaTurn = await call("POST", "/" + unified.id + "/messages", {
+      requestId: betaReq, content: "排查接口超时问题", targetProject: "beta",
+      executionProfile: "default", executionRevision: "c".repeat(64),
+    }) as { operations: { id: string; project: string }[] };
+    assert.match(contexts.at(-1)!, /"pinnedProject":"beta"/);
+    assert.match(contexts.at(-1)!, /"operations":\[/);
+    assert.equal(betaTurn.operations[0].project, "beta");
+    const betaConfirmed = await call("POST", "/" + unified.id + "/coordinate/" + betaReq, {
+      selected: [betaTurn.operations[0].id],
+    }) as { operations: { status: string }[] };
+    assert.equal(betaConfirmed.operations[0].status, "accepted");
+    assert.equal(submitted[1].projectId, "beta");
+
+    // 5. Fast-path & model-based queries for all projects' progress.
+    const fastQuery = await call("POST", "/" + unified.id + "/messages", {
+      requestId: randomUUID(), content: "查询所有项目的任务进度",
+    }) as { answer: string };
+    assert.match(fastQuery.answer, /共 2 项 Task/);
+    const modelQueryAll = await call("POST", "/" + unified.id + "/messages", {
+      requestId: randomUUID(), content: "汇总所有项目进展",
+    }) as { answer: string };
+    assert.match(modelQueryAll.answer, /共 2 项 Task/);
+    const modelQueryBeta = await call("POST", "/" + unified.id + "/messages", {
+      requestId: randomUUID(), content: "看看后端进度",
+    }) as { answer: string };
+    assert.match(modelQueryBeta.answer, /共 1 项 Task/);
+
+    // 6. Revoking execution in unified policies cancels pending proposals immediately, and directory change invalidates grant.
+    const pendingReq = randomUUID();
+    const pendingTurn = await call("POST", "/" + unified.id + "/messages", {
+      requestId: pendingReq, content: "排查接口超时第二轮",
+    }) as { operations: { id: string; status: string }[] };
+    assert.equal(pendingTurn.operations[0].status, "proposed");
+    await call("POST", "/project-policies", { projectId: "beta", visible: true, allowExecution: false, description: "订单与接口服务" });
+    const afterRevoke = await call("GET", "/" + unified.id) as { conversation: { global: { execution: string[] } }; turns: { requestId: string; operations?: { status: string }[] }[] };
+    assert.deepEqual(afterRevoke.conversation.global.execution, ["alpha"]);
+    assert.equal(afterRevoke.turns.find((item) => item.requestId === pendingReq)?.operations?.[0].status, "cancelled");
+
+    // Directory replacement invalidates alpha execution automatically.
+    alphaIdentity = "alpha-dir-replaced";
+    const policiesAfterMove = await call("GET", "/project-policies") as { policies: { projectId: string; allowExecution: boolean; executionValid: boolean }[] };
+    const alphaPolicy = policiesAfterMove.policies.find((p) => p.projectId === "alpha")!;
+    assert.equal(alphaPolicy.allowExecution, true);
+    assert.equal(alphaPolicy.executionValid, false);
+    const syncedAfterMove = await call("GET", "/" + unified.id) as { conversation: { policy: string; global: { execution: string[] } } };
+    assert.equal(syncedAfterMove.conversation.policy, "chat");
+    assert.deepEqual(syncedAfterMove.conversation.global.execution, []);
+  } finally { await memory.close(); }
+});

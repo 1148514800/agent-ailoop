@@ -2,7 +2,15 @@ import type { TaskActionKind } from "./router-controls.ts";
 import type { TaskRequirements } from "./router.ts";
 import type { TaskStatus } from "./router-progress.ts";
 
-export type GlobalScope = { projects: string[]; execution: string[] };
+export type GlobalScope = { projects: string[]; execution: string[]; unified?: boolean };
+export type ProjectPolicy = {
+  projectId: string;
+  visible: boolean;
+  allowExecution: boolean;
+  executionValid: boolean;
+  description: string;
+  updated: number;
+};
 export type MemorySource = { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" };
 export type GlobalOperationInput =
   | { kind: "execute"; project_ref: string; objective: string; needs_plan: boolean; requirements: TaskRequirements }
@@ -10,7 +18,7 @@ export type GlobalOperationInput =
   | { kind: "cancel_task"; task_ref: string };
 export type GlobalOperation = {
   id: string; kind: Exclude<TaskActionKind, "restart_task"> | "execute"; project: string;
-  objective: string; plan: string; taskRef: string | null; conversation: string | null;
+  objective: string; plan: string; autoTier?: "fast" | "strong"; taskRef: string | null; conversation: string | null;
   status: string; reason: string;
 };
 

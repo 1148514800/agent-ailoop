@@ -17,6 +17,7 @@ export type RouterTurn = {
   operations?: GlobalOperation[];
   sources?: { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" }[];
   relatedRef?: string;
+  targetProject?: string;
   autoTier?: import("./router.ts").ModelProfile;
   executionProfile?: string;
   executionRevision?: string;

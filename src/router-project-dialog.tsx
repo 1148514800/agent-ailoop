@@ -46,11 +46,19 @@ export function RouterProjectDialog({ act, close, added, simple, preferredAgent,
     <form onSubmit={async (event) => {
       event.preventDefault();
       if (busy || !agents?.length) return;
-      const fields = Object.fromEntries(new FormData(event.currentTarget));
+      const form = new FormData(event.currentTarget);
+      const name = String(form.get("name") ?? "");
+      const dir = String(form.get("directory") ?? "");
+      const agentId = String(form.get("agentId") ?? "");
+      const description = String(form.get("description") ?? "").trim();
+      const allowExecution = form.get("allowExecution") === "on";
       setSaving(true);
       setError("");
       try {
-        const { projectId } = await act<{ projectId: string }>("/router/projects", fields);
+        const { projectId } = await act<{ projectId: string }>("/router/projects", { name, directory: dir, agentId });
+        if (description || allowExecution) {
+          await act("/router/conversations/project-policies", { projectId, visible: true, allowExecution, description }).catch(() => {});
+        }
         added(projectId);
       } catch (error) { setError(messageOf(error)); setSaving(false); }
     }}>
@@ -72,6 +80,12 @@ export function RouterProjectDialog({ act, close, added, simple, preferredAgent,
           {!agents?.length && <option value="">{agents ? "没有已注册 Agent" : "正在读取 Agent…"}</option>}
           {agents?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>
+      </label>
+      <label className="field">项目描述（可选）
+        <input name="description" maxLength={300} disabled={saving} placeholder="简述项目用途或关键词，帮助统筹 AI 自动匹配" />
+      </label>
+      <label className="option-check">
+        <input type="checkbox" name="allowExecution" disabled={saving} />允许全局统筹 AI 直接为此项目分配任务
       </label>
       {error && <ErrorLine>{error}</ErrorLine>}
       {simple && agents?.length === 0 && <div className="setup-copy"><p>请先添加执行助手，再保存项目。</p>

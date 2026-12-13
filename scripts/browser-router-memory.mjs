@@ -45,7 +45,18 @@ const model = createServer(async (req, res) => {
   const data = JSON.parse(messages[1].content.split("\n").slice(1).join("\n"));
   calls.push({ input, data });
   if (input === "等待模型") await hold;
-  const result = input === "上次那个 CI 验收任务怎么样" ? { action: "query",
+  const result = input === "你好" ? { action: "reply", answer: "你好！我是全局统筹 AI，有什么可以帮你？" }
+    : input === "帮像素风小游戏加一个计分板" ? (() => {
+      assert.ok(data.projects.some((p) => p.id === "game-box" && p.description?.includes("像素风小游戏") && p.execute));
+      return { action: "coordinate", operations: [{ kind: "execute", project_ref: "game-box", objective: "为像素风小游戏新增计分板功能",
+        needs_plan: false, requirements: { type: "coding", complexity: "simple", tools: [] } }] };
+    })()
+    : input === "帮核心服务检查测试入口" ? (() => {
+      assert.ok(data.projects.some((p) => p.id === "default" && p.description?.includes("核心服务") && p.execute));
+      return { action: "coordinate", operations: [{ kind: "execute", project_ref: "default", objective: "检查核心服务的测试入口",
+        needs_plan: false, requirements: { type: "coding", complexity: "simple", tools: [] } }] };
+    })()
+    : input === "上次那个 CI 验收任务怎么样" ? { action: "query",
     task_refs: [data.tasks.find(({ objective }) => objective.includes("等待 CI 的隔离任务")).ref] }
     : input.startsWith("协调 ") ? { action: "coordinate", operations: [
     { kind: "resume_task", task_ref: input.split(" ")[1], instruction: "在原会话继续只读核对。" },
@@ -57,8 +68,10 @@ const model = createServer(async (req, res) => {
     : input.includes("发起") ? { action: "execute", needs_plan: false, answer: "", requirements: { type: "general", tools: [],
       complexity: input === "发起依赖上文的任务" ? "complex" : "simple" },
       ...(input === "发起依赖上文的任务" && { task: "只读复核测试项目 README.md，并报告项目代号。" }) }
-    : { action: "reply", needs_plan: false, answer: input === "记得代号吗？" && data.messages.some(({ content }) => content.includes("琥珀星"))
-      ? "记得，代号是琥珀星。" : "已收到这条消息。" };
+    : messages[0].content.startsWith("你是全局任务统筹")
+      ? { action: "reply", answer: "已收到这条消息。" }
+      : { action: "reply", needs_plan: false, answer: input === "记得代号吗？" && data.messages?.some(({ content }) => content.includes("琥珀星"))
+        ? "记得，代号是琥珀星。" : "已收到这条消息。" };
   res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }));
 });
 
@@ -115,8 +128,83 @@ try {
     await panel.locator('article[data-request-id="' + response.request().postDataJSON().requestId + '"]').getByText(message, { exact: true }).waitFor();
     return { url: response.url(), draft: response.request().postDataJSON(), turn: await response.json() };
   };
+  // 1. Unified Global Coordinator default entry: chat, unified project auth, cross-project dispatch, progress query, and task control in ONE window.
+  await panel.getByLabel("统筹目标项目").locator("option[value=game-box]").waitFor({ state: "attached" });
+  assert.equal(await panel.getByLabel("统筹目标项目").inputValue(), "");
+  assert.equal(await page.getByRole("button", { name: "新建任务", exact: true }).count(), 0);
+  await send("你好");
+  await panel.getByText("你好！我是全局统筹 AI，有什么可以帮你？", { exact: true }).waitFor();
+  await panel.getByRole("button", { name: /开启项目执行授权|项目授权/ }).first().click();
+  const policyDialog = page.getByRole("dialog", { name: "全局项目授权" });
+  const gamePolicyCard = policyDialog.locator(".policy-card").filter({ hasText: "game-box" });
+  const defaultPolicyCard = policyDialog.locator(".policy-card").filter({ hasText: "default" });
+  await gamePolicyCard.getByRole("checkbox", { name: "允许统筹执行" }).check();
+  await gamePolicyCard.getByLabel(/项目描述/).fill("像素风小游戏项目，负责玩法与计分");
+  await defaultPolicyCard.getByRole("checkbox", { name: "允许统筹执行" }).check();
+  await defaultPolicyCard.getByLabel(/项目描述/).fill("核心服务项目，负责路由与测试");
+  await policyDialog.getByRole("button", { name: "保存项目授权" }).click();
+  await policyDialog.getByText(/已即时生效/).waitFor();
+  await policyDialog.getByRole("button", { name: "关闭" }).click();
+  await panel.getByRole("button", { name: /项目授权（2\/2）/ }).waitFor();
+  await send("帮像素风小游戏加一个计分板");
+  const confirmGame = page.waitForResponse((r) => r.url().includes("/coordinate/") && r.request().method() === "POST");
+  await panel.getByRole("button", { name: "确认派发" }).click();
+  assert.ok((await confirmGame).ok());
+  const unifiedGameJob = (await hub.claimRouter()).job;
+  assert.ok(unifiedGameJob);
+  assert.equal(unifiedGameJob.rule.name, "ai-project-game-box");
+  await hub.finish(unifiedGameJob, { outcome: "done", summary: "像素小游戏计分板已完成。", session: "unified-game-native" });
+  await panel.getByText("像素小游戏计分板已完成。", { exact: true }).waitFor();
+  await send("帮核心服务检查测试入口");
+  const confirmDefault = page.waitForResponse((r) => r.url().includes("/coordinate/") && r.request().method() === "POST");
+  await panel.getByRole("button", { name: "确认派发" }).click();
+  assert.ok((await confirmDefault).ok());
+  const unifiedDefaultJob = (await hub.claimRouter()).job;
+  assert.ok(unifiedDefaultJob);
+  assert.equal(unifiedDefaultJob.rule.name, "ai-router");
+  await hub.finish(unifiedDefaultJob, { outcome: "done", summary: "核心服务测试入口已核对。", session: "unified-default-native" });
+  await panel.getByText("核心服务测试入口已核对。", { exact: true }).waitFor();
+  const callsBeforeUnifiedQuery = calls.length;
+  await send("查询所有项目的任务进度");
+  await panel.getByText(/共 2 项 Task/).waitFor();
+  assert.equal(calls.length, callsBeforeUnifiedQuery);
+  const inlineGameCard = panel.getByRole("region", { name: "Agent 任务" }).first();
+  await inlineGameCard.getByRole("button", { name: "补充要求", exact: true }).click();
+  await inlineGameCard.getByRole("textbox", { name: "补充要求" }).fill("顺便补充计分板单测。");
+  await inlineGameCard.getByRole("button", { name: "提交", exact: true }).click();
+  let unifiedFollow;
+  for (let i = 0; i < 40 && !unifiedFollow; i++) {
+    unifiedFollow = (await hub.claimRouter(true)).job;
+    if (!unifiedFollow) await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.ok(unifiedFollow);
+  assert.equal(unifiedFollow.session, "unified-game-native");
+  assert.equal(unifiedFollow.context.events[0].detail, "顺便补充计分板单测。");
+  await hub.finish(unifiedFollow, { outcome: "done", summary: "计分板单测已补充。", session: unifiedFollow.session });
+  await inlineGameCard.getByText("计分板单测已补充。", { exact: true }).waitFor();
+  // Verify manual project/assistant selector and stopping an active task in the same default chat window.
+  await panel.getByLabel("统筹目标项目").selectOption("game-box");
+  await panel.getByRole("button", { name: /^选择执行助手/ }).waitFor();
+  await panel.getByLabel("统筹目标项目").selectOption("");
+  await inlineGameCard.getByRole("button", { name: "继续任务", exact: true }).click();
+  await inlineGameCard.getByRole("textbox", { name: "继续任务" }).fill("继续核对计分板边界条件。");
+  await inlineGameCard.getByRole("button", { name: "提交", exact: true }).click();
+  let unifiedStopTarget;
+  for (let i = 0; i < 40 && !unifiedStopTarget; i++) {
+    unifiedStopTarget = (await hub.claimRouter(true)).job;
+    if (!unifiedStopTarget) await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.ok(unifiedStopTarget);
+  await inlineGameCard.getByText("执行中", { exact: true }).waitFor();
+  await inlineGameCard.getByRole("button", { name: "停止任务", exact: true }).click();
+  await inlineGameCard.getByRole("button", { name: "确认停止", exact: true }).click();
+  await inlineGameCard.getByText("正在停止", { exact: true }).waitFor();
+  await hub.finish(unifiedStopTarget, { outcome: "cancelled", summary: "已停止", session: unifiedStopTarget.session });
+  await inlineGameCard.getByRole("status").getByText("已停止", { exact: true }).waitFor();
+  console.log("通过。默认全局统筹窗口完成闲聊、统一授权、自动匹配跨项目派发、全局进度查询、手动覆盖及继续/补充/停止任务。");
+
+  // 2. Manual project-bound session workflow remains intact.
   const project = panel.getByLabel("会话项目");
-  await project.locator("option[value=game-box]").waitFor({ state: "attached" });
   const startInProject = async () => {
     await page.getByRole("button", { name: "管理项目 game-box", exact: true }).click();
     await page.locator("aside.sidebar").dispatchEvent("scroll");
@@ -125,7 +213,7 @@ try {
     assert.equal(await project.inputValue(), "game-box");
     assert.equal(await panel.getByLabel("执行策略").inputValue(), "chat");
   };
-  await page.getByRole("button", { name: "新建任务", exact: true }).click();
+  await page.goto(base + "/#router?independent=1");
   await project.waitFor({ state: "detached" });
   await startInProject();
   await panel.getByLabel("执行策略").selectOption("smart");
@@ -461,8 +549,8 @@ try {
   assert.equal(confirmed.context.events[0].detail, "只读复核测试项目 README.md，并报告项目代号。");
   await hub.finish(confirmed, { outcome: "done", summary: "确认后的任务完成" });
 
-  await page.getByRole("button", { name: "新建会话", exact: true }).click();
-  await panel.getByLabel("会话项目").waitFor();
+  await startInProject();
+  await panel.getByLabel("会话项目").selectOption("");
   await send("记得代号吗？");
   assert.equal(calls.at(-1).data.tasks.length, 0);
   assert.equal(calls.at(-1).data.messages.length, 0);
@@ -572,16 +660,11 @@ try {
   await registry.getByText("发起提交后等待 CI 的隔离任务", { exact: true }).waitFor();
   await registry.getByLabel("任务统计").getByText(/匹配 .* 项任务/).waitFor();
   await registry.getByRole("button", { name: "新建全局会话" }).click();
-  await panel.getByRole("button", { name: "项目范围与执行授权" }).click();
-  const grants = panel.getByRole("checkbox", { name: "允许智能执行" });
-  await grants.nth(0).check();
-  await grants.nth(1).check();
-  const scopeSaved = page.waitForResponse((response) => response.url().endsWith("/scope") && response.request().method() === "POST");
-  await panel.getByRole("button", { name: "保存项目范围" }).click();
-  assert.ok((await scopeSaved).ok());
-  const globalPage = page.url();
+  // Unified global conversation inherits already-configured project execution grants without per-session re-authorization!
+  await panel.getByRole("button", { name: "项目授权 (2)" }).waitFor();
   const modelsBeforeQuery = calls.length;
   await send("查询所有任务");
+  const globalPage = page.url();
   await panel.getByText(/发起提交后等待 CI 的隔离任务/).waitFor();
   assert.equal(calls.length, modelsBeforeQuery);
   const globalRef = "T" + ciTask.turn.sequence;
@@ -611,7 +694,7 @@ try {
   const browserHeaders = { origin: base, "x-console-csrf": (await (await page.request.get(base + "/api/session")).json()).csrf };
   const proactiveApi = base + "/api/router/conversations/proactive";
   const workspace = page.getByRole("region", { name: "主动工作", exact: true });
-  await page.getByRole("button", { name: "主动工作", exact: true }).click();
+  await page.goto(base + "/#router?global=proactive");
   await workspace.getByText("主动工作已暂停").waitFor();
   await workspace.getByRole("button", { name: "启用主动工作", exact: true }).click();
   await workspace.getByText("主动工作已启用").waitFor();
@@ -740,10 +823,10 @@ try {
     console.log("真实 macOS Worker 和 Codex 已从签名测试事件完成自动只读检查，并回传网页报告。");
   }
 
-  // A private, project-free conversation exercises the shared rail without changing any project.
+  // A unified conversation exercises the shared rail without changing any project.
   const rail = page.getByRole("complementary", { name: "工作台侧栏" });
   await rail.getByRole("button", { name: "新建会话", exact: true }).click();
-  await panel.getByLabel("会话项目").selectOption("");
+  await panel.getByLabel("统筹目标项目").waitFor();
   await send("侧栏删除验收");
   const chatUrl = page.url();
   const row = rail.locator(".history-row").filter({ hasText: "侧栏删除验收" });
@@ -751,7 +834,7 @@ try {
   assert.equal(await rail.getByText(/历史会话|普通聊天/).count(), 0);
   const sideTitles = () => rail.locator(".history-row").allTextContents();
   const titles = await sideTitles();
-  await rail.getByRole("button", { name: "新建任务", exact: true }).click();
+  await page.goto(base + "/#router?independent=1");
   await panel.waitFor({ state: "detached" });
   assert.deepEqual(await sideTitles(), titles);
   await row.hover();

@@ -1,12 +1,14 @@
-import { CircleHelp, Cable, Layers, Plus, SlidersHorizontal, Radio } from "lucide-react";
+import { CircleHelp, Cable, Layers, Plus, ShieldCheck, SlidersHorizontal, Radio } from "lucide-react";
 import { usePolling } from "./live.ts";
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
+import type { ProjectPolicy } from "../shared/router-global.ts";
 import { AiConnection } from "./ai-connection.tsx";
 import type { AiConnectionState } from "./ai-connection.tsx";
 import { feishuLabels } from "./data.ts";
 import type { Live } from "./live.ts";
 import { LocalAgents } from "./local-agents.tsx";
+import { ProjectPoliciesPanel } from "./router-global.tsx";
 import type { RouterWorkspace } from "./router-workspace.tsx";
 import type { Act } from "./runs.tsx";
 import { PlanDialog } from "./execution-plans.tsx";
@@ -116,7 +118,8 @@ export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work
   </>;
 }
 
-export function SimpleSettings({ work, connection, live, act, theme, changeTheme, advanced, guide }: Omit<Setup, "addProject"> & {
+export function SimpleSettings({ csrf, work, policies, refreshPolicies, connection, live, act, theme, changeTheme, advanced, guide }: Omit<Setup, "addProject"> & {
+  csrf: string; policies: ProjectPolicy[]; refreshPolicies(): void;
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
   const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
@@ -126,6 +129,9 @@ export function SimpleSettings({ work, connection, live, act, theme, changeTheme
     <div className="settings-grid simple-settings preferences">
       <div className="preferences-stack">
         <Panel icon={Cable} title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
+        <Panel icon={ShieldCheck} title="项目授权">
+          <ProjectPoliciesPanel csrf={csrf} projects={work.projects} policies={policies} changed={refreshPolicies} />
+        </Panel>
         <Panel icon={Radio} title="远程控制">
           <div className="setup-copy">
             <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
@@ -206,11 +212,11 @@ export function Help({ simple }: { simple: boolean }) {
     <Heading title="帮助" />
     <div className="settings-grid simple-settings help-grid">
       <Panel title="快速开始"><ol>
-        <li>从侧栏添加项目，选择目录和执行助手。</li>
-        <li>点击新建任务，选好项目并描述要完成的事。</li>
-        <li>任务结束后，从侧栏打开任务阅读或复制结果。</li>
-        <li>有待你确认的事项时，打开侧栏的「待确认」并提交答复。</li>
-        <li>需要飞书私聊时，打开「设置 → 远程控制」查看配置方法。</li>
+        <li>从侧栏添加项目，填写名称、目录、执行助手和可选的项目描述。</li>
+        <li>在「设置 → 项目授权」或聊天栏「项目授权」中统一开启项目的可见性与执行权限。</li>
+        <li>直接在新会话窗口聊天或描述任务，统筹 AI 会自动匹配项目并分配 Fast / Strong 助手。</li>
+        <li>在同一个聊天窗口中可以连续处理不同项目的任务、查询进度，或继续、补充、停止已有任务。</li>
+        <li>需要手动指定时，可在输入框下方选择目标项目和执行档位，或从项目菜单创建单项目会话。</li>
       </ol></Panel>
       <Panel title="常见问题"><div className="setup-copy">
         <details><summary>为什么任务没有执行或一直等待？</summary><p>检查 AI 是否已配置、项目目录是否仍可访问，以及执行助手是否在线。等候期间可在任务里查看执行详情。</p></details>

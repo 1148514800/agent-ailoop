@@ -168,4 +168,11 @@ Service Manager 负责本机进程启动、健康检查、所有权确认和受�
 - Console 只对可重复的视图读取共用轮询逻辑。隐藏页面暂停这些读取，重新可见后重新查询。SSE 仍保留游标、代次检查与退避，变更请求和未知结果核对不走轮询重试。
 - Service Manager 仅在生成单次状态响应时共享 Hub 和 Watchdog 读取。下一次读取及控制操作独立核实。监督器继续独立运行，维护冻结、备份和升级门禁保持原有约束。
 
-性能测量、负载、适用范围和界面示例见[重构报告](REFACTOR_REPORT.md)。
+## RC2 全局统筹默认模式与统一项目授权
+
+- 新建会话默认以统一全局统筹模式（`POST /api/router/conversations { unified: true }`）启动，记录于 `router_unified_sessions`，首条消息自动更新会话标题，复用既有 `router_global_sessions`、`router_global_operations` 与任务记忆链路，保持 `PRAGMA user_version=9` 不变。
+- 统一项目授权与项目描述保存于 `router_project_policies`（`GET/POST /api/router/conversations/project-policies`）。开启执行授权时固定项目的 `scope` 与物理目录指纹 `identity`；目录变更或替换后执行授权自动失效，需用户重新显式确认。
+- 修改统一项目可见性或执行授权时，在同一 SQLite 事务内同步更新所有未归档的统一全局会话：权限变化时递增 `policy_revision`、撤回未提交协调操作、使在途模型响应与旧混合记忆失效；仅修改项目描述不中断既有会话授权。
+- 统筹模型仅接收脱敏后的项目 `id`、`name`、`description`、`execute` 标记及受预算约束的历史上下文，不可读取路径、凭据或自行扩大执行授权。支持 `query` 的 `scope: "all"` 与 `project_ref` 查询投影，并在全局对话中支持可选的手动 `targetProject`、`executionProfile` 与 `executionRevision` 固定校验。
+
+性能测量、负载、适用范围和界面示例见[重构报告](REFACTOR_REPORT.md)。全局统筹改造验收见[全局统筹验收报告](GLOBAL_COORDINATOR_REPORT.md)。

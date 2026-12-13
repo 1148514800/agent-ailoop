@@ -242,7 +242,7 @@ try {
   await button(page, "测试并保存").click();
   await page.getByText("连接测试通过，配置已生效。").waitFor();
   assert.equal(await page.getByLabel("API Key").count(), 0);
-  await button(page, "新建任务").click();
+  await page.goto(address + "#router?independent=1");
   const composer = page.getByLabel("消息");
   await composer.fill("你好");
   await button(page, "发送").click();
@@ -254,7 +254,8 @@ try {
     ["details", { summary: "摘要示例", detail: "## 检查报告\n\n| 项目 | 结果 |\n| --- | --- |\n| 验证 | 通过 |" }, "详细结果"],
     ["empty", {}, "暂无可用结果。"],
   ]) {
-    await button(page, "新建任务").click();
+    await page.goto(address + "#router?independent=1");
+    await page.reload();
     await composer.fill("调整项目 " + id);
     await button(page, "发送").click();
     await page.getByText("等待执行", { exact: true }).waitFor();

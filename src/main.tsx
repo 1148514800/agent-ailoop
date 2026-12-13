@@ -2,8 +2,7 @@ import { AntigravityPending } from "./local-agents.tsx";
 import { ServiceSettingsPanel } from "./service-settings.tsx";
 import { WatchdogDashboard } from "./watchdog.tsx";
 import { ProactiveWork, RouterInbox } from "./router-proactive.tsx";
-import { GlobalWorkbench } from "./router-global.tsx";
-import type { RouterConversation } from "../shared/router-memory.ts";
+import { GlobalWorkbench, ProjectPoliciesPanel, ProjectPolicyDialog, useProjectPolicies } from "./router-global.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
@@ -70,17 +69,21 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const [rail, setRail] = useState(() => localStorage.getItem("autoloop-sidebar") !== "closed");
   const [reset, setReset] = useState(0);
   const [conversationReset, setConversationReset] = useState(0);
+  const [freshProject, setFreshProject] = useState<string | null>(() => readRoute().query.get("project"));
   const [startedHere, setStartedHere] = useState<string>();
   const [routerPending, setRouterPending] = useState(false);
   const [adding, setAdding] = useState(false);
   const [preferredAgent, preferAgent] = useState<string>();
   const [removing, setRemoving] = useState<RouterProject | null>(null);
+  const [policyDialog, setPolicyDialog] = useState<string | "all" | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [toast, setToast] = useState("");
   const [resumed, setResumed] = useState<Map<string, Pause>>(() => new Map());
   const live = useLive(expired);
   const { state, online } = live;
   const work = useRouterWorkspace(state, live.epoch, !!live.error);
+  const projectPolicyKey = work.projects.map(({ id, scope }) => id + ":" + (scope ?? "")).join(",");
+  const { policies, refresh: refreshPolicies } = useProjectPolicies(csrf, projectPolicyKey);
   const aiConnection = useAiConnection(csrf, expired);
   const ai = aiConnection.snapshot?.settings;
   const validProject = !work.loading && !work.projectError && !!work.project?.scope && !!work.project.execution && !work.project.error;
@@ -104,6 +107,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     const onHash = () => {
       const next = readRoute();
       setStartedHere(id => id === next.query.get("conversation") ? id : undefined);
+      setFreshProject(next.query.get("project"));
       setRoute((previous) => ({ ...next, visit: previous.visit + Number(previous.page.id !== next.page.id || previous.detail !== next.detail) }));
       setMobileNav(false);
     };
@@ -181,21 +185,22 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const independent = !!detailId || route.query.get("independent") === "1";
   const conversationId = independent ? null : route.query.get("conversation");
   const conversations = useConversations(csrf, true);
-  const freshConversation = () => { setConversationReset((value) => value + 1); navigate("#router"); };
+  const freshConversation = () => { setFreshProject(null); setConversationReset((value) => value + 1); navigate("#router"); };
+  const startProjectConversation = (projectId: string) => {
+    setFreshProject(projectId);
+    setConversationReset((value) => value + 1);
+    navigate("#router?project=" + encodeURIComponent(projectId));
+  };
   const openConversation = (id: string, task?: string) => navigate("#router?conversation=" + encodeURIComponent(id) +
     (task ? "&task=" + encodeURIComponent(task) : ""));
   const proactive = !independent && route.query.get("global") === "proactive";
   const watchdog = !independent && route.query.get("global") === "watchdog";
   const inbox = !independent && route.query.get("global") === "inbox";
   const globalTasks = !independent && route.query.get("global") === "tasks";
-  async function newGlobalConversation() {
-    try {
-      const globalProjects = work.projects.filter(({ scope, error }) => scope && !error).slice(0, 50).map(({ id }) => id);
-      const record = await api<RouterConversation>("/router/conversations", { csrf, body: { globalProjects } });
-      openConversation(record.id);
-      void conversations.refresh();
-    } catch (error) { setToast(messageOf(error)); }
-  }
+  const initialProject = !independent && !conversationId ? freshProject : null;
+  const openPolicies = (focus?: string) => { setMobileNav(false); setPolicyDialog(focus ?? "all"); };
+  const policiesChanged = () => { refreshPolicies(); void conversations.refresh(); };
+  const newGlobalConversation = () => freshConversation();
   const visibleNavigation = simple ? navigation.filter(({ id }) => id === "settings" || id === "approvals") : navigation;
   const pendingConfirmations = state?.cards.filter((card) => card.state === "open").length ?? 0;
   const needsSetup = !ai?.valid || ai.connection === "failed" || !work.projects.some((project) => project.scope && project.execution && !project.error);
@@ -215,17 +220,20 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <div className="rail-primary">
         <button type="button" className="rail-command rail-new" onClick={freshConversation}>
           <SquarePen size={16} /><span>新建会话</span></button>
-        <button type="button" className="rail-command" disabled={routerPending} onClick={freshTask}>
-          <Plus size={16} />新建任务</button>
+        {!simple && <button type="button" className="rail-command" disabled={routerPending} onClick={freshTask}>
+          <Plus size={16} />新建任务</button>}
         <button type="button" className="rail-command" aria-current={globalTasks ? "page" : undefined} onClick={() => navigate("#router?global=tasks")}><ListTodo size={16} />全局任务</button>
-        <button type="button" className="rail-command" aria-current={proactive ? "page" : undefined} onClick={() => navigate("#router?global=proactive")}><Zap size={16} />主动工作</button>
-        <a className="rail-command" href="#router?global=watchdog" aria-current={watchdog ? "page" : undefined} onClick={() => setMobileNav(false)}><ShieldCheck size={16} />系统监督</a>
+        {!simple && <button type="button" className="rail-command" aria-current={proactive ? "page" : undefined} onClick={() => navigate("#router?global=proactive")}><Zap size={16} />主动工作</button>}
+        {!simple && <a className="rail-command" href="#router?global=watchdog" aria-current={watchdog ? "page" : undefined} onClick={() => setMobileNav(false)}><ShieldCheck size={16} />系统监督</a>}
         <a className="rail-command" href="#router?global=inbox" aria-current={inbox ? "page" : undefined} onClick={() => setMobileNav(false)}><Inbox size={16} />待处理事项</a>
         <ProjectSidebar list={conversations} conversation={conversationId} openConversation={openConversation}
-        leave={() => navigate("#router")} csrf={csrf} simple={simple} work={work} active={activeTask} targetProject={targetProject} pending={routerPending} select={(project, createChat) => {
+        leave={() => navigate("#router")} csrf={csrf} simple={simple} work={work} active={activeTask} targetProject={targetProject} pending={routerPending}
+        managePolicy={(project) => openPolicies(project.id)}
+        select={(project, createChat) => {
         if (routerPending) return;
         work.setProjectId(project.id);
-        if (independent && !createChat) freshTask(); else freshConversation();
+        if (independent && !createChat) freshTask();
+        else startProjectConversation(project.id);
       }} open={(id) => navigate("#router/" + id)} add={addProject} remove={(project) => { setMobileNav(false); setRemoving(project); }} />
       </div>
       <nav aria-label="主导航" className="rail-management">
@@ -243,7 +251,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <header className="topbar">
         <div className="breadcrumb"><Button className="icon-button mobile-menu" icon={Menu} aria-label="打开导航" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)} />
           <Button className="icon-button desktop-menu" icon={PanelLeft} aria-label={rail ? "折叠侧栏" : "展开侧栏"} aria-expanded={rail} onClick={() => setRail(!rail)} />
-          <strong>{pid === "router" ? (detailId ? "任务详情" : independent ? "新建任务" : globalTasks || inbox || watchdog || proactive ? "工作台" : "持续会话") : pageName}</strong></div>
+          <strong>{pid === "router" ? (detailId ? "任务详情" : independent ? "新建任务" : globalTasks ? "全局任务" : proactive ? "主动工作" : watchdog ? "系统监督" : inbox ? "待处理事项" : "全局统筹") : pageName}</strong></div>
         <div className="top-actions">
           {simple ? <a href="#settings" className="connection-status-link" title={availability.tip}><Badge tone={availability.tone} dot>{availability.label}</Badge></a>
             : <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? "中台在线" : online === false ? "中台离线" : "检测中"}</Badge>}
@@ -264,7 +272,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
         {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
         {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel sidebarTitle={conversations.items.find(item => item.id === conversationId)?.title} key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
-          task={route.query.get("task") ?? route.query.get("ref")} csrf={csrf} id={conversationId} projects={work.projects} reloadProjects={work.reloadProjects} selected={work.projectId} revision={state?.seq ?? 0}
+          task={route.query.get("task") ?? route.query.get("ref")} initialProject={initialProject} csrf={csrf} id={conversationId} projects={work.projects} policies={policies} openPolicies={openPolicies} reloadProjects={work.reloadProjects} revision={state?.seq ?? 0}
           open={id => { setStartedHere(id); openConversation(id); }} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>
           <RouterPanel simple={simple} visible={pid === "router" && independent} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
@@ -274,10 +282,12 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
         {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
-          pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} theme={theme}
-            changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
+          pid === "settings" ? <>{simple ? <SimpleSettings csrf={csrf} work={work} policies={policies} refreshPolicies={policiesChanged} connection={aiConnection} live={live} act={write} theme={theme}
+            changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><div className="preferences-stack"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel><div className="preferences-stack"><AssistantSettings simple={false} work={work} live={live} act={write} /></div>
+            </Panel><Panel icon={ShieldCheck} title="项目授权">
+              <ProjectPoliciesPanel csrf={csrf} projects={work.projects} policies={policies} changed={policiesChanged} />
+            </Panel></div><div className="preferences-stack"><AssistantSettings simple={false} work={work} live={live} act={write} /></div>
             </div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
@@ -300,7 +310,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     {guide && <SetupGuide work={work} connection={aiConnection} live={live} act={write} addProject={addForAgent} close={closeGuide}
       complete={() => { closeGuide(); if (!simple) toggleMode(); navigate("#router"); }} />}
     <ProjectDialogs preferredAgent={preferredAgent} work={work} simple={simple} configure={() => { if (guide) closeGuide(); navigate("#settings"); }} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
-      added={(id) => { work.setProjectId(id); freshTask(); }} />
+      added={(id) => { work.setProjectId(id); refreshPolicies(); if (independent) freshTask(); }} />
+    {policyDialog && <ProjectPolicyDialog csrf={csrf} projects={work.projects} policies={policies}
+      focusProject={policyDialog === "all" ? undefined : policyDialog}
+      changed={policiesChanged} close={() => setPolicyDialog(null)} />}
     {toast && <div className="toast"><Notice>{toast}<button type="button" onClick={() => setToast("")} aria-label="关闭提示"><X size={15} /></button></Notice></div>}
     {action && <Confirm action={action} disabled={writeDisabled} close={() => setAction(null)} complete={(message) => { setAction(null); setToast(message); }} />}
   </div></AntigravityPending.Provider>;

@@ -35,8 +35,24 @@ const queryIndexes = `
     request TEXT PRIMARY KEY REFERENCES router_messages(request_id) ON DELETE CASCADE,
     profile TEXT NOT NULL, revision TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_message_targets (
+    request TEXT PRIMARY KEY REFERENCES router_messages(request_id) ON DELETE CASCADE,
+    project TEXT NOT NULL
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS router_sidebar (
     item TEXT PRIMARY KEY, title TEXT, deleted INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_project_policies (
+    project_id TEXT PRIMARY KEY,
+    visible INTEGER NOT NULL DEFAULT 1,
+    allow_execution INTEGER NOT NULL DEFAULT 0,
+    scope TEXT,
+    identity TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    updated INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_unified_sessions (
+    session TEXT PRIMARY KEY REFERENCES router_global_sessions(session)
   ) STRICT;
   CREATE INDEX IF NOT EXISTS router_accepted_run ON router_task_actions(run_id,task_id) WHERE status='accepted';
   CREATE INDEX IF NOT EXISTS router_watchdog_messages ON router_messages(status) WHERE status IN ('checking','unknown','blocked');
@@ -171,8 +187,15 @@ export function openRouterMemory(home: string) {
     session,
     turn,
     messageProfile(request: string) {
-      return db.prepare("SELECT profile AS executionProfile, revision AS executionRevision FROM router_message_profiles WHERE request=?")
+      const profile = db.prepare("SELECT profile AS executionProfile, revision AS executionRevision FROM router_message_profiles WHERE request=?")
         .get(request) as { executionProfile: string; executionRevision: string } | undefined;
+      const target = db.prepare("SELECT project AS targetProject FROM router_message_targets WHERE request=?")
+        .get(request) as { targetProject: string } | undefined;
+      if (!profile && !target) return undefined;
+      return {
+        ...(profile && { executionProfile: profile.executionProfile, ...(profile.executionRevision && { executionRevision: profile.executionRevision }) }),
+        ...target,
+      };
     },
     task,
     action,
@@ -348,6 +371,16 @@ export function openRouterMemory(home: string) {
         return session(id)!;
       });
     },
+    createUnified(projects: string[], grants: import("./router-global-store.ts").Grant[]) {
+      const id = randomUUID();
+      const now = Date.now();
+      return transaction(() => {
+        db.prepare("INSERT INTO router_sessions(id,title,project_id,scope,identity,created,updated,archived) VALUES (?,?,NULL,NULL,NULL,?,?,NULL)")
+          .run(id, "新会话", now, now);
+        global.createUnified(id, projects, grants);
+        return session(id)!;
+      });
+    },
     rename(id: string, title: string) {
       db.prepare("UPDATE router_sessions SET title=? WHERE id=?").run(title, id);
     },
@@ -396,7 +429,7 @@ export function openRouterMemory(home: string) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<?
         AND event_id IS NOT NULL ORDER BY sequence DESC LIMIT 30`).all(id, before) as unknown as StoredTurn[];
     },
-    begin(id: string, request: string, digest: string, content: string, allow: boolean, selection?: { profile: string; revision: string }) {
+    begin(id: string, request: string, digest: string, content: string, allow: boolean, selection?: { profile: string; revision: string }, targetProject?: string) {
       return transaction(() => {
         const current = session(id);
         if (!current || current.archived !== null) throw new RouterError(409, "该会话已归档或不存在。");
@@ -418,6 +451,7 @@ export function openRouterMemory(home: string) {
         else db.prepare(`INSERT INTO router_messages(session_id,request_id,dispatch_id,digest,content,allow_execution,status,lease,created)
           VALUES (?,?,?,?,?,?,'thinking',?,?)`).run(id, request, randomUUID(), digest, content, Number(allow), lease, now);
         if (!saved && selection) db.prepare("INSERT INTO router_message_profiles VALUES (?,?,?)").run(request, selection.profile, selection.revision);
+        if (!saved && targetProject) db.prepare("INSERT INTO router_message_targets VALUES (?,?)").run(request, targetProject);
         const title = content.replace(/\s+/gu, " ").trim();
         db.prepare("UPDATE router_sessions SET title=CASE WHEN title='新会话' THEN ? ELSE title END,updated=? WHERE id=?")
           .run([...title].slice(0, 42).join(""), now, id);

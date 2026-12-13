@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FolderOpen, Folder, History, Plus, Search, SquarePen, FolderMinus, X } from "lucide-react";
+import { FolderOpen, Folder, History, Plus, Search, ShieldCheck, SquarePen, FolderMinus, X } from "lucide-react";
 import { routerProjectOf } from "../shared/router.ts";
 import type { GlobalTier, RouterHistory, RouterProject } from "../shared/router.ts";
 import type { State } from "../shared/types.ts";
@@ -124,11 +124,12 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
 
 export type RouterWorkspace = ReturnType<typeof useRouterWorkspace>;
 
-export function ProjectSidebar({ work, active, targetProject, select, pending, open, add, remove, simple,
+export function ProjectSidebar({ work, active, targetProject, select, managePolicy, pending, open, add, remove, simple,
   list, conversation, openConversation, leave, csrf }: {
   list: ReturnType<typeof useConversations>; conversation: string | null; openConversation(id: string): void; leave(): void; csrf: string;
   simple: boolean;
-  work: RouterWorkspace; active: number | null; targetProject: string; pending: boolean; select(project: RouterProject, createChat?: boolean): void; open(id: number): void;
+  work: RouterWorkspace; active: number | null; targetProject: string; pending: boolean; select(project: RouterProject, createChat?: boolean): void;
+  managePolicy(project: RouterProject): void; open(id: number): void;
   add(): void; remove(project: RouterProject): void;
 }) {
   const [search, setSearch] = useState<string | null>(null);
@@ -230,6 +231,8 @@ export function ProjectSidebar({ work, active, targetProject, select, pending, o
               <button type="button" className="project-name" title={project.name} aria-pressed={targetProject === project.id}
                 onClick={() => chooseProject()}><span>{project.name}</span></button>
               <SidebarActions className="project-menu-button" label={"管理项目 " + project.name} menu="项目操作" items={[
+                { name: "项目授权与描述", icon: ShieldCheck, disabled: work.loading || !!project.error || !project.scope,
+                  run: () => managePolicy(project) },
                 { name: "创建会话", icon: SquarePen, disabled: pending || work.loading || !!project.error || !project.scope,
                   run: () => chooseProject(true) },
                 ...(project.directory ? [{ name: "移除项目", icon: FolderMinus, danger: true, run: () => remove(project) }] : []),

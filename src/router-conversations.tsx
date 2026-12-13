@@ -1,9 +1,10 @@
 import { ExecutionPicker, automaticLabel, tiers, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
-import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, Sparkles } from "lucide-react";
+import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, ShieldCheck, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
-import type { RouterProject } from "../shared/router.ts";
+import type { ProjectPolicy } from "../shared/router-global.ts";
+import type { ModelProfile, RouterProject } from "../shared/router.ts";
 import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
 import { api, ApiError, messageOf } from "./data.ts";
 import { taskLabels } from "../shared/router-progress.ts";
@@ -12,7 +13,7 @@ import { TaskMarkdown } from "./task-markdown.tsx";
 
 const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
-type Draft = { requestId: string; content: string; executionProfile?: string; executionRevision?: string };
+type Draft = { requestId: string; content: string; targetProject?: string; executionProfile?: string; executionRevision?: string };
 
 async function postMessage(session: string, csrf: string, draft: Draft, preview: (value: string) => void): Promise<RouterTurn> {
   const response = await fetch("/api" + path + "/" + session + "/messages", {
@@ -209,13 +210,16 @@ function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): T
   return actions;
 }
 
-export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, reloadProjects, selected, revision, open, changed }: {
-  task?: string | null; reloadProjects(): void;
-  csrf: string; id: string | null; projects: RouterProject[]; selected: string; revision: number;
+export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task, projects, policies, openPolicies, reloadProjects, revision, open, changed }: {
+  task?: string | null; initialProject?: string | null; policies: ProjectPolicy[]; openPolicies(focus?: string): void; reloadProjects(): void;
+  csrf: string; id: string | null; projects: RouterProject[]; revision: number;
   sidebarTitle?: string; open(id: string): void; changed(): void;
 }) {
   const [page, setPage] = useState<RouterConversationPage | null>(null);
-  const [target, setTarget] = useState(() => projects.find(({ id, scope, error }) => id === selected && scope && !error));
+  const [target, setTarget] = useState(() => initialProject ? projects.find(({ id, scope, error }) => id === initialProject && scope && !error) : undefined);
+  const [manualMode, setManualMode] = useState(() => !!initialProject);
+  const [globalTarget, setGlobalTarget] = useState("");
+  const [globalTier, setGlobalTier] = useState<"" | ModelProfile>("");
   const [message, setMessage] = useState("");
   const [choice, setChoice] = useState<ManualChoice>();
   const [picker, setPicker] = useState(false);
@@ -226,6 +230,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
   const [error, setError] = useState("");
   const [recheck, setRecheck] = useState(0);
   const root = path + "/" + id;
+  const policySignature = policies.map(({ projectId, visible, executionValid }) => `${projectId}:${visible}:${executionValid}`).join(",");
   useEffect(() => {
     if (!id || draft) return;
     const stop = new AbortController();
@@ -233,24 +238,36 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
       if (!stop.signal.aborted) setError(messageOf(failure));
     });
     return () => stop.abort();
-  }, [csrf, id, root, recheck, task, draft]);
+  }, [csrf, id, root, recheck, task, draft, policySignature]);
   const conversation = page?.conversation;
+  const isGlobal = conversation ? !!conversation.global : !manualMode;
   const currentProject = conversation
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
-    : projects.find(({ id, scope, error }) => id === target?.id && scope === target.scope && !error);
-  const staleTarget = !id && !!target && !currentProject;
+    : manualMode ? projects.find(({ id, scope, error }) => id === target?.id && scope === target.scope && !error) : undefined;
+  const staleTarget = !id && manualMode && !!target && !currentProject;
+
+  const validProjects = projects.filter(({ scope, error }) => !!scope && !error);
+  const visibleGlobalProjects = conversation?.global
+    ? validProjects.filter(({ id }) => conversation.global!.projects.includes(id))
+    : validProjects.filter(({ id }) => policies.find((entry) => entry.projectId === id)?.visible ?? true);
+  const executableGlobalIds = conversation?.global
+    ? conversation.global.execution
+    : visibleGlobalProjects.filter(({ id }) => policies.find((entry) => entry.projectId === id)?.executionValid).map(({ id }) => id);
+  const pinnedProject = isGlobal && globalTarget ? visibleGlobalProjects.find(({ id }) => id === globalTarget) : undefined;
+  const pinnedExecutable = !!pinnedProject && executableGlobalIds.includes(pinnedProject.id);
 
   const mode = conversation?.policy ?? policy;
-  const smart = mode === "smart" && !conversation?.global;
-  const selectedChoice = currentProject && projectChoices(currentProject).find(item => item.id === choice?.executionProfile);
-  const revisionForChoice = choice && currentProject?.executionRevisions?.[choice.executionProfile];
-  const staleChoice = smart && !!choice && (!selectedChoice || !revisionForChoice ||
+  const smart = !isGlobal && mode === "smart";
+  const pickerProject = isGlobal ? (pinnedExecutable ? pinnedProject : undefined) : (smart ? currentProject : undefined);
+  const selectedChoice = pickerProject && projectChoices(pickerProject).find(item => item.id === choice?.executionProfile);
+  const revisionForChoice = choice && pickerProject?.executionRevisions?.[choice.executionProfile];
+  const staleChoice = !!pickerProject && !!choice && (!selectedChoice || !revisionForChoice ||
     choice.executionRevision !== revisionForChoice);
   const tier = choice?.tier && tiers[choice.tier];
   const ChoiceIcon = tier ? tier.icon : choice ? Bot : Sparkles;
   const modeLabel = tier ? tier.label : choice ? "自选" : "自动匹配";
   const selectionLabel = choice ? staleChoice ? "请重新选择执行组合" : selectedChoice ? executionLabel(selectedChoice.config) : ""
-    : currentProject ? automaticLabel(currentProject) : "";
+    : pickerProject ? automaticLabel(pickerProject) : "";
   const summary = modeLabel + " · " + selectionLabel;
 
   async function action(work: () => Promise<void>) {
@@ -278,8 +295,18 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
 
   function send(again?: Draft) {
     if (!again && !draft && staleChoice) return;
-    const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
-      ...(smart && choice && { executionProfile: choice.executionProfile, executionRevision: choice.executionRevision }) };
+    const next = again ?? draft ?? {
+      requestId: crypto.randomUUID(),
+      content: message.trim(),
+      ...(isGlobal
+        ? {
+            ...(pinnedProject && { targetProject: pinnedProject.id }),
+            ...(pinnedExecutable && choice
+              ? { executionProfile: choice.executionProfile, executionRevision: choice.executionRevision }
+              : !pinnedProject && globalTier ? { executionProfile: globalTier } : {}),
+          }
+        : smart && choice ? { executionProfile: choice.executionProfile, executionRevision: choice.executionRevision } : {}),
+    };
     if (busy || staleTarget || !next.content) return;
     follow.current = true;
     composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
@@ -289,9 +316,9 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
     void action(async () => {
       try {
         if (!id && !created.current) {
-          const record = await api<RouterConversation>(path, { csrf, body: {
-            projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat",
-          } });
+          const record = await api<RouterConversation>(path, { csrf, body: isGlobal
+            ? { unified: true }
+            : { projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat" } });
           created.current = record;
           if (mounted.current) {
             setPage({ conversation: record, turns: [], before: null });
@@ -354,9 +381,9 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
     {(id || !draft) && <header>
       {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
       <h1>{sidebarTitle ?? conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
-      {!id && <p className="muted">直接聊天，或选择项目后交给助手执行。</p>}
+      {!id && <p className="muted">{isGlobal ? "直接与统筹 AI 对话，自动匹配项目并分配执行助手。" : "当前为指定项目会话，可随时切回全局统筹模式。"}</p>}
       {conversation ? <>
-        <span>{currentProject?.name ?? (conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
+        <span>{currentProject?.name ?? (conversation.global?.unified ? "全局统筹" : conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
         {title === null ? <button type="button" onClick={() => setTitle(sidebarTitle ?? conversation.title)}>重命名</button> :
           <form onSubmit={(event) => { event.preventDefault(); edit({ title }); }}>
             <input aria-label="会话名称" maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} />
@@ -365,10 +392,13 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
         <button type="button" disabled={busy} onClick={() => edit({ archived: conversation.archived === null })}>
           {conversation.archived === null ? "归档会话" : "恢复会话"}
         </button>
+        {conversation.global?.unified && conversation.archived === null && <button type="button" disabled={busy} onClick={() => openPolicies()}>
+          项目授权（{executableGlobalIds.length}/{visibleGlobalProjects.length}）
+        </button>}
       </> : null}
       {id && conversation && !conversation.global && strategy}
     </header>}
-    {conversation?.global && conversation.archived === null && <GlobalScopeFields projects={projects} value={conversation.global} busy={busy}
+    {conversation?.global && !conversation.global.unified && conversation.archived === null && <GlobalScopeFields projects={projects} value={conversation.global} busy={busy}
       save={(scope) => void action(async () => {
         await api(root + "/scope", { csrf, body: scope });
         setRecheck((value) => value + 1);
@@ -400,6 +430,12 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
           policy={conversation?.archived === null ? conversation.policy : "chat"}
           related={(ref) => { setChoice(undefined); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
         {turn.operations && <GlobalOperations items={turn.operations} projects={projects} busy={busy} archived={conversation?.archived !== null} reconsider={setMessage}
+          renderTask={(op) => <TaskCard
+            turn={{ requestId: op.id, sequence: Number(op.taskRef!.slice(1)), content: op.objective, allowExecution: true, answer: null, status: "done", created: 0, eventId: 1, runId: null }}
+            project={projects.find(({ id }) => id === op.project)?.name ?? op.project}
+            root={path + "/" + op.conversation} csrf={csrf} revision={revision + recheck}
+            policy={conversation?.archived === null && conversation.global?.execution.includes(op.project) ? "smart" : "chat"}
+            related={(ref) => { setChoice(undefined); setGlobalTarget(op.project); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
           submit={(selected) => void action(async () => {
             await api(root + "/coordinate/" + turn.requestId, { csrf, body: selected ? { selected } : {} });
             setRecheck((value) => value + 1);
@@ -411,7 +447,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
             setRecheck((value) => value + 1);
           })} />}
         {turn.executionProfile && turn.executionRevision && ["ready", "cancelled", "blocked", "error"].includes(turn.status) &&
-          <p className="muted">{pinnedLabel(currentProject, turn.executionProfile, turn.executionRevision)}</p>}
+          <p className="muted">{pinnedLabel(currentProject ?? projects.find(({ id }) => id === turn.targetProject), turn.executionProfile, turn.executionRevision)}</p>}
         {turn.status === "thinking" && <p role="status">正在处理消息</p>}
         {["ready", "checking", "unknown", "blocked", "cancelled"].includes(turn.status) && <button type="button" disabled={busy}
           onClick={() => void action(async () => {
@@ -419,7 +455,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
             setRecheck((value) => value + 1);
           })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : turn.status === "blocked" || turn.status === "cancelled" ? "重试原派发" : "核对原任务"}</button>}
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
-          onClick={() => send({ requestId: turn.requestId, content: turn.content, executionProfile: turn.executionProfile, executionRevision: turn.executionRevision })}>重试原消息</button>}
+          onClick={() => send({ requestId: turn.requestId, content: turn.content, targetProject: turn.targetProject, executionProfile: turn.executionProfile, executionRevision: turn.executionRevision })}>重试原消息</button>}
       </article>)}
       {draft && <div className="conversation-turn" aria-busy={busy}>
         <div className="conversation-user"><p>{draft.content}</p></div>
@@ -431,12 +467,12 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
       </div>}
     </div>
     {(!id || conversation?.archived === null) && <form className="conversation-compose" ref={composer} onSubmit={(event) => { event.preventDefault(); send(); }}>
-      {smart && currentProject && !draft && <button type="button" className="execution-summary"
+      {pickerProject && !draft && <button type="button" className="execution-summary"
         data-stale={staleChoice} disabled={busy} title={summary} aria-label={"选择执行助手 · " + summary}
         onClick={() => setPicker(true)}>
         <ChoiceIcon size={16} /><strong>{modeLabel}</strong><span>{selectionLabel}</span><ChevronDown size={14} />
       </button>}
-      <textarea aria-label="会话消息" placeholder={id ? "继续对话…" : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
+      <textarea aria-label="会话消息" placeholder={id ? (isGlobal ? "继续对话、提出跨项目任务或查询进度…" : "继续对话…") : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
         onChange={(event) => setMessage(event.target.value)}
         onKeyDown={event => {
           if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -445,19 +481,55 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
         }} />
 
       {staleTarget && <small role="alert" className="workspace-warning">项目工作区已变更或暂不可用，请重新选择项目。</small>}
-      {!id && !draft && <div className="compose-options">
+      {!draft && isGlobal && <div className="compose-options">
+        <label className="compose-choice workspace-choice" data-bound={!!pinnedProject} title={pinnedProject ? "本次指定项目：" + pinnedProject.name : "由统筹 AI 自动匹配项目"}>
+          {pinnedProject ? <Folder size={16} aria-hidden="true" /> : <Sparkles size={16} aria-hidden="true" />}
+          <span aria-hidden="true">{pinnedProject ? pinnedProject.name : "自动匹配项目"}</span>
+          <ChevronDown size={13} aria-hidden="true" />
+          <select aria-label="统筹目标项目" value={pinnedProject?.id ?? ""} disabled={busy} onChange={(event) => {
+            setChoice(undefined);
+            setGlobalTier("");
+            setGlobalTarget(event.target.value);
+          }}>
+            <option value="">自动匹配项目</option>
+            {visibleGlobalProjects.map(({ id, name }) => <option value={id} key={id}>
+              {name}{executableGlobalIds.includes(id) ? "" : "（仅可见）"}
+            </option>)}
+          </select>
+        </label>
+        {!pinnedProject && executableGlobalIds.length > 0 && <label className="compose-choice mode-choice" data-smart={!!globalTier} title="默认自动按复杂度匹配 Fast / Strong，也可手动指定档位">
+          <Sparkles size={15} aria-hidden="true" />
+          <span aria-hidden="true">{globalTier ? tiers[globalTier].label : "自动选档"}</span>
+          <ChevronDown size={13} aria-hidden="true" />
+          <select aria-label="统筹执行档位" value={globalTier} disabled={busy} onChange={(event) => setGlobalTier(event.target.value as "" | ModelProfile)}>
+            <option value="">自动选档（Fast / Strong）</option>
+            <option value="fast">Fast 快速</option>
+            <option value="strong">Strong 深度</option>
+          </select>
+        </label>}
+        {(!id || conversation?.global?.unified) && <button type="button" className="compose-choice policy-trigger"
+          data-attention={validProjects.length > 0 && executableGlobalIds.length === 0}
+          disabled={busy} onClick={() => openPolicies()}>
+          <ShieldCheck size={15} aria-hidden="true" />
+          <span>{executableGlobalIds.length > 0 ? `项目授权 (${executableGlobalIds.length})` : validProjects.length > 0 ? "开启项目执行授权" : "项目授权"}</span>
+        </button>}
+      </div>}
+      {!id && !draft && !isGlobal && <div className="compose-options">
         <label className="compose-choice workspace-choice" data-bound={!!currentProject} title={currentProject?.name ?? "选择项目工作区"}>
           <Folder size={16} aria-hidden="true" />
-          <span aria-hidden="true">{currentProject?.name ?? "选择项目"}</span>
+          <span aria-hidden="true">{currentProject?.name ?? "普通聊天"}</span>
           <ChevronDown size={13} aria-hidden="true" />
           <select aria-label="会话项目" value={staleTarget ? "!" : currentProject?.id ?? ""} onChange={(event) => {
+            const value = event.target.value;
             setChoice(undefined);
-            setTarget(projects.find(project => project.id === event.target.value));
+            if (value === "__global__") { setManualMode(false); setTarget(undefined); setPolicy("chat"); return; }
+            setTarget(projects.find(project => project.id === value));
             setPolicy("chat");
           }}>
             {staleTarget && <option value="!" disabled>请重新选择工作区</option>}
+            <option value="__global__">切换全局统筹模式</option>
             <option value="">普通聊天（不绑定项目）</option>
-            {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+            {validProjects.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
           </select>
         </label>
         {strategy}
@@ -465,7 +537,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
       <button type="submit" aria-label={draft && !busy ? "重试发送" : "发送消息"}
         disabled={busy || pending || staleTarget || (staleChoice && !draft) || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
     </form>}
-    {smart && currentProject && picker && <ExecutionPicker key={currentProject.scope} project={currentProject}
+    {pickerProject && picker && <ExecutionPicker key={pickerProject.scope} project={pickerProject}
       act={(path, body) => api(path, { csrf, body })} changed={reloadProjects} selected={choice}
       choose={value => { setChoice(value); setPicker(false); }} close={() => setPicker(false)} />}
   </section>;
