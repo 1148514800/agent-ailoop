@@ -57,6 +57,7 @@ export type ExecutionPlan = {
   capabilities: ToolCapability[];
   proactiveOnly?: boolean;
   manualOnly?: boolean;
+  shortcut?: ModelProfile;
   provider?: DshProvider;
 };
 

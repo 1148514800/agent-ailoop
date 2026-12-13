@@ -157,10 +157,14 @@ export function planManagement(deps: {
 }) {
   async function changePlan(body: Record<string, unknown>, signal: AbortSignal) {
     const { id, name, agentId, model, effort, tasks, complexity, projects, enabled, priority, provider } = body;
-    const { manualScope } = body;
+    const { manualScope, shortcut, previousRevision } = body;
     const manual = manualScope !== undefined;
-    if ((manual && (typeof manualScope !== "string" || id !== "" || !Array.isArray(projects) || projects.length !== 1)) ||
-        Object.keys(body).length !== (provider === undefined ? 10 : 11) + Number(manual) || typeof id !== "string" || (id && !uuid.test(id)) ||
+    const editing = manual && id !== "";
+    if ((manual && (typeof manualScope !== "string" || !Array.isArray(projects) || projects.length !== 1)) ||
+        (shortcut !== undefined && (!manual || (shortcut !== "fast" && shortcut !== "strong"))) ||
+        (editing ? typeof previousRevision !== "string" : previousRevision !== undefined) ||
+        Object.keys(body).length !== (provider === undefined ? 10 : 11) + Number(manual) + Number(editing) + Number(shortcut !== undefined) ||
+        typeof id !== "string" || (id && !uuid.test(id)) ||
         typeof name !== "string" || !name.trim() || name.length > 80 || !name.isWellFormed() || /[\x00-\x1f\x7f]/.test(name) ||
         typeof agentId !== "string" || typeof model !== "string" || (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
         typeof effort !== "string" || !Array.isArray(tasks) || !tasks.length || tasks.length > TASK_TYPES.length ||
@@ -182,8 +186,31 @@ export function planManagement(deps: {
       if (!active.ruleExecutionOverrides) throw new RouterError(503, "请先启动此项目附带的中台。");
       const { snapshot, entries } = await readPlans();
       const existing = entries.find((entry) => entry.plan.id === id);
-      if (manual || existing?.plan.manualOnly) plan.manualOnly = true;
       if (id ? !existing : entries.length >= 50) throw new RouterError(409, "方案不存在或已达到本机方案数量上限。");
+      if (editing && existing) {
+        const prior = existing.plan;
+        const current = planRule(existing, rules, projects[0]);
+        if (!prior.enabled || prior.projects.length !== 1 || prior.projects[0] !== projects[0] ||
+            !current || executionVersion(current, rules) !== previousRevision || prior.shortcut !== shortcut) {
+          throw new RouterError(409, "执行方案已变更或属于其他项目。请刷新后重新选择。");
+        }
+        // The compact editor changes execution parameters only. Keep the current routing policy.
+        plan.tasks = prior.tasks;
+        plan.complexity = prior.complexity;
+        plan.priority = prior.priority;
+        plan.enabled = prior.enabled;
+        if (!prior.manualOnly) plan.name = prior.name;
+      }
+      if ((manual && !existing) || existing?.plan.manualOnly) plan.manualOnly = true;
+      if (existing?.plan.shortcut && projects.length !== 1) throw new RouterError(409, "会话档位只能用于一个项目。");
+      const tier = shortcut ?? existing?.plan.shortcut;
+      if (tier) {
+        if (entries.some(entry => entry !== existing && entry.plan.shortcut === tier && entry.plan.enabled &&
+            entry.plan.projects.includes(projects[0]) && plan.enabled)) {
+          throw new RouterError(409, "此项目已设置该档位，请刷新后编辑。");
+        }
+        plan.shortcut = tier;
+      }
       const secrets = await deps.secrets(hub);
       if (secrets.some((key) => [plan.name, plan.agentId, plan.model, ...plan.projects].some((field) => field.includes(key)))) {
         throw new RouterError(400, "方案包含本机凭据。");

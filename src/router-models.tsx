@@ -60,11 +60,12 @@ export function ModelPicker({ initial, models, disabled, defaultLabel = "继承 
   </>;
 }
 
-export function ModelProfileDialog({ project, act, close, saved }: {
+export function ModelProfileDialog({ project, act, close, saved, initialProfile }: {
+  initialProfile?: ModelProfile;
   project: RouterProject; act: Act; close(): void; saved(profile: ModelProfile): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [profile, setProfile] = useState<ModelProfile>("fast");
+  const [profile, setProfile] = useState<ModelProfile>(initialProfile ?? "fast");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [models, setModels] = useState<string[] | null>(null);

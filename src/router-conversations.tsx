@@ -1,5 +1,4 @@
-import { PlanDialog } from "./execution-plans.tsx";
-import { ExecutionPicker, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
+import { ExecutionPicker, tiers, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
 import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -218,7 +217,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
   const [target, setTarget] = useState(() => projects.find(({ id, scope, error }) => id === selected && scope && !error));
   const [message, setMessage] = useState("");
   const [choice, setChoice] = useState<ManualChoice>();
-  const [picker, setPicker] = useState<"select" | "create">();
+  const [picker, setPicker] = useState(false);
   const [policy, setPolicy] = useState<ExecutionPolicy>("chat");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -246,8 +245,12 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
   const revisionForChoice = choice && currentProject?.executionRevisions?.[choice.executionProfile];
   const staleChoice = smart && !!choice && (!selectedChoice || !revisionForChoice ||
     choice.executionRevision !== revisionForChoice);
-  const summary = choice && smart ? staleChoice ? "请重新选择执行组合" : executionLabel(selectedChoice!.config)
-    : "自动匹配" + (currentProject?.execution ? "　默认 " + executionLabel(currentProject.execution) : "");
+  const tier = choice?.tier && tiers[choice.tier];
+  const ChoiceIcon = tier ? tier.icon : choice ? Bot : Sparkles;
+  const modeLabel = tier ? tier.label : choice ? "自选" : "自动匹配";
+  const selectionLabel = choice ? staleChoice ? "请重新选择执行组合" : selectedChoice ? executionLabel(selectedChoice.config) : ""
+    : currentProject?.execution ? "默认 " + executionLabel(currentProject.execution) : "";
+  const summary = modeLabel + " · " + selectionLabel;
 
   async function action(work: () => Promise<void>) {
     setBusy(true);
@@ -275,7 +278,7 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
   function send(again?: Draft) {
     if (!again && !draft && staleChoice) return;
     const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
-      ...(smart && choice) };
+      ...(smart && choice && { executionProfile: choice.executionProfile, executionRevision: choice.executionRevision }) };
     if (busy || staleTarget || !next.content) return;
     follow.current = true;
     composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
@@ -426,8 +429,8 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
     {(!id || conversation?.archived === null) && <form className="conversation-compose" ref={composer} onSubmit={(event) => { event.preventDefault(); send(); }}>
       {smart && currentProject && !draft && <button type="button" className="execution-summary"
         data-stale={staleChoice} disabled={busy} title={summary} aria-label={"选择执行助手 · " + summary}
-        onClick={() => setPicker("select")}>
-        <Bot size={16} /><span>{summary}</span><ChevronDown size={14} />
+        onClick={() => setPicker(true)}>
+        <ChoiceIcon size={16} /><strong>{modeLabel}</strong><span>{selectionLabel}</span><ChevronDown size={14} />
       </button>}
       <textarea aria-label="会话消息" placeholder={id ? "继续对话…" : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
         onChange={(event) => setMessage(event.target.value)}
@@ -458,15 +461,8 @@ export function ConversationPanel({ csrf, id, sidebarTitle, task, projects, relo
       <button type="submit" aria-label={draft && !busy ? "重试发送" : "发送消息"}
         disabled={busy || pending || staleTarget || (staleChoice && !draft) || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
     </form>}
-    {smart && currentProject && picker === "select" && <ExecutionPicker project={currentProject}
-      selected={choice?.executionProfile} choose={value => { setChoice(value); setPicker(undefined); }}
-      close={() => setPicker(undefined)} create={() => setPicker("create")} />}
-    {smart && currentProject && picker === "create" && <PlanDialog projects={[currentProject]}
-      act={(path, body) => api(path, { csrf, body })} changed={reloadProjects} close={() => setPicker(undefined)}
-      manual={{ project: currentProject, use: (id, executionRevision) => {
-        setChoice({ executionProfile: "plan:" + id, executionRevision });
-        setPicker(undefined);
-        reloadProjects();
-      } }} />}
+    {smart && currentProject && picker && <ExecutionPicker key={currentProject.scope} project={currentProject}
+      act={(path, body) => api(path, { csrf, body })} changed={reloadProjects} selected={choice}
+      choose={value => { setChoice(value); setPicker(false); }} close={() => setPicker(false)} />}
   </section>;
 }
