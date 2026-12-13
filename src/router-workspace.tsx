@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderOpen, Folder, History, Plus, Search, SquarePen, FolderMinus, X } from "lucide-react";
 import { routerProjectOf } from "../shared/router.ts";
-import type { RouterHistory, RouterProject } from "../shared/router.ts";
+import type { GlobalTier, RouterHistory, RouterProject } from "../shared/router.ts";
 import type { State } from "../shared/types.ts";
 import { api, messageOf, runLabels, runStatus } from "./data.ts";
 import { mergeRuns } from "./model.ts";
@@ -20,6 +20,7 @@ export const taskTitle = (message: string, fallback: string) => {
 };
 
 export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offline: boolean) {
+  const [globalTiers, setGlobalTiers] = useState<GlobalTier[]>([]);
   const [projects, setProjects] = useState<RouterProject[]>([]);
   const [projectId, setProjectId] = useState(() => localStorage.getItem("autoloop-project") ?? "");
   const [classifierModel, setClassifierModel] = useState<string | null>(null);
@@ -40,10 +41,11 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
     if (waiting) return;
     const controller = new AbortController();
     setLoading(true); setProjectError("");
-    void api<{ projects: RouterProject[]; classifierModel: string | null }>("/router/projects", { signal: AbortSignal.any([controller.signal, epoch]) })
-      .then(({ projects, classifierModel }) => {
+    void api<{ globalTiers?: GlobalTier[]; projects: RouterProject[]; classifierModel: string | null }>("/router/projects", { signal: AbortSignal.any([controller.signal, epoch]) })
+      .then(({ projects, classifierModel, globalTiers }) => {
         if (controller.signal.aborted || epoch.aborted) return;
         setProjectSnapshot({ epoch, revision: state?.rulesRevision });
+        setGlobalTiers(globalTiers ?? []);
         setProjects(projects);
         setClassifierModel(classifierModel);
         setProjectId((id) => projects.find((item) => item.id === id && !item.error)?.id ??
@@ -100,7 +102,7 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
   }
 
   return {
-    projects: currentProjects, project, projectId, setProjectId, classifierModel, loading: projectsPending, projectError,
+    globalTiers, projects: currentProjects, project, projectId, setProjectId, classifierModel, loading: projectsPending, projectError,
     reloadProjects: () => { setLoading(true); setReload((value) => value + 1); },
     changeTitle(id: number, sidebar: RouterHistory["sidebar"]) {
       setCache(prev => {

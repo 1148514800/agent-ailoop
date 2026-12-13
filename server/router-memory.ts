@@ -167,7 +167,7 @@ export function createRouterMemory(options: {
             posted = true;
           }, prepared.planProof, prepared.configuration ? {
             version: prepared.configuration, directory: database.proactive.activity(row.requestId)?.automatic === 1 ? record.directoryIdentity! : undefined,
-          } : undefined,
+          } : undefined, prepared.autoTier,
         );
         if (result.action !== "execute") throw new Error("Unexpected Router decision");
         accepted = true;

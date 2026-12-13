@@ -29,8 +29,8 @@ function PolicyEditor({ csrf, page, projects, existing, close, saved }: {
   const [mode, setMode] = useState<ProactiveInput["mode"]>(existing?.mode ?? "notify");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const plans = projects.find(({ id }) => id === project)?.plans?.filter(({ enabled, execution }) =>
-    enabled && (mode === "auto" ? execution?.use === "codex-proactive" : execution?.use !== "codex-proactive")) ?? [];
+  const plans = projects.find(({ id }) => id === project)?.plans?.filter(({ enabled, execution, globalTier }) =>
+    !globalTier && enabled && (mode === "auto" ? execution?.use === "codex-proactive" : execution?.use !== "codex-proactive")) ?? [];
   const visible = page.sessions.find(({ id }) => id === session)?.projects ?? [];
 
   return <form className="conversation-turn conversation-control-form" onSubmit={(event) => {

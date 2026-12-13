@@ -149,13 +149,13 @@ export function TaskFields({ requirements, change }: { requirements: TaskRequire
 
 export function PlanDialog({ projects, act, close, changed, manual, initialPlanId }: {
   initialPlanId?: string;
-  manual?: { project: RouterProject; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut?: ModelProfile; use?(id: string, revision: string, automatic: boolean): void };
+  manual?: { project?: RouterProject; globalRevision?: string; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut?: ModelProfile; use?(id: string, revision: string, automatic: boolean): void };
   projects: RouterProject[]; act: Act; close(): void; changed(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<PlanData>();
   const [editing, setEditing] = useState(manual?.plan?.id ?? "");
-  const [agentId, setAgentId] = useState(manual?.plan?.agentId ?? manual?.initial?.agent ?? manual?.project.execution?.agent ?? "");
+  const [agentId, setAgentId] = useState(manual?.plan?.agentId ?? manual?.initial?.agent ?? manual?.project?.execution?.agent ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -200,7 +200,7 @@ export function PlanDialog({ projects, act, close, changed, manual, initialPlanI
       void api<{ agents: Record<string, AgentDefaults> }>("/router/agent-models").then(({ agents }) =>
         setData({ agents: Object.values(agents).filter(a => a.use === "codex" || a.use === "claude" ||
           (a.revision && (a.use === "dsh" || (a.use === "antigravity" && a.access === "full"))))
-          .map(defaults => ({ ...defaults, id: defaults.agent, defaults })), plans: manual.project.plans ?? [], dshCatalog: [] }))
+          .map(defaults => ({ ...defaults, id: defaults.agent, defaults })), plans: manual.project?.plans ?? [], dshCatalog: [] }))
         .catch(error => setError(messageOf(error)));
     } else void reload(initialPlanId).catch((error) => setError(messageOf(error)));
     void api<{ models: string[] }>("/router/model-options").then(({ models }) => setCatalog(models)).catch(() => setCatalog([]));
@@ -223,7 +223,7 @@ export function PlanDialog({ projects, act, close, changed, manual, initialPlanI
       <Button icon={X} className="icon-button" aria-label="关闭" onClick={close} disabled={busy} /></div>
     {!data && !error && <p className="muted">正在读取方案…</p>}
     {data && <>
-      {manual ? <p className="muted">{manual.project.name} · {manual.shortcut ? (manual.shortcut === "fast" ? "自动匹配时用于简单任务" : "自动匹配时用于复杂任务") : manual.plan && !manual.plan.manualOnly ?
+      {manual ? <p className="muted">{manual.project?.name ?? "全局默认"} · {manual.shortcut ? (manual.shortcut === "fast" ? "自动匹配时用于简单任务" : "自动匹配时用于复杂任务") : manual.plan && !manual.plan.manualOnly ?
         "更改也会用于此方案的自动匹配" : "可在高级模式中手动选择"}</p> :
       <label className="field">选择方案<select value={editing} disabled={busy} onChange={(event) => {
         setEditing(event.target.value);
@@ -252,12 +252,16 @@ export function PlanDialog({ projects, act, close, changed, manual, initialPlanI
         void perform(async () => {
           const saved = await act<{ id: string; executionRevision?: string }>("/router/plans", manual ? {
             ...body, name: [agent?.name, body.model || "默认模型", body.effort || "默认强度"].join(" · ").slice(0, 80),
-            ...(manual.shortcut && { shortcut: manual.shortcut }),
-            ...(manual.plan && { previousRevision: manual.project.executionRevisions?.["plan:" + manual.plan.id] }),
-            manualScope: manual.project.scope, tasks: TASK_TYPES, projects: [manual.project.id], complexity: "any", priority: 0, enabled: true,
+            tasks: TASK_TYPES, complexity: "any", priority: 0, enabled: true,
+            ...(manual.project ? {
+              ...(manual.shortcut && { shortcut: manual.shortcut }),
+              ...(manual.plan && { previousRevision: manual.project.executionRevisions?.["plan:" + manual.plan.id] }),
+              manualScope: manual.project.scope, projects: [manual.project.id],
+            } : { projects: [], globalTier: manual.shortcut, previousRevision: manual.globalRevision }),
           } : body);
           if (apiKey) apiKey.value = "";
           if (manual) {
+            if (!manual.project) { changed(); close(); return; }
             if (!saved.executionRevision) throw new Error("请刷新页面核对已保存的组合。");
             if (manual.use) manual.use(saved.id, saved.executionRevision, automatic);
             else { changed(); close(); }
@@ -287,6 +291,7 @@ export function PlanDialog({ projects, act, close, changed, manual, initialPlanI
             {(agent.use === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"]).map((level) => <option key={level}>{level}</option>)}
           </select></label>
         </div>}
+        {manual && !manual.project && <p className="muted">使用所选助手的现有权限，适用于同一设备上已有和新建的项目。项目单独设置优先。</p>}
         {manual ? <div className="dialog-actions">
           <Button type="button" onClick={close} disabled={busy}>取消</Button>
           <Button type="submit" variant={manual.use && manual.shortcut ? "default" : "primary"} busy={busy} disabled={!agent || loading}>{manual.use ? "保存并使用" : manual.shortcut ? "保存档位" : "保存组合"}</Button>

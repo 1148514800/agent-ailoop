@@ -11,10 +11,11 @@ import { configSnapshot, digest, metadataFile, parseRouterRules, readProjectMeta
   replaceConfig, projectScopeOf, ruleName, rulesFile, validProject, withProjectLock } from "./router-rule-config.ts";
 import { configuredDshRoute } from "./dsh-catalog.ts";
 import { prepareDshProvider, removeUnpublishedDshProvider, writeDshProvider } from "./dsh-provider.ts";
+import { profileRule } from "./router-profiles.ts";
 import { RouterError } from "./router.ts";
 import { validateAntigravityPlan } from "./local-agents.ts";
 
-type Entry = { plan: ExecutionPlan; variants: Record<string, string>; agentVersion: string; proofVersion?: 2; verified?: Record<string, ToolCapability[]> };
+type Entry = { follow?: string[]; plan: ExecutionPlan; variants: Record<string, string>; agentVersion: string; proofVersion?: 2; verified?: Record<string, ToolCapability[]> };
 const encode = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 const planFile = (file: string) => file + ".router-plans.json";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -63,14 +64,53 @@ function variant(base: Rule & { when: { source: string; types: string[] } }, pla
   };
 }
 
+export const globalRevision = (entry: Entry) => digest(JSON.stringify([entry.plan, entry.agentVersion]));
+
+// Global tiers are templates. An execution still needs an exact, project-bound Hub rule.
+function sameWorker(rules: Rules, project: string, agentId: string) {
+  const base = rules.rules.find(rule => rule.name === ruleName(project));
+  return !!base && !!rules.agents[agentId] && rules.agents[base.to]?.worker === rules.agents[agentId].worker;
+}
+
+function globalProjects(rules: Rules, agentId: string) {
+  return rules.rules.flatMap(({ name }) => {
+    const id = name === "ai-router" ? "default" : name.replace(/^ai-project-/, "");
+    return validProject(id) && ruleName(id) === name && sameWorker(rules, id, agentId) ? [id] : [];
+  });
+}
+
+export async function bindNewProjectTiers(raw: Rules, project: string) {
+  const rules = parseRouterRules(encode(raw));
+  const base = rules.rules.find(rule => rule.name === ruleName(project));
+  if (!base || !eventRule(base)) return;
+  for (const { plan, agentVersion } of (await readPlans()).entries) {
+    if (!plan.enabled || !plan.globalTier || !sameWorker(rules, project, plan.agentId) ||
+        agentVersion !== digest(JSON.stringify(rules.agents[plan.agentId]))) continue;
+    const candidate = variant(base, plan, rules, project);
+    if (overlaps(rules, candidate)) throw new RouterError(409, "全局档位与项目规则冲突。");
+    raw.rules.push(candidate);
+  }
+}
+
+export function effectiveTier(entries: Entry[], rules: Rules, project: string, tier: "fast" | "strong") {
+  const local = entries.find(({ plan }) => plan.enabled && plan.shortcut === tier &&
+    plan.projects.length === 1 && plan.projects[0] === project);
+  const global = entries.find(({ plan }) => plan.enabled && plan.globalTier === tier);
+  if (!global || !sameWorker(rules, project, global.plan.agentId)) return local;
+  const base = rules.rules.find(rule => rule.name === ruleName(project))!;
+  if (global.follow?.includes(projectScopeOf(project, base.cwd))) return global;
+  return local ?? (profileRule(rules, project, tier) ? undefined : global);
+}
+
 export function planRule(entry: Entry, rules: Rules, project: string) {
   const { plan } = entry;
   const base = rules.rules.find((item) => item.name === ruleName(project));
   const agent = rules.agents[plan.agentId];
   if (!base || !eventRule(base) || !agent || digest(JSON.stringify(agent)) !== entry.agentVersion) return undefined;
   const current = variant(base, plan, rules, project);
-  const expected = entry.variants[project] === current.name ? current : variant(base, plan, rules, project, true);
-  const registered = rules.rules.find((rule) => rule.name === entry.variants[project]);
+  const registeredName = plan.globalTier ? current.name : entry.variants[project];
+  const expected = registeredName === current.name ? current : variant(base, plan, rules, project, true);
+  const registered = rules.rules.find((rule) => rule.name === registeredName);
   if (JSON.stringify(expected) !== JSON.stringify(registered) || overlaps(rules, expected)) return undefined;
   return expected;
 }
@@ -87,7 +127,7 @@ export async function prepareAgentPlans(id: string, previous: Rules, raw: Rules)
     if (plan.agentId !== id || agentVersion === entry.agentVersion ||
         entry.agentVersion !== digest(JSON.stringify(previous.agents[id]))) return entry;
     const variants: Record<string, string> = Object.create(null);
-    for (const project of plan.projects) {
+    for (const project of plan.globalTier ? globalProjects(rules, id) : plan.projects) {
       if (!planRule(entry, previous, project)) continue;
       const base = rules.rules.find(rule => rule.name === ruleName(project));
       if (!base || !eventRule(base)) continue;
@@ -122,7 +162,9 @@ export function isProactiveAgent(agent: Rules["agents"][string] | undefined, hub
 
 export function matchingPlans(entries: Entry[], rules: Rules, project: string) {
   return entries.flatMap((entry) => {
-    if (!entry.plan.enabled || !entry.plan.projects.includes(project)) return [];
+    if (!entry.plan.enabled || (entry.plan.globalTier
+      ? effectiveTier(entries, rules, project, entry.plan.globalTier) !== entry
+      : !entry.plan.projects.includes(project))) return [];
     const rule = planRule(entry, rules, project);
     const plan = { ...entry.plan, capabilities: entry.verified?.[project] ?? [],
       ...(rules.agents[entry.plan.agentId]?.use === "codex-proactive" && { proactiveOnly: true }) };
@@ -155,20 +197,59 @@ export function planManagement(deps: {
   confirm(hub: Hub, rules: Rules, file: string, raw: string): Promise<void>;
   secrets(hub: Hub): Promise<string[]>;
 }) {
+  async function changeTierSource(body: Record<string, unknown>, signal: AbortSignal) {
+    const { projectId, scope, tier, inherit, revision, localRevision } = body;
+    if (Object.keys(body).length !== 6 || !validProject(projectId) || typeof scope !== "string" ||
+        (tier !== "fast" && tier !== "strong") || typeof inherit !== "boolean" ||
+        typeof revision !== "string" || typeof localRevision !== "string") {
+      throw new RouterError(400, "请核对项目和档位。");
+    }
+    const file = rulesFile();
+    return withProjectLock(file, signal, async () => {
+      const hub = await deps.hub();
+      const before = await configSnapshot(file);
+      if (!before) throw new RouterError(503, "找不到规则文件。");
+      const rules = parseRouterRules(before.raw);
+      await deps.validate(rules, projectId, hub.source.name);
+      const base = rules.rules.find(rule => rule.name === ruleName(projectId))!;
+      const { entries, snapshot } = await readPlans();
+      const global = entries.find(({ plan }) => plan.enabled && plan.globalTier === tier);
+      const local = entries.find(({ plan }) => plan.enabled && plan.shortcut === tier && plan.projects.includes(projectId));
+      const prior = local ? planRule(local, rules, projectId) : profileRule(rules, projectId, tier);
+      if (!global || !prior || executionVersion(prior, rules) !== localRevision || globalRevision(global) !== revision ||
+          !sameWorker(rules, projectId, global.plan.agentId) || !planRule(global, rules, projectId) ||
+          projectScopeOf(projectId, base.cwd) !== scope ||
+          readProjectMetadata(await configSnapshot(metadataFile(file))).get(projectId)?.removed) {
+        throw new RouterError(409, "项目或档位已变化，请刷新后核对。");
+      }
+      const next = new Set(global.follow);
+      if (inherit) next.add(scope); else next.delete(scope);
+      global.follow = [...next];
+      await replaceConfig(planFile(file), snapshot, encode(entries), async () => {
+        await deps.guard(hub, rules, signal);
+        if ((await configSnapshot(file))?.raw !== before.raw) throw new RouterError(409, "项目配置已变化，请刷新。");
+      });
+      return { inherit };
+    });
+  }
+
   async function changePlan(body: Record<string, unknown>, signal: AbortSignal) {
     const { id, name, agentId, model, effort, tasks, complexity, projects, enabled, priority, provider } = body;
-    const { manualScope, shortcut, previousRevision } = body;
+    const { manualScope, shortcut, previousRevision, globalTier } = body;
+    const global = globalTier !== undefined;
     const manual = manualScope !== undefined;
-    const editing = manual && id !== "";
-    if ((manual && (typeof manualScope !== "string" || !Array.isArray(projects) || projects.length !== 1)) ||
+    const editing = (manual || global) && id !== "";
+    if ((global && ((globalTier !== "fast" && globalTier !== "strong") || manual || shortcut !== undefined ||
+        enabled !== true || complexity !== "any" || priority !== 0 || !Array.isArray(tasks) || !TASK_TYPES.every(t => tasks.includes(t)))) ||
+        (manual && (typeof manualScope !== "string" || !Array.isArray(projects) || projects.length !== 1)) ||
         (shortcut !== undefined && (!manual || (shortcut !== "fast" && shortcut !== "strong"))) ||
         (editing ? typeof previousRevision !== "string" : previousRevision !== undefined) ||
-        Object.keys(body).length !== (provider === undefined ? 10 : 11) + Number(manual) + Number(editing) + Number(shortcut !== undefined) ||
+        Object.keys(body).length !== (provider === undefined ? 10 : 11) + Number(manual || global) + Number(editing) + Number(shortcut !== undefined) ||
         typeof id !== "string" || (id && !uuid.test(id)) ||
         typeof name !== "string" || !name.trim() || name.length > 80 || !name.isWellFormed() || /[\x00-\x1f\x7f]/.test(name) ||
         typeof agentId !== "string" || typeof model !== "string" || (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
         typeof effort !== "string" || !Array.isArray(tasks) || !tasks.length || tasks.length > TASK_TYPES.length ||
-        !tasks.every((task) => TASK_TYPES.includes(task)) || !Array.isArray(projects) || !projects.length || projects.length > 25 ||
+        !tasks.every((task) => TASK_TYPES.includes(task)) || !Array.isArray(projects) || (global ? projects.length !== 0 : !projects.length || projects.length > 25) ||
         !projects.every(validProject) || typeof enabled !== "boolean" || typeof priority !== "number" ||
         !Number.isInteger(priority) || priority < 0 || priority > 100 ||
         (complexity !== "simple" && complexity !== "complex" && complexity !== "any")) {
@@ -186,8 +267,14 @@ export function planManagement(deps: {
       if (!active.ruleExecutionOverrides) throw new RouterError(503, "请先启动此项目附带的中台。");
       const { snapshot, entries } = await readPlans();
       const existing = entries.find((entry) => entry.plan.id === id);
-      if (id ? !existing : entries.length >= 50) throw new RouterError(409, "方案不存在或已达到本机方案数量上限。");
-      if (editing && existing) {
+      if (id ? !existing : !global && entries.filter(entry => !entry.plan.globalTier).length >= 50) throw new RouterError(409, "方案不存在或已达到本机方案数量上限。");
+      if (existing && existing.plan.globalTier !== globalTier) throw new RouterError(409, "不可更改方案的全局作用范围。");
+      if (globalTier === "fast" || globalTier === "strong") {
+        if (entries.some(entry => entry !== existing && entry.plan.globalTier === globalTier) ||
+            (existing && globalRevision(existing) !== previousRevision)) throw new RouterError(409, "全局档位已变化，请刷新后重新设置。");
+        plan.globalTier = globalTier;
+        plan.manualOnly = true;
+      } else if (editing && existing) {
         const prior = existing.plan;
         const current = planRule(existing, rules, projects[0]);
         if (!prior.enabled || prior.projects.length !== 1 || prior.projects[0] !== projects[0] ||
@@ -216,7 +303,7 @@ export function planManagement(deps: {
         throw new RouterError(400, "方案包含本机凭据。");
       }
       const agent = Object.hasOwn(rules.agents, agentId) && rules.agents[agentId];
-      if (!agent || (manual && (agent.use === "codex-proactive" || (agent.use === "dsh" && agent.worker !== hub.localWorker))) || !(LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) || isProactiveAgent(agent, hub)) ||
+      if (!agent || ((manual || global) && (agent.use === "codex-proactive" || (agent.use === "dsh" && agent.worker !== hub.localWorker))) || !(LOCAL_AGENT_KINDS.some((kind) => kind === agent.use) || isProactiveAgent(agent, hub)) ||
           (agent.use !== "dsh" && provider !== undefined) ||
           (agent.use === "dsh" && provider === undefined && (model || effort)) ||
           (agent.use !== "dsh" && effort && !(agent.use === "codex" ? CODEX_EFFORTS.includes(effort as typeof CODEX_EFFORTS[number])
@@ -248,12 +335,17 @@ export function planManagement(deps: {
       const agentVersion = digest(JSON.stringify(agent));
       const variants: Record<string, string> = Object.create(null);
       const rawRules = JSON.parse(before.raw);
-      for (const project of plan.projects) {
+      for (const project of global ? globalProjects(rules, plan.agentId) : plan.projects) {
         if (metadata.get(project)?.removed) {
+          if (global) continue;
           if (!enabled && existing?.plan.projects.includes(project)) continue;
           throw new RouterError(409, "所选项目已移除。");
         }
-        await deps.validate(rules, project, hub.source.name);
+        if (global) {
+          // Dormant or invalid workspaces cannot receive a new rule.
+          try { await deps.validate(rules, project, hub.source.name); }
+          catch (error) { if (error instanceof RouterError && error.status === 409) continue; throw error; }
+        } else await deps.validate(rules, project, hub.source.name);
         const base = rules.rules.find((rule) => rule.name === ruleName(project))!;
         if (!eventRule(base)) throw new RouterError(409, "项目规则不是事件规则。");
         if (manual && projectScopeOf(project, base.cwd) !== manualScope) throw new RouterError(409, "项目工作区已变更，请重新选择项目。");
@@ -273,7 +365,11 @@ export function planManagement(deps: {
       const result = { id: plan.id, ...(manual && {
         executionRevision: executionVersion(prepared.rules.find(rule => rule.name === variants[plan.projects[0]])!, prepared),
       }) };
-      const next = [...entries.filter((entry) => entry !== existing), { plan, variants, agentVersion, verified, proofVersion: 2 as const }];
+      const retained = entries.filter(entry => entry !== existing).map(entry =>
+        manual && shortcut && entry.plan.globalTier === shortcut && entry.follow
+          ? { ...entry, follow: entry.follow.filter(scope => scope !== manualScope) } : entry);
+      const next = [...retained, { plan, variants, agentVersion, verified, proofVersion: 2 as const,
+        ...(existing?.follow && { follow: existing.follow }) }];
       if (route?.create) await writeDshProvider(route.provider, route.secret, model, effort, route.imported);
       const sidecar = planFile(file);
       const revision = rulesRevision(prepared);
@@ -331,5 +427,5 @@ export function planManagement(deps: {
       return { capabilities };
     });
   }
-  return { changePlan, verifyPlan };
+  return { changePlan, changeTierSource, verifyPlan };
 }

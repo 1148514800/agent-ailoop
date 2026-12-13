@@ -161,6 +161,7 @@ const routerActions = new Map<string, RouterAction>([
   ["POST /api/router/message", (router, signal, body) => router(body, signal, "auto")],
   ["POST /api/router/task", (router, signal, body) => router(body, signal, "direct")],
   ["POST /api/router/plans", (router, signal, body) => router.changePlan(body, signal)],
+  ["POST /api/router/plans/source", (router, signal, body) => router.changeTierSource(body, signal)],
   ["POST /api/router/plans/probe", (router, signal, body, origin) => router.planProbe(body, signal, origin)],
   ["POST /api/router/plans/verify", (router, signal, body) => router.verifyPlan(body, signal)],
   ["POST /api/router/projects", (router, signal, body) => router.changeProject("create", body, signal)],

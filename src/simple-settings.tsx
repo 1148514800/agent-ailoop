@@ -11,7 +11,7 @@ import type { RouterWorkspace } from "./router-workspace.tsx";
 import type { Act } from "./runs.tsx";
 import { PlanDialog } from "./execution-plans.tsx";
 import { TierDialog, executionLabel, projectChoices, tierChoice, tiers, type TierEditor } from "./conversation-execution.tsx";
-import { MODEL_PROFILES, type ExecutionPlan, type RouterProject } from "../shared/router.ts";
+import { MODEL_PROFILES, type ExecutionPlan, type GlobalTier, type ModelProfile, type RouterProject } from "../shared/router.ts";
 import { Button, Heading, Panel, Select, TextLink } from "./ui.tsx";
 
 type Setup = {
@@ -22,46 +22,78 @@ type Setup = {
   addProject(agent?: string): void;
 };
 
-function ProjectTiers({ project, act, changed }: { project: RouterProject; act: Act; changed(): void }) {
-  const [editing, edit] = useState<{ project: RouterProject; editor: TierEditor }>();
-  const choices = projectChoices(project);
+function ProjectTiers({ project, defaults, act, changed }: {
+  project?: RouterProject; defaults: GlobalTier[]; act: Act; changed(): void;
+}) {
+  const [editing, edit] = useState<{ project: RouterProject; editor: TierEditor } | { tier: ModelProfile; current?: GlobalTier }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const choices = project ? projectChoices(project) : [];
   return <>
     {MODEL_PROFILES.map(tier => {
       const { label, icon: Icon } = tiers[tier];
-      const { item, suggested, editor } = tierChoice(choices, tier);
-      const saved = item && !suggested ? item.config : undefined;
-      const details = saved ? executionLabel(saved) : "未设置";
-      const action = saved ? "编辑" : "设置";
+      const name = tier === "fast" ? "Fast" : "Strong";
+      const { item, local, editor } = tierChoice(choices, tier);
+      const current = defaults.find(entry => entry.plan.globalTier === tier);
+      const inherited = !!item?.plan?.globalTier;
+      const saved = project ? (inherited ? item?.config : local?.config) : current?.execution;
+      const details = saved ? executionLabel(saved) : current ? "此项目无法使用全局档位" : "未设置";
+      const action = inherited ? "自定义" : saved ? "编辑" : "设置";
+      const source = inherited ? "恢复项目设置" : "跟随全局";
+      const switchSource = async () => {
+        if (!project || !current || !local) return;
+        setBusy(true); setError("");
+        try {
+          await act("/router/plans/source", { projectId: project.id, scope: project.scope, tier, inherit: !inherited,
+            revision: current.revision, localRevision: project.executionRevisions?.[local.id] });
+          changed();
+        } catch (err) { setError(err instanceof Error ? err.message : "切换失败，请刷新后重试。"); }
+        finally { setBusy(false); }
+      };
+      const badge = project && saved ? inherited ? "跟随全局" : "项目自定义" : tier === "fast" ? "简单任务" : "复杂任务";
       return <div key={tier} className="assistant-row saved-agent">
         <span className="assistant-avatar" data-kind={tier}><Icon size={18} /></span>
         <div className="assistant-label">
-          <strong>{label}<span>{tier === "fast" ? "简单任务" : "复杂任务"}</span></strong>
+          <strong>{label}<span>{badge}</span></strong>
           <small title={details}>{details}</small>
+          {project && local && current && project.execution?.worker === current.execution.worker &&
+            <button className="tier-source" aria-label={name + " " + source} disabled={busy} onClick={switchSource}>{source}</button>}
         </div>
-        <Button aria-label={action + (tier === "fast" ? " Fast" : " Strong")}
-          onClick={() => edit({ project, editor })}>{action}</Button>
+        <Button aria-label={action + " " + name} disabled={busy}
+          onClick={() => edit(project ? { project, editor } : { tier, current })}>{action}</Button>
       </div>;
     })}
-    {editing && <TierDialog {...editing} act={act} changed={changed} close={() => edit(undefined)} />}
+    {error && <p role="alert">{error}</p>}
+    {editing && ("project" in editing
+      ? <TierDialog {...editing} act={act} changed={changed} close={() => edit(undefined)} />
+      : <PlanDialog projects={[]} act={act} changed={changed} close={() => edit(undefined)}
+          manual={{ shortcut: editing.tier, plan: editing.current?.plan, globalRevision: editing.current?.revision }} />)}
   </>;
 }
 
 export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work" | "live" | "act"> & { simple: boolean }) {
+  const [individual, setIndividual] = useState(false);
   const [selected, select] = useState("");
   const [editor, edit] = useState<{ project: RouterProject; plan?: ExecutionPlan } | { all: true; id?: string }>();
   const projects = work.projects.filter(item => item.scope && !item.error);
   const project = projects.find(item => item.id === (selected || work.projectId)) ?? projects[0];
-  const plans = project?.plans?.filter(plan => !plan.proactiveOnly && plan.enabled) ?? [];
+  const plans = project?.plans?.filter(plan => !plan.globalTier && !plan.proactiveOnly && plan.enabled) ?? [];
   const close = () => edit(undefined);
-  const ready = !!project && !work.loading && !work.projectError;
+  const global = simple && !individual;
+  const ready = (global || !!project) && !work.loading && !work.projectError;
   return <>
     <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} />
     <Panel icon={Layers} title={simple ? "项目档位" : "执行组合"} className={simple ? "tier-settings" : "combination-settings"}
       extra={!simple && <Button icon={Plus} disabled={!ready} onClick={() => edit({ project })}>新增组合</Button>}>
       <div className="agent-library">
-        {project && <Select label="所属项目" choices={projects.map(item => [item.id, item.name])} value={project.id} onChange={select} />}
+        {simple && <div className="tier-scope" role="group" aria-label="档位范围">
+          <button aria-pressed={global} onClick={() => setIndividual(false)}>全局默认</button>
+          <button aria-pressed={individual} onClick={() => setIndividual(true)}>项目单独设置</button>
+        </div>}
+        {global && <p className="muted">同一设备上的新旧项目默认跟随全局，项目单独设置优先。</p>}
+        {!global && project && <Select label="所属项目" choices={projects.map(item => [item.id, item.name])} value={project.id} onChange={select} />}
         {!ready ? <p className="muted">{work.projectError || (work.loading ? "正在读取项目…" : "添加项目后即可配置执行方式。")}</p> :
-          simple ? <ProjectTiers project={project} act={act} changed={work.reloadProjects} /> :
+          simple ? <ProjectTiers key={global ? "" : project.id} defaults={work.globalTiers} project={global ? undefined : project} act={act} changed={work.reloadProjects} /> :
           !plans.length ? <p className="muted">这个项目还没有保存的组合。</p> : plans.map(plan => {
             const { name, model, effort, use } = plan.execution;
             const label = plan.shortcut ? (plan.shortcut === "fast" ? "Fast" : "Strong") + " · " + name :
@@ -183,7 +215,7 @@ export function Help({ simple }: { simple: boolean }) {
       <Panel title="常见问题"><div className="setup-copy">
         <details><summary>为什么任务没有执行或一直等待？</summary><p>检查 AI 是否已配置、项目目录是否仍可访问，以及执行助手是否在线。等候期间可在任务里查看执行详情。</p></details>
         <details><summary>为什么需要确认？</summary><p>助手需要你补充信息或决定下一步。提交答复后，已配置的任务会按原流程继续。</p></details>
-        <details><summary>如何更换模型或助手？</summary><p>进入「设置 → 执行助手」修改助手默认值。在「项目档位」选择项目，设置 Fast 和 Strong。普通执行组合可在高级模式的「运行设置」中管理。</p></details>
+        <details><summary>如何更换模型或助手？</summary><p>进入「设置 → 执行助手」修改助手默认值。在「项目档位」设置全局 Fast 和 Strong。需要例外时选择「项目单独设置」。普通执行组合可在高级模式的「运行设置」中管理。</p></details>
         <details><summary>如何查看详细执行过程？</summary><p>打开历史任务，点击「查看执行详情」，再选择具体执行记录。</p></details>
         <details><summary>如何启动与关闭系统？</summary><p>Windows 和 macOS 使用项目根目录的启动与关闭脚本。通过终端启动的控制台可用 Ctrl+C 停止。</p></details>
       </div></Panel>

@@ -22,7 +22,7 @@ import { routerRecords } from "./router-records.ts";
 import { agentNameTaken, discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
 import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
 import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
-import { executionVersion, prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { globalRevision, effectiveTier, executionVersion, prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -271,7 +271,16 @@ export function createRouter(options: {
     entries.sort((a, b) => a.id === "default" ? -1 : b.id === "default" ? 1 : a.id.localeCompare(b.id));
     const classifier = await options.config().catch(() => null);
     const { entries: plans } = await readPlans();
-    return { classifierModel: classifier ? redactText(classifier.model, [...secrets, classifier.key].filter(Boolean)) : null,
+    const globalTiers = plans.flatMap(entry => {
+      const { plan } = entry;
+      if (!plan.globalTier || !plan.enabled) return [];
+      const agent = rules.agents[plan.agentId];
+      const config = agent && executionConfig(rules, plan.agentId, { model: plan.model || null, effort: plan.effort || null,
+        ...(plan.provider && { providerRef: plan.provider.ref }) });
+      if (!config || secrets.some(key => [plan.name, plan.agentId, plan.model].some(field => field.includes(key)))) return [];
+      return [{ plan, execution: publicExecution(config, secrets), revision: globalRevision(entry) }];
+    });
+    return { globalTiers, classifierModel: classifier ? redactText(classifier.model, [...secrets, classifier.key].filter(Boolean)) : null,
       projects: await Promise.all(entries.map(async (entry) => {
       const error = await validateProject(rules, entry.id, hub.source.name).then(() => revisionError, (error: RouterError) => error.message);
       if (error) return { ...entry, error };
@@ -295,14 +304,14 @@ export function createRouter(options: {
   async function proactiveBinding(projectId: string, profile: string) {
     const [rules, hub, { entries }] = await Promise.all([loadRules(), loadSource(), readPlans()]);
     const selected = profile === "default" ? projectRule(rules, projectId)
-      : matchingPlans(entries, rules, projectId).find(({ plan }) => "plan:" + plan.id === profile)?.rule;
+      : matchingPlans(entries, rules, projectId).find(({ plan }) => !plan.globalTier && "plan:" + plan.id === profile)?.rule;
     const agent = selected && rules.agents[selected.to];
     if (!selected || !agent) throw new RouterError(409, "主动工作执行方案不可用。");
     return { version: executionVersion(selected, rules), access: agent.access ?? "edit",
       readOnly: isPlanChoice(profile) && isProactiveAgent(agent, hub) };
   }
 
-  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; expectedPlan?: string; proactive?: { version: string; directory?: string }; posting?(): void }) {
+  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; autoTier?: "fast" | "strong"; expectedPlan?: string; proactive?: { version: string; directory?: string }; posting?(): void }) {
     const { requestId, message, needsPlan, projectScope } = body;
     const choice = body.executionProfile === undefined ? "default" : body.executionProfile;
     const projectId = body.projectId === undefined && mode === "auto" ? "default" : body.projectId;
@@ -445,7 +454,14 @@ export function createRouter(options: {
             checkScope(rules);
             const baseRoute = await validateProject(rules, projectId, source.name);
             const active = await guardRevision(hub, rules, signal, !!remote?.expectedPlan);
-            const plans = matchingPlans((await readPlans()).entries, rules, projectId);
+            const { entries } = await readPlans();
+            if (remote?.autoTier) {
+              const tier = effectiveTier(entries, rules, projectId, remote.autoTier);
+              if ((tier ? "plan:" + tier.plan.id : remote.autoTier) !== choice) {
+                throw new RouterError(409, "自动匹配档位已变更，请重新提交。");
+              }
+            }
+            const plans = matchingPlans(entries, rules, projectId);
             const selectedPlan = requirements && choosePlan(plans, requirements, saved?.profile ?? choice, !!probe);
             if (selectedPlan) {
               const agent = rules.agents[selectedPlan.plan.agentId];
@@ -570,7 +586,7 @@ export function createRouter(options: {
         const catalog = await antigravityCatalog(rules.agents[id].program, signal);
         return [id, { ...catalog, models: catalog.models.filter(({ id }) => safe([id])) }] as const;
       }))]);
-    return { agents, dshCatalog: dshModels, antigravityCatalogs: Object.fromEntries(agyModels), plans: saved.entries.map(({ plan }) => plan)
+    return { agents, dshCatalog: dshModels, antigravityCatalogs: Object.fromEntries(agyModels), plans: saved.entries.map(({ plan }) => plan).filter(plan => !plan.globalTier)
       .filter((plan) => safe([plan.name, plan.agentId, plan.model, ...plan.projects])) };
   }
 
@@ -693,10 +709,9 @@ export function createRouter(options: {
     const tier = requirements.complexity === "simple" ? "fast" as const : "strong" as const;
     const rules = await loadRules();
     const { entries } = await readPlans();
-    const configured = entries.find(({ plan }) => plan.enabled && plan.shortcut === tier &&
-      plan.projects.length === 1 && plan.projects[0] === projectId);
+    const configured = effectiveTier(entries, rules, projectId, tier);
     if (configured) {
-      const match = matchingPlans([configured], rules, projectId)[0];
+      const match = matchingPlans(entries, rules, projectId).find(({ plan }) => plan.id === configured.plan.id);
       if (!match || match.plan.proactiveOnly) throw new RouterError(409, "项目档位已失效，请重新设置后提交。");
       const { plan, rule } = match;
       if (!plan.tasks.includes(requirements.type) || !requirements.tools.every(tool => plan.capabilities.includes(tool))) return;
@@ -856,8 +871,8 @@ export function createRouter(options: {
     }
   }
 
-  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string, proactive?: { version: string; directory?: string }) =>
-    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan, proactive });
+  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string, proactive?: { version: string; directory?: string }, autoTier?: "fast" | "strong") =>
+    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan, proactive, autoTier });
 
   const memoryTarget = async () => memoryHubIdentity(await loadSource());
 

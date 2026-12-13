@@ -15,6 +15,7 @@ export type RouterProject = {
   profiles?: Partial<Record<ModelProfile, ExecutionConfig>>;
   plans?: (ExecutionPlan & { execution: ExecutionConfig })[];
 };
+export type GlobalTier = { plan: ExecutionPlan; execution: ExecutionConfig; revision: string };
 export type RouterProjectOptions = { agents: { id: string; name: string }[] };
 export type RouterMode = "auto" | "direct";
 
@@ -58,6 +59,7 @@ export type ExecutionPlan = {
   proactiveOnly?: boolean;
   manualOnly?: boolean;
   shortcut?: ModelProfile;
+  globalTier?: ModelProfile;
   provider?: DshProvider;
 };
 

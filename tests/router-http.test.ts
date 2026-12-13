@@ -641,6 +641,54 @@ test("versioned profiles reach the Worker with the selected model, effort and pr
   }
 });
 
+test("global tiers respect native overrides, worker boundaries, session checks and stale revisions", async () => {
+  const file = process.env.AGENT_AUTOLOOP_RULES!;
+  const original = await readFile(file, "utf8");
+  const sidecar = file + ".router-plans.json";
+  const prior = await readFile(sidecar, "utf8").catch(() => null);
+  const config = JSON.parse(original);
+  config.agents.primary = { name: "Primary", use: "codex", worker: "profile-worker", access: "read" };
+  config.agents.other = { ...config.agents.primary, name: "Other", worker: "other-worker" };
+  config.rules = [{ ...rule, to: "primary" }, { ...rule, name: "ai-project-other", to: "other",
+    when: { source: rule.when.source, types: ["router.project.other.*"] } }];
+  const api = (path: string, body?: object, token = csrf) => fetch(base + "/api/router/" + path, {
+    headers: { cookie, origin: base, "content-type": "application/json", "x-console-csrf": token },
+    ...(body && { method: "POST", body: JSON.stringify(body) }),
+  });
+  const draft = { id: "", globalTier: "fast", name: "Global", model: "shared-model", agentId: "primary", effort: "low",
+    tasks: ["coding", "general", "research", "operation"], complexity: "any", priority: 0, enabled: true, projects: [] };
+  try {
+    await writeFile(file, JSON.stringify(config));
+    hubRuntime.reloadRules();
+    assert.equal((await api("projects/profile", { projectId: "default", profile: "fast", model: "own", effort: "low" })).status, 200);
+    assert.equal((await api("plans", { ...draft, projects: ["other"] })).status, 400);
+    assert.equal((await api("plans", draft)).status, 200);
+    assert.equal((await api("plans", draft)).status, 409);
+    const { globalTiers: [global], projects: [primary, other] } = await (await api("projects")).json();
+    assert.equal(primary.profiles.fast.model, "own");
+    assert.equal(primary.plans.length, 0);
+    assert.equal(other.error, undefined);
+    assert.equal(other.plans.length, 0);
+    assert.equal((await api("plans", { ...draft, id: global.plan.id, previousRevision: "stale" })).status, 409);
+    const source = { projectId: "default", scope: primary.scope, tier: "fast", inherit: true,
+      revision: global.revision, localRevision: primary.executionRevisions.fast };
+    assert.equal((await api("plans/source", source, "wrong")).status, 403);
+    assert.equal((await api("plans/source", { ...source, scope: other.scope })).status, 409);
+    assert.equal((await api("plans/source", { ...source, localRevision: "stale" })).status, 409);
+    assert.equal((await api("plans/source", source)).status, 200);
+    const inherited = (await (await api("projects")).json()).projects[0];
+    assert.equal(inherited.plans[0].execution.model, "shared-model");
+    assert.equal((await api("plans/source", { ...source, inherit: false })).status, 200);
+    const restored = (await (await api("projects")).json()).projects[0];
+    assert.equal(restored.plans.length, 0);
+    assert.equal(restored.profiles.fast.model, "own");
+  } finally {
+    await writeFile(file, original);
+    if (prior === null) await rm(sidecar, { force: true }); else await writeFile(sidecar, prior);
+    hubRuntime.reloadRules();
+  }
+});
+
 test("named plans bind each Run to the selected agent revision and reject unverified computer tools", async () => {
   const disk = process.env.AGENT_AUTOLOOP_RULES!;
   const config = JSON.parse(await readFile(disk, "utf8"));

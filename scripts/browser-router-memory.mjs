@@ -226,6 +226,8 @@ try {
   await combinations.getByLabel("所属项目").selectOption("default");
   assert.equal(await combinations.getByText(/fixture-chat-model/).count(), 0);
   await mode("切换简洁模式").click();
+  const tierTab = name => tierSettings.getByRole("button", { name, exact: true });
+  await tierTab("项目单独设置").click();
   await tierSettings.getByLabel("所属项目").selectOption("game-box");
   assert.equal(await combinations.count(), 0);
   assert.equal(await tierSettings.getByText(/fixture-chat-model/).count(), 0);
@@ -818,6 +820,63 @@ try {
   assert.equal((await hub.claimRouter(true)).job, null);
   console.log("通过。项目会话按难度匹配 Fast / Strong，手动选择优先，待确认时配置变更会阻止派发。");
   await page.goto(original);
+  await page.goto(base + "/#settings");
+  await tierTab("全局默认").click();
+  for (const name of ["Fast", "Strong"]) {
+    await tierTab("设置 " + name).click();
+    const dialog = name === "Fast" ? fastEditor : strongEditor;
+    await dialog.getByLabel("绑定 Agent").selectOption("router-codex");
+    await dialog.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
+    await dialog.getByLabel("自定义模型 ID").fill("global-" + name.toLowerCase());
+    await saveCombo(dialog, "保存档位");
+    await tierSettings.getByText(new RegExp("global-" + name.toLowerCase())).waitFor();
+  }
+  if (process.argv.includes("--screenshots")) {
+    await tierSettings.screenshot({ path: join(output, "global-tier-settings.png") });
+  }
+  const loadTiers = async () => (await page.request.get(base + "/api/router/projects")).json();
+  const snapshot = await loadTiers();
+  assert.equal(snapshot.globalTiers.length, 2);
+  const inheritedPlans = (snapshot, id) => snapshot.projects.find(p => p.id === id).plans.filter(p => p.globalTier);
+  assert.equal(inheritedPlans(snapshot, "default").length, 2);
+  assert.equal(inheritedPlans(snapshot, "game-box").length, 0);
+  const addedDir = join(sandbox, "global-test");
+  await mkdir(addedDir);
+  const addedProject = await request(base + "/api/router/projects", { name: "global-test", directory: addedDir, agentId: "router-codex" });
+  assert.ok(addedProject.ok(), await addedProject.text());
+  assert.equal(inheritedPlans(await loadTiers(), "global-test").length, 2);
+  await page.reload();
+  await tierTab("项目单独设置").click();
+  await tierSettings.getByLabel("所属项目").selectOption("game-box");
+  await tierSettings.getByText(/changed-model/).waitFor();
+  await tierTab("Fast 跟随全局").click();
+  await tierSettings.getByText(/global-fast/).waitFor();
+  await tierSettings.getByText(/changed-strong/).waitFor();
+  if (process.argv.includes("--screenshots")) {
+    await tierSettings.screenshot({ path: join(output, "project-tier-settings.png") });
+  }
+  await tierTab("Fast 恢复项目设置").click();
+  await tierSettings.getByText(/changed-model/).waitFor();
+  await tierTab("Fast 跟随全局").click();
+  await tierSettings.getByText(/global-fast/).waitFor();
+  await tierTab("全局默认").click();
+  await tierTab("编辑 Fast").click();
+  await fastEditor.getByLabel("思考强度").selectOption("medium");
+  await saveCombo(fastEditor, "保存档位");
+  await tierSettings.getByText(/global-fast.*medium/).waitFor();
+  const changedTiers = await loadTiers();
+  assert.equal(inheritedPlans(changedTiers, "game-box")[0].effort, "medium");
+  assert.equal(inheritedPlans(changedTiers, "global-test").find(p => p.globalTier === "fast").effort, "medium");
+  await page.goto(original);
+  await assistant.click();
+  await fast.filter({ hasText: /跟随全局.*global-fast/ }).waitFor();
+  await chooser.getByRole("button", { name: /自动匹配/ }).click();
+  const globalTask = await send("发起第二个隔离任务", true);
+  assert.equal(globalTask.turn.autoTier, "fast");
+  const inheritedJob = (await hub.claimRouter()).job;
+  assert.deepEqual([inheritedJob.agent.id, inheritedJob.agent.model, inheritedJob.agent.effort], ["router-codex", "global-fast", "medium"]);
+  await hub.finish(inheritedJob, { outcome: "done", summary: "全局档位已验证" });
+  console.log("通过。全局档位覆盖新旧项目，单档跟随与恢复、全局修改和自动派发正常。");
   const old = join(home, "game-box");
   await rename(old, old + "-old");
   await mkdir(old);

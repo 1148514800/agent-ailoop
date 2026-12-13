@@ -815,6 +815,12 @@ dialog::backdrop { background: var(--overlay); }
 .saved-agent { min-width: 0; border-top: 1px solid var(--line); }
 .assistant-row { display: flex; align-items: center; gap: 12px; padding: 15px 0; min-width: 0; }
 .assistant-avatar { width: 36px; height: 36px; display: grid; place-items: center; flex-shrink: 0; border-radius: 11px; background: var(--raised); }
+.tier-scope { display: flex; margin: 2px 0 14px; background: var(--raised); padding: 4px; border-radius: 13px; }
+.tier-scope button, .tier-settings .tier-source { background: transparent; border: 0; padding: 0; }
+.tier-scope button { flex: 1; padding: 7px 0; font-size: 13px; font-weight: 550; color: var(--muted); }
+.tier-scope button[aria-pressed=true] { color: var(--violet); background: var(--surface); box-shadow: 0 1px 4px #12132914; }
+.tier-settings .tier-source { display: block; color: var(--violet); margin-top: 5px; font-size: 12px; }
+.tier-source:hover { text-decoration: underline; }
 .tier-settings .assistant-label strong span { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 9px; }
 .assistant-avatar[data-kind=fast] { color: var(--amber); background: var(--amber-bg); }
 .assistant-avatar[data-kind=strong], .assistant-avatar[data-kind=codex] { color: var(--blue); background: var(--blue-bg); }
