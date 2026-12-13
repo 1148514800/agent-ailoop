@@ -1071,6 +1071,12 @@ test("Feishu private messages route once, resume delivery after restart and foll
     await router.changePlan({ id: "", agentId, name, model, effort: "", tasks, complexity: "any", projects: ["feishu"], enabled: true, priority: 51 },
       new AbortController().signal);
   }
+  const tier = await router.changePlan({ id: "", agentId: "feishu-codex", name: "飞书 Fast", model: "tier-fast",
+    effort: "low", tasks: ["coding", "general", "research", "operation"], complexity: "any", projects: [],
+    globalTier: "fast", enabled: true, priority: 0 }, new AbortController().signal);
+  const { selectGlobalPlan } = await import("../server/router-global.ts");
+  const catalog = (await router.projects(new AbortController().signal)).projects.find(item => item.id === "feishu")!;
+  assert.equal(selectGlobalPlan(catalog, { type: "coding", complexity: "simple", tools: [] }).profile, "plan:" + tier.id);
   await writeFile(join(home, "feishu-chat.json"), JSON.stringify({ enabled: true, program, maxConcurrent: 4,
     users: { ou_allowed: { projects: ["feishu"] }, ou_chat_only: { projects: [] } } }), { mode: 0o600 });
   const send = (id: string, text: string, fields: object = {}) => appendFile(input, JSON.stringify({
@@ -1122,8 +1128,8 @@ test("Feishu private messages route once, resume delivery after restart and foll
     await send("om_changes", "飞书测试修改 README");
     const accepted = await receipt("om_changes", "任务已创建");
     const simple = await claim();
-    assert.ok(accepted.text.includes("Run #" + simple.run) && accepted.text.includes("飞书编程"));
-    assert.equal(simple.agent.id, "feishu-codex");
+    assert.ok(accepted.text.includes("Run #" + simple.run) && accepted.text.includes("飞书 Fast"));
+    assert.deepEqual([simple.agent.id, simple.agent.model, simple.agent.effort], ["feishu-codex", "tier-fast", "low"]);
     assert.ok(simple.context.events[0].type.endsWith(".direct"));
     await send("om_changes", "飞书测试修改 README");
     await send("om_research", "飞书测试重构并研究");

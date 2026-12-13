@@ -308,6 +308,13 @@ export function openRouterMemory(home: string) {
     removed(id: string) {
       return !!db.prepare("SELECT 1 FROM router_sidebar WHERE item=? AND deleted=1").get("chat:" + id);
     },
+    hide(id: string, hidden: boolean) {
+      db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,?) ON CONFLICT(item) DO UPDATE SET deleted=excluded.deleted")
+        .run("hidden:" + id, Number(hidden));
+    },
+    hasTasks(id: string) {
+      return !!db.prepare("SELECT 1 FROM router_messages WHERE session_id=? AND event_id IS NOT NULL LIMIT 1").get(id);
+    },
     sidebarTask(dispatch: string) {
       if (db.prepare("SELECT 1 FROM router_messages WHERE dispatch_id=?").get(dispatch)) return { hidden: true };
       const row = db.prepare("SELECT title, deleted FROM router_sidebar WHERE item=?").get("task:" + dispatch);
@@ -324,7 +331,8 @@ export function openRouterMemory(home: string) {
     list(before: number, beforeId: string, search: string, archived: boolean) {
       const run = Number(/^(?:run\s*)?#?([1-9]\d*)$/i.exec(search.trim())?.[1]);
       return db.prepare(`SELECT ${sessions} FROM router_sessions
-        WHERE archived IS ${archived ? "NOT " : ""}NULL
+        WHERE ${archived ? "" : "NOT"} (archived IS NOT NULL OR EXISTS (
+          SELECT 1 FROM router_sidebar WHERE item='hidden:'||router_sessions.id AND deleted=1))
         AND NOT EXISTS (SELECT 1 FROM router_sidebar WHERE item='chat:'||router_sessions.id AND deleted=1)
         AND (updated<? OR (updated=? AND id>?)) AND (instr(lower(title),lower(?))>0 OR (? > 0 AND EXISTS (
           SELECT 1 FROM router_messages WHERE session_id=router_sessions.id AND run_id=?
@@ -348,10 +356,16 @@ export function openRouterMemory(home: string) {
         if (remove) {
           if (!archived || db.prepare("SELECT 1 FROM router_messages WHERE session_id=? AND status IN ('thinking','checking','unknown')").get(id))
             throw new RouterError(409, "请先核对尚未完成的消息。");
+          if (this.hasTasks(id) || db.prepare("SELECT 1 FROM router_global_operations WHERE session=? AND status IN ('proposed','approved')").get(id))
+            throw new RouterError(409, "此会话关联任务或协调操作，请使用「隐藏会话」保留管理入口。");
           db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,1)").run("chat:" + id);
         }
         db.prepare("UPDATE router_sessions SET archived=?,policy_revision=policy_revision+1 WHERE id=?").run(archived ? Date.now() : null, id);
         if (archived) discardSession(id);
+        else {
+          this.hide(id, false);
+          db.prepare("UPDATE router_sidebar SET deleted=0 WHERE item=?").run("chat:" + id);
+        }
       });
     },
     setPolicy(id: string, policy: ExecutionPolicy) {

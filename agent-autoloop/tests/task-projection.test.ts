@@ -66,6 +66,7 @@ test("over 100 stages keep their current state and page only the anchored lane",
   const live = current();
   assert.equal(live.stage.id, last);
   assert.equal(live.stage.session, "native");
+  assert.equal(live.stage.pickedUp, true);
   assert.equal(live.stage.state, "done");
   assert.equal(live.history, undefined);
   assert.throws(() => taskProjection(w.view, foreign.run, anchor, anchorKey, true));
@@ -226,4 +227,39 @@ test("a scoped successful receipt preserves subscription requests across replay 
   assert.deepEqual(requests[0].requests, result.subscribe);
   assert.equal(current().stage.session, "native");
   assert.equal(current().active.length, 0);
+});
+
+test("queued task authority is frozen across reload, worker change and restart; held claims keep their job", () => {
+  for (const [from, field, value] of [
+    ["read", "access", "full"],
+    ["read", "access", "edit"],
+    ["edit", "access", "full"],
+    ["full", "access", "read"],
+    ["read", "worker", "w2"],
+    ["read", "use", "claude"],
+    ["read", "model", "different"],
+    ["read", "providerRef", "b".repeat(32)],
+    ["read", "cwd", "/elsewhere"],
+    ["read", "askFirst", []],
+  ] as const) {
+    const { w, first, ingest } = fixture();
+    const before = structuredClone(configuration(w.view));
+    Object.assign(before.agents.a, { access: from, use: "codex" });
+    before.askFirst = ["a"];
+    w.call("rules", before);
+    const event = ingest(2);
+    const after = structuredClone(before);
+    if (field === "cwd") after.rules[0].cwd = value;
+    else if (field === "askFirst") after.askFirst = [];
+    else Object.assign(after.agents.a, { [field]: value });
+    w.call("rules", after);
+    w.restart();
+    assert.deepEqual(w.call("claimNext", "w1", "root").agent, first.agent);
+    for (const worker of ["w1", "w2"]) assert.equal(w.call("claimNext", worker, "new", true, true), null, field);
+    const row = w.view.get("runs", 2)!;
+    assert.equal(row.state, "cancelled");
+    assert.equal(taskProjection(w.view, row.id, event, "router-" + uuid(2), false).stage.pickedUp, false);
+    assert.match(row.summary, /人工核对/);
+    assert.equal(taskProjection(w.view, row.id, event, "router-" + uuid(2), false).executionMatches, false);
+  }
 });

@@ -28,3 +28,28 @@ test("control decisions have no preview and truncated streams fail closed", asyn
   }
   await assert.rejects(streamDecision(new Response(frame(control)), assert.fail));
 });
+
+test("a stream rejection or a broken decision never resends and JSON-only mode omits stream", async () => {
+  const { classify } = await import("../server/router.ts");
+  const config = { endpoint: new URL("https://fixture.invalid/v1/chat/completions"), model: "test", key: "fake" };
+  const requests: unknown[] = [];
+  const ask = (response: Response, stream: boolean) => classify(config, "test", new AbortController().signal,
+    async (_, init) => { requests.push(JSON.parse(String(init?.body)).stream); return response; }, 1000, [], true,
+    { data: "{}", taskRefs: [], allowExecution: true, ...(stream && { preview: () => {} }) });
+  const json = () => Response.json({ choices: [{ message: { content: start + 'ok"}' } }] });
+  await assert.rejects(ask(new Response("unsupported stream", { status: 400 }), true));
+  for (const text of [frame('{"action":"execute"'), frame('{"action":"execute",}', "stop")]) {
+    await assert.rejects(ask(new Response(text, { headers: { "content-type": "text/event-stream" } }), true));
+  }
+  assert.equal((await ask(json(), true)).action, "reply");
+  assert.equal((await ask(json(), false)).action, "reply");
+  assert.deepEqual(requests, [true, true, true, true, undefined]);
+});
+
+test("SSE metadata, comments and a stop-only terminal frame are supported", async () => {
+  const decision = '{"action":"execute","answer":""}';
+  const end = 'data: {"choices":[{"finish_reason":"stop"}]}\n\n';
+  const data = ': ping\n\nevent: message\n' + frame(decision);
+  assert.equal(await streamDecision(new Response(data + end), assert.fail), decision);
+  await assert.rejects(streamDecision(new Response(data + end.replace('"stop"', '"length"')), assert.fail));
+});

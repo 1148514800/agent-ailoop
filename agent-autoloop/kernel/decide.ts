@@ -146,12 +146,23 @@ function providerRepaired(draft: Draft, run: Row, rule: Rule, next: Rules) {
     after.worker === before.worker &&
     after.program === before.program &&
     after.access === before.access &&
+    (!before.model || before.model === after.model) &&
+    before.effort === after.effort &&
+    JSON.stringify(draft.rules.askFirst) === JSON.stringify(next.askFirst) &&
     JSON.stringify(ruleOf(draft.rules, run.rule)) === JSON.stringify(rule)
   );
 }
 
+// The original event key and lane identify Router work, including older standalone submissions.
+function rejectChangedTask(draft: Draft, run: Row) {
+  if (!run.continuation && !taskOrigin(draft.view, run)) return false;
+  if (sameExecution(draft.view, run) && (run.continuation !== "resume" || run.resume)) return false;
+  stopRun(draft, run, "执行配置已改变", reviewSession, "继续任务前请重新核对");
+  return true;
+}
+
 function assignQueued(draft: Draft, run: Row) {
-  if (run.continuation) return;
+  if (rejectChangedTask(draft, run) || run.continuation) return;
   const config = draft.view.get("config", "rules")!;
   const rule = ruleOf(config.value as Rules, run.rule);
   if (!rule) return;
@@ -367,10 +378,7 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
     if (run.state !== "queued") return false;
     const continuation = run.continuation;
     if (continuation && !continuations) return false;
-    if (continuation && (!sameExecution(draft.view, run) || (continuation === "resume" && !run.resume))) {
-      stopRun(draft, run, "执行配置已改变", "需人工核对：原执行配置或会话已改变。", "继续任务前请重新核对");
-      return false;
-    }
+    if (rejectChangedTask(draft, run)) return false;
     if (
       continuation === "resume" &&
       rows(draft.view, "runs", { state: ["claimed", "unknown"] }).some(
@@ -1049,7 +1057,8 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       const run = pinQueuedContinuation(draft, queued);
       if (run.state !== "queued") continue;
       if (ruleOf(rules, run.rule)) assignQueued(draft, run);
-      else if (run.continuation) stopRun(draft, run, "rule-gone", reviewSession, "继续任务前请重新核对");
+      else if (run.continuation || taskOrigin(draft.view, run))
+        stopRun(draft, run, "rule-gone", reviewSession, "继续任务前请重新核对");
       else stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
     }
     closeOpen(draft, (key) => key.startsWith("rules:"), "改好了");

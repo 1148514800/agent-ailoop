@@ -259,7 +259,7 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
   t.after(() => rm(dir, { recursive: true, force: true }));
   const counters: string[] = [];
   let gammaReceipt = false;
-  const projectList = projects.map((id) => ({ id, name: id, scope, rule: id, execution: {
+  const projectList = projects.map((id) => ({ id, name: id, scope, rule: id, executionRevisions: { default: "d".repeat(64) }, execution: {
     agent: "codex", name: "Codex", use: "codex", worker: "local", model: null, effort: null, tier: null,
   } }));
   const router = {
@@ -334,4 +334,23 @@ test("run lookup respects the conversation cursor, accepted receipts and current
     db.archive(id, true);
     assert.ok(taskPage(db, { identity: proof, before: 999, limit: 5 }, []).items.every(item => !item.canResume));
   } finally { db.close(); }
+});
+
+test("global proposals bind hidden agent permissions, provider, worker and approval rules", async () => {
+  const { selectGlobalPlan } = await import("../server/router-global.ts");
+  const { executionVersion } = await import("../server/execution-plans.ts");
+  const rule = { name: "ai-router", to: "agent", cwd: "/workspace" };
+  const agent = { use: "codex", access: "read", worker: "worker", model: "baseline", effort: "low" };
+  const proof = (change = {}, askFirst = ["agent"]) => {
+    const revision = executionVersion(rule as never, { agents: { agent: { ...agent, ...change } }, askFirst } as never);
+    return selectGlobalPlan({ id: "default", name: "test", rule: rule.name, executionRevisions: { default: revision } },
+      { type: "coding", tools: [], complexity: "simple" }).planProof;
+  };
+  for (const change of [{ access: "full" }, { worker: "other" }, { model: "new" }, { effort: "high" }, { providerRef: "a".repeat(32) }]) {
+    assert.notEqual(proof(change), proof());
+  }
+  assert.notEqual(proof({}, []), proof());
+  assert.throws(() => selectGlobalPlan({ id: "default", name: "test", rule: rule.name,
+    unavailableTiers: ["fast"], executionRevisions: { default: "a".repeat(64) } },
+    { type: "coding", tools: [], complexity: "simple" }), /档位已失效/);
 });

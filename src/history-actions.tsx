@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Ellipsis, Pencil, Trash2, type LucideIcon } from "lucide-react";
+import { Ellipsis, Eye, EyeOff, Pencil, Trash2, type LucideIcon } from "lucide-react";
 
-export function HistoryActions({ title, choose }: { title: string; choose(remove: boolean): void }) {
+export function HistoryActions({ title, choose, hide, hidden }: { title: string; choose(remove: boolean): void; hide?(): void; hidden?: boolean }) {
   return <SidebarActions label={"更多操作 " + title} menu="记录操作" items={[
     { name: "重命名", icon: Pencil, run: () => choose(false) },
+    ...(hide ? [{ name: hidden ? "取消隐藏" : "隐藏会话", icon: hidden ? Eye : EyeOff, run: hide }] : []),
     { name: "删除", icon: Trash2, danger: true, run: () => choose(true) },
   ]} />;
 }

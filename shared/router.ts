@@ -12,6 +12,7 @@ export type RouterProject = {
   id: string; name: string; rule: string; error?: string; directory?: string; scope?: string;
   execution?: ExecutionConfig;
   executionRevisions?: Record<string, string>;
+  unavailableTiers?: ModelProfile[];
   profiles?: Partial<Record<ModelProfile, ExecutionConfig>>;
   plans?: (ExecutionPlan & { execution: ExecutionConfig })[];
 };

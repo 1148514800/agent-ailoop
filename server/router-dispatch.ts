@@ -22,7 +22,7 @@ import { routerRecords } from "./router-records.ts";
 import { agentNameTaken, discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
 import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
 import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
-import { globalRevision, effectiveTier, executionVersion, prepareAgentPlans, isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { effectiveTier, globalRevision, executionVersion, prepareAgentPlans, isProactiveAgent, resolveExecution, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -132,8 +132,15 @@ async function validateProject(rules: Rules, id: string, source: string) {
   return digest(JSON.stringify([resolved, rule.to, rules.agents[rule.to]]));
 }
 
+function unavailableTiers(entries: Awaited<ReturnType<typeof readPlans>>["entries"], rules: Rules, project: string, matches: ReturnType<typeof matchingPlans>) {
+  return MODEL_PROFILES.filter(level => {
+    const bound = effectiveTier(entries, rules, project, level);
+    return bound && !matches.some(({ plan }) => !plan.proactiveOnly && plan.id === bound.plan.id);
+  });
+}
+
 async function activeState(hub: Hub, signal: AbortSignal) {
-  const active = await hubRequest<State & { rulesRevision: string; ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean; agentProviderDefaults?: boolean }>(hub, "/v1/state", hub.owner, signal);
+  const active = await hubRequest<State & { rulesRevision: string; pinnedTaskQueue?: boolean; ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean; agentProviderDefaults?: boolean }>(hub, "/v1/state", hub.owner, signal);
   if (!active?.rulesRevision || !/^[a-f0-9]{64}$/.test(active.rulesRevision)) {
     throw new RouterError(503, "当前中台不支持规则版本校验，请用此项目附带的中台启动。任务未提交。");
   }
@@ -297,7 +304,7 @@ export function createRouter(options: {
       const availablePlans = matches.map(({ plan, rule }) => ({
         ...plan, execution: publicExecution(executionConfig(rules, rule.to, rule.execution)!, secrets),
       }));
-      return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, executionRevisions, plans: availablePlans };
+      return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, executionRevisions, unavailableTiers: unavailableTiers(plans, rules, entry.id, matches), plans: availablePlans };
     })) };
   }
 
@@ -311,7 +318,7 @@ export function createRouter(options: {
       readOnly: isPlanChoice(profile) && isProactiveAgent(agent, hub) };
   }
 
-  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; autoTier?: "fast" | "strong"; expectedPlan?: string; proactive?: { version: string; directory?: string }; posting?(): void }) {
+  async function submit(body: Record<string, unknown>, signal: AbortSignal, mode: RouterMode = "auto", probe?: { summary: string }, remote?: { authorize(): Promise<void>; decision?: ExecuteDecision; hubIdentity?: string; expectedPlan?: string; proactive?: { version: string; directory?: string }; posting?(): void }) {
     const { requestId, message, needsPlan, projectScope } = body;
     const choice = body.executionProfile === undefined ? "default" : body.executionProfile;
     const projectId = body.projectId === undefined && mode === "auto" ? "default" : body.projectId;
@@ -375,7 +382,8 @@ export function createRouter(options: {
         : [];
       const offered = new Map(available);
       const structured = !saved && mode === "auto" && (!!remote || (await readPlans()).entries.some(({ plan }) =>
-        plan.enabled && !plan.manualOnly && plan.projects.includes(projectId)));
+        plan.enabled && (plan.globalTier || ((!plan.manualOnly || plan.shortcut) && plan.projects.includes(projectId)))));
+      let legacyProfile: ExecutionProfile | undefined;
       let planning = saved?.needsPlan;
       let requirements = saved?.requirements ?? declared;
       let profile: ExecutionProfile = saved?.profile ?? (isModelProfile(choice) || isPlanChoice(choice) ? choice : "default");
@@ -405,7 +413,7 @@ export function createRouter(options: {
           if (saved?.needsPlan === null) throw new RouterError(409, "该请求已得到直接回答，无法重新派发。");
           planning = decision.needs_plan;
           requirements = decision.requirements;
-          if (choice === "auto") profile = decision.execution_profile ?? "default";
+          if (choice === "auto" && !requirements) legacyProfile = decision.execution_profile;
         }
       }
       if (!saved) {
@@ -454,15 +462,16 @@ export function createRouter(options: {
             checkScope(rules);
             const baseRoute = await validateProject(rules, projectId, source.name);
             const active = await guardRevision(hub, rules, signal, !!remote?.expectedPlan);
+            if (!active.pinnedTaskQueue) throw new RouterError(409, "请升级中台以保护排队任务的执行权限。任务未提交。");
             const { entries } = await readPlans();
-            if (remote?.autoTier) {
-              const tier = effectiveTier(entries, rules, projectId, remote.autoTier);
-              if ((tier ? "plan:" + tier.plan.id : remote.autoTier) !== choice) {
-                throw new RouterError(409, "自动匹配档位已变更，请重新提交。");
-              }
-            }
             const plans = matchingPlans(entries, rules, projectId);
-            const selectedPlan = requirements && choosePlan(plans, requirements, saved?.profile ?? choice, !!probe);
+            const automatic = remote?.expectedPlan?.startsWith("auto:");
+            const requested = automatic ? "auto" : saved?.profile ?? legacyProfile ?? choice;
+            const resolved = resolveExecution(plans, key => !!profileRule(rules, projectId, key),
+              requirements ?? { type: "general", tools: [], complexity: "simple" }, String(requested), !!probe, unavailableTiers(entries, rules, projectId, plans));
+            if (automatic && resolved.profile !== choice) throw new RouterError(409, "自动匹配档位已变更，请重新提交。");
+            profile = resolved.profile as ExecutionProfile;
+            const selectedPlan = resolved.selected;
             if (selectedPlan) {
               const agent = rules.agents[selectedPlan.plan.agentId];
               if (probe && (agent.use !== "codex" || agent.worker !== hub.localWorker || agent.access === "full")) {
@@ -478,8 +487,7 @@ export function createRouter(options: {
               throw new RouterError(409, "项目已暂停。请恢复项目后再提交档位任务。");
             }
             const selected = variant ?? projectRule(rules, projectId);
-            const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
-              : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
+            const route = digest(JSON.stringify([baseRoute, executionVersion(selected, rules)]));
             if (selectedPlan?.plan.proactiveOnly && !remote?.proactive?.directory) {
               throw new RouterError(403, "该只读方案专供明确授权的自动派发使用。");
             }
@@ -490,8 +498,8 @@ export function createRouter(options: {
               throw new RouterError(409, "主动任务授权的规则、Agent 或权限已变更。");
             }
             const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
-            if (remote?.expectedPlan?.startsWith("manual:")) {
-              if ("manual:" + executionVersion(selected, rules) !== remote.expectedPlan) {
+            if (remote?.decision && !remote.proactive) {
+              if ((automatic ? "auto:" : "manual:") + executionVersion(selected, rules) !== remote.expectedPlan) {
                 throw new RouterError(409, "助手或执行参数已变更，请重新选择后提交。");
               }
             } else if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
@@ -704,24 +712,6 @@ export function createRouter(options: {
     return hubFingerprint(hub)!;
   }
 
-  // Resolve only saved project tiers. UI suggestions never authorize an automatic dispatch.
-  async function memoryTier(projectId: string, requirements: NonNullable<ExecuteDecision["requirements"]>) {
-    const tier = requirements.complexity === "simple" ? "fast" as const : "strong" as const;
-    const rules = await loadRules();
-    const { entries } = await readPlans();
-    const configured = effectiveTier(entries, rules, projectId, tier);
-    if (configured) {
-      const match = matchingPlans(entries, rules, projectId).find(({ plan }) => plan.id === configured.plan.id);
-      if (!match || match.plan.proactiveOnly) throw new RouterError(409, "项目档位已失效，请重新设置后提交。");
-      const { plan, rule } = match;
-      if (!plan.tasks.includes(requirements.type) || !requirements.tools.every(tool => plan.capabilities.includes(tool))) return;
-      return { tier, profile: "plan:" + plan.id, revision: executionVersion(rule, rules) };
-    }
-    if (requirements.tools.length) return;
-    const rule = profileRule(rules, projectId, tier);
-    if (rule) return { tier, profile: tier, revision: executionVersion(rule, rules) };
-  }
-
   async function memoryProject(projectId: string, scope: string) {
     const rules = await loadRules();
     const rule = projectRule(rules, projectId);
@@ -781,6 +771,8 @@ export function createRouter(options: {
         .filter(Boolean).join("\n\n");
       return { eventId: found.event, runId: run.run, status: projectedProgress(current),
         summary: clean(stage.summary || stage.error || "", 500),
+        ...(typeof stage.pickedUp === "boolean" && { assignment: { pickedUp: stage.pickedUp,
+          label: clean([stage.assistant, stage.model || "默认模型", stage.effort || "默认强度"].join(" · "), 300) } }),
         approvalCount: current.approvals.length,
         approvals: current.approvals.slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) })),
         ...(report && { detail: clean(report, 180_000) }),
@@ -871,15 +863,15 @@ export function createRouter(options: {
     }
   }
 
-  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string, proactive?: { version: string; directory?: string }, autoTier?: "fast" | "strong") =>
-    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan, proactive, autoTier });
+  const memorySubmit = (body: Record<string, unknown>, signal: AbortSignal, decision: ExecuteDecision, hubIdentity: string, authorize: () => Promise<void>, posting: () => void, expectedPlan?: string, proactive?: { version: string; directory?: string }) =>
+    submit(body, signal, "auto", undefined, { decision, hubIdentity, authorize, posting, expectedPlan, proactive });
 
   const memoryTarget = async () => memoryHubIdentity(await loadSource());
 
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, memoryTier, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, agentOptions, discoverAgents, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, agentOptions, discoverAgents, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;

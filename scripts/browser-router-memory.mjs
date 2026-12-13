@@ -872,6 +872,11 @@ try {
   await fast.filter({ hasText: /跟随全局.*global-fast/ }).waitFor();
   await chooser.getByRole("button", { name: /自动匹配/ }).click();
   const globalTask = await send("发起第二个隔离任务", true);
+  const sessionUrl = globalTask.url.replace(/\/messages$/, "");
+  assert.equal((await request(sessionUrl, { remove: true })).status(), 409);
+  assert.ok((await request(sessionUrl, { hidden: true })).ok());
+  assert.ok((await page.request.get(sessionUrl)).ok());
+  assert.ok((await request(sessionUrl, { hidden: false })).ok());
   assert.equal(globalTask.turn.autoTier, "fast");
   const inheritedJob = (await hub.claimRouter()).job;
   assert.deepEqual([inheritedJob.agent.id, inheritedJob.agent.model, inheritedJob.agent.effort], ["router-codex", "global-fast", "medium"]);

@@ -38,7 +38,9 @@ export async function streamDecision(response: Response, preview: (answer: strin
     if (packet.error || !Array.isArray(packet.choices)) throw invalid();
     if (!packet.choices.length) return false;
     const choice = packet.choices[0];
-    const delta = choice.delta;
+    // Some compatible servers omit the empty delta on the final stop frame.
+    const delta = choice.delta ?? (choice.finish_reason === "stop" && !choice.message && !choice.tool_calls && !choice.function_call ? {} : null);
+    if (typeof delta !== "object" || Array.isArray(delta)) throw invalid();
     if (packet.choices.length !== 1 || !delta || delta.tool_calls?.length || delta.function_call ||
         (choice.finish_reason != null && choice.finish_reason !== "stop")) throw invalid();
     if (delta.content != null) {

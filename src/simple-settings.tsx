@@ -90,7 +90,7 @@ export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work
           <button aria-pressed={global} onClick={() => setIndividual(false)}>全局默认</button>
           <button aria-pressed={individual} onClick={() => setIndividual(true)}>项目单独设置</button>
         </div>}
-        {global && <p className="muted">同一设备上的新旧项目默认跟随全局，项目单独设置优先。</p>}
+        {global && <p className="muted">新任务优先使用项目档位，其次使用同一设备的全局档位。未匹配时使用适用方案或项目默认助手。</p>}
         {!global && project && <Select label="所属项目" choices={projects.map(item => [item.id, item.name])} value={project.id} onChange={select} />}
         {!ready ? <p className="muted">{work.projectError || (work.loading ? "正在读取项目…" : "添加项目后即可配置执行方式。")}</p> :
           simple ? <ProjectTiers key={global ? "" : project.id} defaults={work.globalTiers} project={global ? undefined : project} act={act} changed={work.reloadProjects} /> :

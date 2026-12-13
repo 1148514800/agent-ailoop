@@ -20,7 +20,7 @@ export const globalSchema = `
 export type Grant = { id: string; scope: string; identity: string };
 export type OperationData = {
   input: GlobalOperationInput; project: string; objective: string; plan: string;
-  profile?: string; planProof?: string; configuration?: string; hubIdentity?: string; target?: string; targetRef?: string; targetSession?: string; targetRevision?: number;
+  autoTier?: "fast" | "strong"; profile?: string; planProof?: string; configuration?: string; hubIdentity?: string; target?: string; targetRef?: string; targetSession?: string; targetRevision?: number;
 };
 type OperationRow = { id: string; session: string; turn: string; revision: number; status: string; reason: string;
   data: string; origin_session: string | null };

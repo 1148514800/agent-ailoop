@@ -142,7 +142,7 @@ export function ProjectSidebar({ work, active, targetProject, select, pending, o
     setAction({
       title: deleting ? "删除" + label + "？" : "重命名" + label,
       description: deleting ? "将从历史列表删除「" + title + "」。" +
-        (chat ? "会话订阅和未提交的操作将撤销。" : "") + "已派发的任务不会停止，项目文件与执行记录会保留。" : "设置侧栏中显示的名称。",
+        (chat ? "含任务的会话请使用「隐藏会话」。" : "") + "已派发的任务不会停止，项目文件与执行记录会保留。" : "设置侧栏中显示的名称。",
       fields: deleting ? undefined : [{ label: "名称", name: "title", value: title, max: 100, required: true }],
       confirm: deleting ? "删除" : "保存", danger: deleting,
       async run(values) {
@@ -177,7 +177,9 @@ export function ProjectSidebar({ work, active, targetProject, select, pending, o
   const chatLink = (item: typeof chats[number]) => <div className="history-row" key={item.id}>
     <button className="rail-command" type="button" title={item.title} aria-current={conversation === item.id ? "page" : undefined}
       onClick={() => openConversation(item.id)}><span>{item.title}</span></button>
-    <HistoryActions title={item.title} choose={remove => edit(item.title, remove, conversation === item.id, { chat: item.id })} />
+    <HistoryActions title={item.title} hidden={list.archived}
+      hide={item.archived === null ? () => void list.update(item.id, { hidden: !list.archived })
+        .catch(error => work.setNotice(error.message)) : undefined} choose={remove => edit(item.title, remove, conversation === item.id, { chat: item.id })} />
   </div>;
   const archived = new Map([...grouped].filter(([key]) => !activeScopes.has(key)));
   const taskLink = ({ run, title }: typeof matching[number]) => {
@@ -198,7 +200,7 @@ export function ProjectSidebar({ work, active, targetProject, select, pending, o
     {search !== null && <div className="rail-search"><input aria-label="搜索已加载任务" autoFocus value={search}
       placeholder="会话、任务或 Run ID" onChange={(event) => query(event.target.value)} onKeyDown={(event) => {
         if (event.key === "Escape") query(null);
-      }} /><label><input type="checkbox" checked={list.archived} onChange={e => list.setArchived(e.target.checked)} /> 仅看已归档会话</label></div>}
+      }} /><label><input type="checkbox" checked={list.archived} onChange={e => list.setArchived(e.target.checked)} /> 查看已隐藏和已归档会话</label></div>}
     {action && <Confirm action={action} close={() => setAction(null)} complete={() => setAction(null)} disabled={false} />}
     {!!recent.length && <section className="rail-recent" aria-label="最近">
       <div className="rail-section-label">最近</div>

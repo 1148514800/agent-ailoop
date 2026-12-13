@@ -84,6 +84,9 @@ export function AiConnection({ connection, guided = false, saved }: { connection
     {guided && <p>连接负责阅读任务、回答问题和选择执行方式的 AI。</p>}
     {error ? <><ErrorLine>{error}</ErrorLine><Button onClick={() => void connection.refresh()}>重新读取配置</Button></> : <>
       <p className="ai-connection-state">{label}</p>
+      {!guided && <label><input type="checkbox" defaultChecked={localStorage.getItem("autoloop-stream") !== "off"}
+        onChange={event => localStorage.setItem("autoloop-stream", event.target.checked ? "on" : "off")} /> 流式回答（当前浏览器）</label>}
+      {!guided && <small>供应商不支持流式输出时可关闭，下次发送生效。</small>}
       {settings?.valid && settings.model && <p>当前模型 <strong>{settings.model}</strong></p>}
       {settings?.source.overrides.length ? <Notice>启动环境已锁定以下字段：{settings.source.overrides.map((field) => fieldNames[field]).join("、")}。</Notice> : null}
       {settings && !showForm && <Button onClick={() => { setNotice(""); setEditing(true); }}>{settings.valid ? "更换模型" : "配置 AI"}</Button>}

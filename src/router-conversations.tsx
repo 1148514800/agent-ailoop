@@ -17,7 +17,7 @@ type Draft = { requestId: string; content: string; executionProfile?: string; ex
 async function postMessage(session: string, csrf: string, draft: Draft, preview: (value: string) => void): Promise<RouterTurn> {
   const response = await fetch("/api" + path + "/" + session + "/messages", {
     method: "POST", credentials: "same-origin", body: JSON.stringify(draft),
-    headers: { "content-type": "application/json", "x-console-csrf": csrf, accept: "application/x-ndjson" },
+    headers: { "content-type": "application/json", "x-console-csrf": csrf, accept: localStorage.getItem("autoloop-stream") === "off" ? "application/json" : "application/x-ndjson" },
   });
   if (!response.ok) throw new ApiError(response.status, (await response.json()).error || "消息未发送。");
   if (!response.headers.get("content-type")?.includes("application/x-ndjson")) return response.json();
@@ -64,10 +64,10 @@ export function useConversations(csrf: string, enabled: boolean) {
     return () => { stop.abort(); clearTimeout(timer); };
   }, [enabled, list, search]);
   return { items, search, setSearch, archived, setArchived, before,
-    async update(id: string, body: { title: string } | { remove: true }) {
+    async update(id: string, body: { title: string } | { remove: true } | { hidden: boolean }) {
       const result = await api<RouterConversation>(path + "/" + id, { csrf, body });
       generation.current++;
-      setItems(old => "remove" in body ? old.filter(item => item.id !== id) :
+      setItems(old => "remove" in body || "hidden" in body ? old.filter(item => item.id !== id) :
         old.map(item => item.id === id ? { ...item, title: result.title } : item));
     },
     loadMore: () => list(before).catch(() => {}), refresh: () => list(null).catch(() => {}) };
@@ -162,6 +162,7 @@ function TaskCard({ turn, project, root, csrf, revision, policy, related }: {
     <small>{[project, access?.assistant].filter(Boolean).join(" · ")}
       {task?.runId ? <a href={"#router/" + task.runId} aria-label="打开任务详情">Run #{task.runId}</a> : "任务事件 #" + turn.eventId}
       {access?.stage && access.stage !== task?.runId && " · 当前阶段 #" + access.stage}</small>
+    {task?.assignment && <small>{task.assignment.pickedUp ? "Worker 已领取" : "计划使用"} · {task.assignment.label}</small>}
     {task?.summary && <TaskMarkdown value={task.summary} />}
     {task?.approvals.length ? <a href="#approvals">查看待确认事项</a> : null}
     {task && <button type="button" onClick={() => {

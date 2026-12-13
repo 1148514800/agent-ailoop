@@ -190,6 +190,25 @@ export function choosePlan<T extends { plan: ExecutionPlan }>(entries: readonly 
   if (requirements.tools.length) throw new RouterError(409, "没有适用且已验证所需工具能力的方案。请先配置并验证执行方案。");
 }
 
+// All interactive entry points resolve the same already-authorized candidates.
+export function resolveExecution<T extends { plan: ExecutionPlan }>(
+  entries: readonly T[], hasProfile: (tier: "fast" | "strong") => boolean, requirements: TaskRequirements,
+  choice: string, probe = false, unavailable: readonly string[] = [],
+): { profile: string; selected?: T; tier?: "fast" | "strong" } {
+  const tier = requirements.complexity === "simple" ? "fast" : "strong";
+  if (choice === "auto") {
+    if (unavailable.includes(tier)) throw new RouterError(409, "项目档位已失效，请重新设置后提交。");
+    const saved = entries.find(({ plan }) => plan.globalTier === tier) ?? entries.find(({ plan }) => plan.shortcut === tier);
+    if (saved && !saved.plan.proactiveOnly && saved.plan.tasks.includes(requirements.type) &&
+        requirements.tools.every(tool => saved.plan.capabilities.includes(tool))) {
+      return { profile: "plan:" + saved.plan.id, selected: saved, tier };
+    }
+    if (!saved && !requirements.tools.length && hasProfile(tier)) return { profile: tier, tier };
+  }
+  const selected = choosePlan(entries, requirements, choice, probe);
+  return { profile: selected ? "plan:" + selected.plan.id : choice === "auto" ? "default" : choice, selected };
+}
+
 export function planManagement(deps: {
   hub(): Promise<Hub & { source: NonNullable<Hub["source"]> }>;
   guard(hub: Hub, rules: Rules, signal: AbortSignal): Promise<{ ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean; runs: Run[] }>;

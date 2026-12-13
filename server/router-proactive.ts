@@ -65,7 +65,7 @@ async function classifyProactive(config: RouterModelConfig, data: unknown, signa
 }
 
 export function proactivePlan(project: RouterProject, profile: string) {
-  const plans = project.plans?.filter(({ enabled }) => enabled).map((plan) => ({ plan })) ?? [];
+  const plans = project.plans?.filter(({ enabled, globalTier }) => enabled && !globalTier).map((plan) => ({ plan })) ?? [];
   const selected = profile !== "default" ? choosePlan(plans, requirements, profile, false)?.plan : undefined;
   const execution = selected?.execution ?? project.execution;
   if (!execution) throw new RouterError(409, "主动任务需要有效执行方案。");

@@ -167,7 +167,7 @@ export function createRouterMemory(options: {
             posted = true;
           }, prepared.planProof, prepared.configuration ? {
             version: prepared.configuration, directory: database.proactive.activity(row.requestId)?.automatic === 1 ? record.directoryIdentity! : undefined,
-          } : undefined, prepared.autoTier,
+          } : undefined,
         );
         if (result.action !== "execute") throw new Error("Unexpected Router decision");
         accepted = true;
@@ -341,12 +341,13 @@ export function createRouterMemory(options: {
           }
           const proposal = description && description !== content ? description : undefined;
           // Freeze the resolved version across confirmation and retries without changing the user's "auto" request identity.
-          const automatic = selectedProfile === "auto" && execution.requirements
-            ? await options.router.memoryTier(record.projectId!, execution.requirements) : undefined;
-          const pinned = selection ?? automatic;
-          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: pinned?.profile ?? selectedProfile,
-            ...(automatic && { autoTier: automatic.tier }),
-            ...(pinned && { planProof: "manual:" + pinned.revision }) };
+          const candidate = (await options.router.projects(signal, false, true)).projects.find(item =>
+            item.id === record.projectId && item.scope === record.projectScope && !item.error);
+          if (!candidate || !execution.requirements) throw new RouterError(409, "无法核对项目或任务要求，请重新提交。");
+          const resolved = selectGlobalPlan(candidate, execution.requirements, selectedProfile);
+          if (selection && resolved.planProof !== "manual:" + selection.revision) throw new RouterError(409, "助手或执行参数已变更，请重新选择后提交。");
+          stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: resolved.profile,
+            autoTier: resolved.autoTier, planProof: resolved.planProof };
           if (proposal) answer = "请确认是否派发以下任务描述：\n\n" + proposal;
         }
         entry = database.decide(id, entry.lease, stored ? "ready" : "done", answer, stored && JSON.stringify(stored), identity);
@@ -628,13 +629,13 @@ export function createRouterMemory(options: {
       const candidate = (await options.router.projects(signal, false, true)).projects.find((item) => item.id === binding.id && item.scope === binding.scope && !item.error);
       const activity = database.proactive.activity(id);
       const currentPlan = candidate && (activity ? proactivePlan(candidate, op.data.profile!) : selectGlobalPlan(candidate, input.requirements));
-      if (!currentPlan || currentPlan.planProof !== op.data.planProof) {
+      if (!currentPlan || currentPlan.profile !== op.data.profile || currentPlan.planProof !== op.data.planProof) {
         throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
       }
       const execution: ExecuteDecision = { action: "execute", answer: "", needs_plan: input.needs_plan, requirements: input.requirements };
       signal.throwIfAborted();
       const owner = origin ? origin.sessionId : database.global.newOrigin(op, binding,
-        JSON.stringify({ execution, executionProfile: op.data.profile, policyRevision: 0, planProof: op.data.planProof, configuration: op.data.configuration }), confirmedHub);
+        JSON.stringify({ execution, executionProfile: op.data.profile, autoTier: op.data.autoTier, policyRevision: 0, planProof: op.data.planProof, configuration: op.data.configuration }), confirmedHub);
       if (owner) await settle(session(owner), database.turn(id)!, signal, true);
     } catch (error) {
       if (!signal.aborted && error instanceof RouterError && !(error instanceof PreDispatchRetry) && error.status !== 408) {
@@ -763,7 +764,7 @@ export function createRouterMemory(options: {
       return { title };
     }
     const record = session(requestId(parts[0]));
-    if (db().removed(record.id)) throw new RouterError(404, "该会话已删除。");
+    if (db().removed(record.id) && !db().hasTasks(record.id)) throw new RouterError(404, "该会话已删除。");
     if (parts.length === 2 && parts[1] === "scope" && method === "POST") {
       requireFields(body, "projects", "execution");
       if (!db().global.scope(record.id) || record.archived !== null) throw new RouterError(409, "该会话不能修改全局范围。");
@@ -813,8 +814,12 @@ export function createRouterMemory(options: {
         before: entries.length > pageSize ? entries[pageSize - 1].sequence : null } satisfies RouterConversationPage;
     }
     if (parts.length === 1 && method === "POST") {
-      requireFields(body, "title", "archived", "policy", "remove");
+      requireFields(body, "title", "archived", "policy", "remove", "hidden");
       if (Object.keys(body).length !== 1) throw new RouterError(400, "请一次修改一项会话设置。");
+      if (typeof body.hidden === "boolean") {
+        db().hide(record.id, body.hidden);
+        return publicSession(record);
+      }
       if (body.remove === true) {
         db().archive(record.id, true, true);
         return { removed: true };

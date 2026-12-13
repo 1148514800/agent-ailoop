@@ -255,7 +255,7 @@ export function taskProjection(
     throw new Conflict("任务通道归属无法核对");
   const { active, latest, approvals, waiting, timers, stopped } = taskThread(view, root);
   const stage = active.at(-1) ?? latest;
-  const agent = configuration(view, stage.rules_version)?.agents[stage.agent];
+  const agent = assignedAgent(configuration(view, stage.rules_version), stage);
   const statusRow = (run: Row) => ({
     id: run.id,
     state: run.state,
@@ -279,7 +279,10 @@ export function taskProjection(
     stage: {
       ...statusRow(stage),
       session: taskSession(stage),
-      assistant: agent?.name,
+      pickedUp: !!stage.claimed_at || stage.attempts > 0 || stage.state === "done",
+      model: agent.model,
+      effort: agent.effort,
+      assistant: agent.name,
       use: agent?.use,
       updatedAt: stage.finished_at ?? stage.claimed_at ?? stage.created_at,
       finishedAt: stage.finished_at ?? null,
@@ -318,9 +321,8 @@ export function controlReceipt(view: View, root: number, anchor: number, anchorK
   return { event: event.id, run: linked?.run_id ?? null, type: event.type };
 }
 
-export function jobOf(view: View, run: Row, env: Environment): Job {
-  const rules = configuration(view, run.rules_version);
-  const { name, cwd, skill, prompt, title, emits, execution } = ruleOf(rules, run.rule)!;
+function assignedAgent(rules: Rules, run: Row) {
+  const { execution } = ruleOf(rules, run.rule)!;
   const { maxActive: _maxActive, ...agent } = rules.agents[run.agent];
   if (execution) {
     delete agent.providerRef;
@@ -329,6 +331,12 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     if (execution.effort === null) delete agent.effort;
     else agent.effort = execution.effort;
   }
+  return { ...agent, id: run.agent, ...(execution?.providerRef && { providerRef: execution.providerRef }) };
+}
+
+export function jobOf(view: View, run: Row, env: Environment): Job {
+  const rules = configuration(view, run.rules_version);
+  const { name, cwd, skill, prompt, title, emits } = ruleOf(rules, run.rule)!;
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
   const thread = { rule: run.rule, lane: run.lane };
@@ -351,7 +359,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     token: credential(env, "run", run.id, run.issued),
     attempt: run.attempts + 1,
     rule: { name, cwd, skill, prompt, title, emits },
-    agent: { ...agent, id: run.agent, ...(execution?.providerRef && { providerRef: execution.providerRef }) },
+    agent: assignedAgent(rules, run),
     session: run.session ?? run.resume,
     ...(run.continuation && { continuation: run.continuation }),
     ...(taskOrigin(view, run) && { subscriptionRequests: true as const }),

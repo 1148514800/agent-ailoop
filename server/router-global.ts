@@ -1,5 +1,5 @@
 import { memoryDates, memoryTerms, normalizedProject } from "./router-memory-search.ts";
-import { choosePlan } from "./execution-plans.ts";
+import { resolveExecution } from "./execution-plans.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import type { GlobalOperation, GlobalOperationInput, GlobalTask, GlobalTaskPage } from "../shared/router-global.ts";
 import type { RouterProject, TaskRequirements } from "../shared/router.ts";
@@ -115,11 +115,14 @@ export const statusLine = (task: GlobalTask) => [
   task.proposals ? "等待确认的订阅 " + task.proposals + " 项" : "",
 ].filter(Boolean).join("\n");
 
-export function selectGlobalPlan(project: RouterProject, requirements: TaskRequirements) {
-  const entries = project.plans?.filter((plan) => plan.enabled).map((plan) => ({ plan })) ?? [];
-  const selected = choosePlan(entries, requirements, "auto", false)?.plan;
-  return { plan: selected?.name ?? project.execution?.name ?? "项目默认", profile: selected ? "plan:" + selected.id : "default",
-    planProof: JSON.stringify(selected ?? project.execution ?? null) };
+export function selectGlobalPlan(project: RouterProject, requirements: TaskRequirements, choice = "auto") {
+  const entries = project.plans?.filter(plan => plan.enabled && !plan.proactiveOnly).map(plan => ({ plan })) ?? [];
+  const { selected, profile, tier } = resolveExecution(entries, key => !!project.profiles?.[key], requirements, choice, false, project.unavailableTiers);
+  const revision = project.executionRevisions?.[profile];
+  if (!revision || !/^[a-f0-9]{64}$/.test(revision)) throw new RouterError(409, "无法核对执行配置，请刷新后重新生成方案。");
+  const execution = selected?.plan.execution ?? (profile === "fast" || profile === "strong" ? project.profiles?.[profile] : project.execution);
+  const plan = [tier && (tier === "fast" ? "Fast" : "Strong"), execution?.name ?? "项目默认", execution?.model, execution?.effort].filter(Boolean).join(" · ");
+  return { plan, profile, autoTier: tier, planProof: (choice === "auto" ? "auto:" : "manual:") + revision };
 }
 
 export function visibleOperation(store: Store, op: StoredOperation): GlobalOperation {
