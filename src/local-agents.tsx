@@ -56,8 +56,7 @@ function LocalDshModel({ catalog, busy, editing, providerId }: {
 
 const commands = { codex: "codex", claude: "claude", dsh: "dsh", antigravity: "agy" };
 
-export function LocalAgents({ act, simple = false, agents, onSaved, connected, revision, standalone }: {
-  standalone?: { id: string; close(): void };
+export function LocalAgents({ act, simple = false, agents, onSaved, connected, revision }: {
   act: Act; simple?: boolean; agents?: Agent[]; connected?: boolean; revision?: string;
   onSaved?(id: string): void;
 }) {
@@ -104,21 +103,6 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
     } catch (error) { setError(messageOf(error)); refresh(value => value + 1); }
     finally { setLoadingId(""); setBusy(false); }
   }
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const element = dialog.current;
-    if (!standalone || !element) return;
-    element.showModal();
-    const controller = new AbortController();
-    void api<{ agents: Record<string, Defaults> }>("/router/agent-models", { signal: controller.signal })
-      .then(({ agents }) => {
-        if (controller.signal.aborted) return;
-        const config = agents[standalone.id];
-        if (!config?.revision) throw new Error("此助手不支持本机编辑。请通过新增组合单独设置模型。");
-        return edit(config);
-      }).catch(error => { if (!controller.signal.aborted) setError(messageOf(error)); });
-    return () => { controller.abort(); element.close(); };
-  }, [standalone?.id]);
   async function scan(authorize = false) {
     setEditing(undefined);
     setBusy(true);
@@ -153,7 +137,7 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
           refresh(value => value + 1);
           if (editing) {
             setNotice("已更新「" + editing.name + "」。");
-            setEditing(undefined); setResult(null); if (standalone) onSaved?.(agentId); return;
+            setEditing(undefined); setResult(null); return;
           }
           setNotice("已添加「" + body.name + "」。");
           results.current?.closest(".agent-setup")?.scrollIntoView({ block: "start" });
@@ -200,16 +184,9 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
         {permission === "full" && <p role="alert">完全访问可能影响项目外的文件。请确认你信任此助手。</p>}
         {selected === "antigravity" && <p>此权限允许 agy 按自己的设置访问本机，范围可能超过当前项目。命令启用 agy 的终端沙盒选项，原生审批仍有效。只读和工作区限写暂未验证。</p>}
         {error && <ErrorLine>{error}</ErrorLine>}
-        <div className="router-actions"><Button onClick={() => { if (standalone) return standalone.close(); setSelected(""); if (editing) { setResult(null); setEditing(undefined); } }} disabled={busy}>取消</Button>
+        <div className="router-actions"><Button onClick={() => { setSelected(""); if (editing) { setResult(null); setEditing(undefined); } }} disabled={busy}>取消</Button>
           <Button type="submit" variant="primary" busy={busy}>{editing ? "保存修改" : simple ? "保存助手" : "注册 Agent"}</Button></div>
       </form>;
-  if (standalone) return <dialog ref={dialog} className="dialog" aria-label="编辑助手默认值"
-    onCancel={event => { event.preventDefault(); if (!busy || loadingId) standalone.close(); }}>
-    <h2>编辑助手默认值</h2>
-    <p>更改会影响所有使用此助手的项目。</p>
-    {editor || <>{error ? <ErrorLine>{error}</ErrorLine> : <p role="status">正在读取助手配置…</p>}
-      <Button onClick={standalone.close}>返回</Button></>}
-  </dialog>;
   return <Panel icon={Bot} className="agent-setup" title={simple ? "执行助手" : "本机 Agent"} extra={<Button icon={ScanSearch} disabled={busy} onClick={() => void scan()}>{simple ? "扫描本机助手" : "扫描本机 Agent"}</Button>}>
     {agents && <div className="agent-library">
       <span className="sr-only">已添加 {agents.length} 个助手</span>

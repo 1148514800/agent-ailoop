@@ -25,7 +25,7 @@ import { Badge, Button, Confirm, Empty, ErrorLine, Heading, Notice } from "./ui.
 import type { Action } from "./ui.tsx";
 import { AiConnection, useAiConnection } from "./ai-connection.tsx";
 import { Panel } from "./ui.tsx";
-import { Help, SetupGuide, SimpleSettings } from "./simple-settings.tsx";
+import { AssistantSettings, Help, SetupGuide, SimpleSettings } from "./simple-settings.tsx";
 import "./styles.css";
 
 const navigation = [
@@ -277,7 +277,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel></div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
+            </Panel><div className="preferences-stack"><AssistantSettings work={work} live={live} act={write} /></div>
+            </div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}

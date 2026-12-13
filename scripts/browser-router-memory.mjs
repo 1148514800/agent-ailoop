@@ -183,33 +183,44 @@ try {
   const strong = chooser.getByRole("button", { name: /^Strong 深度/ });
   await fast.waitFor();
   await strong.waitFor();
-  await page.getByRole("button", { name: "新增组合" }).click();
+  assert.equal(await chooser.locator("button[aria-pressed]").count(), 3);
+  assert.equal(await chooser.getByRole("button", { pressed: true, name: /自动匹配/ }).count(), 1);
+  assert.equal(await chooser.getByText(/项目助手|新增组合/).count(), 0);
+  await page.keyboard.press("Escape");
+  await page.goto(base + "/#settings");
+  await page.getByRole("heading", { name: "执行助手", exact: true }).waitFor();
+  const combinations = page.locator(".combination-settings");
+  await combinations.getByLabel("所属项目").selectOption("game-box");
+  await combinations.getByRole("button", { name: "新增组合" }).click();
   const configDialog = page.getByRole("dialog", { name: "新增执行组合" });
   await configDialog.getByLabel("绑定 Agent").selectOption("router-codex");
   await configDialog.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
   await configDialog.getByLabel("自定义模型 ID").fill("initial-chat-model");
   await configDialog.getByLabel("思考强度").selectOption("low");
-  const saveCombo = async dialog => {
+  const saveCombo = async (dialog, name = "保存并使用") => {
     const response = page.waitForResponse(r => r.url().endsWith("/router/plans") && r.request().method() === "POST");
-    await dialog.getByRole("button", { name: "保存并使用" }).click();
+    await dialog.getByRole("button", { name, exact: true }).click();
     const result = await response;
     assert.equal(result.ok(), true);
     return result.json();
   };
-  const firstCombo = await saveCombo(configDialog);
-  await assistant.filter({ hasText: /initial-chat-model/ }).waitFor();
-  await assistant.click();
-  await chooser.locator(".execution-row").filter({ hasText: "initial-chat-model" }).getByRole("button", { name: /^编辑组合/ }).click();
+  const firstCombo = await saveCombo(configDialog, "保存组合");
+  await combinations.getByText(/initial-chat-model/).waitFor();
+  await combinations.locator(".assistant-row").filter({ hasText: "initial-chat-model" }).getByRole("button", { name: /^编辑组合/ }).click();
   const editCombo = page.getByRole("dialog", { name: "编辑执行组合" });
   assert.equal(await editCombo.getByLabel("模型 ID", { exact: true }).inputValue(), "initial-chat-model");
   assert.equal(await editCombo.getByLabel("思考强度").inputValue(), "low");
   await editCombo.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
   await editCombo.getByLabel("自定义模型 ID").fill("fixture-chat-model");
   await editCombo.getByLabel("思考强度").selectOption("high");
-  const modifiedCombo = await saveCombo(editCombo);
+  const modifiedCombo = await saveCombo(editCombo, "保存组合");
   assert.equal(modifiedCombo.id, firstCombo.id);
   assert.notEqual(modifiedCombo.executionRevision, firstCombo.executionRevision);
-  await assistant.filter({ hasText: /fixture-chat-model/ }).waitFor();
+  await combinations.getByText(/fixture-chat-model/).waitFor();
+  await combinations.getByLabel("所属项目").selectOption("default");
+  assert.equal(await combinations.getByText(/fixture-chat-model/).count(), 0);
+  await page.goto(original);
+  await assistant.waitFor();
   await assistant.click();
   await fast.filter({ hasText: "设置档位" }).click();
   const fastEditor = page.getByRole("dialog", { name: "设置 Fast 快速" });
@@ -755,11 +766,12 @@ try {
   await startInProject();
   await panel.getByLabel("执行策略").selectOption("smart");
   await assistant.click();
-  await page.getByRole("dialog", { name: "选择执行助手" }).locator(".execution-row").getByRole("button", { name: /fixture-chat-model/ }).click();
+  assert.equal(await chooser.getByText(/项目助手|新增组合|fixture-chat-model/).count(), 0);
+  await fast.filter({ hasText: "fixture-fast" }).click();
   const pinned = await send("发起依赖上文的任务");
   assert.equal(pinned.turn.status, "ready");
   await page.reload();
-  await panel.getByText(/已选 项目 Codex.*fixture-chat-model/).waitFor();
+  await panel.getByText(/已选 项目 Codex.*fixture-fast/).waitFor();
   headers = { origin: base, "x-console-csrf": (await (await page.request.get(base + "/api/session")).json()).csrf };
   const changed = await request(base + "/api/router/plans", {
     id: pinned.draft.executionProfile.slice(5), name: "更新后的组合", agentId: "router-codex", model: "changed-model",
