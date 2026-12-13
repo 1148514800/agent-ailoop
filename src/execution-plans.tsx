@@ -289,7 +289,7 @@ export function PlanDialog({ projects, act, close, changed, manual, initialPlanI
         </div>}
         {manual ? <div className="dialog-actions">
           <Button type="button" onClick={close} disabled={busy}>取消</Button>
-          <Button type="submit" variant={manual.use && manual.shortcut ? "default" : "primary"} busy={busy} disabled={!agent || loading}>{manual.use ? "保存并使用" : "保存组合"}</Button>
+          <Button type="submit" variant={manual.use && manual.shortcut ? "default" : "primary"} busy={busy} disabled={!agent || loading}>{manual.use ? "保存并使用" : manual.shortcut ? "保存档位" : "保存组合"}</Button>
           {manual.use && manual.shortcut && <Button type="submit" value="auto" variant="primary" busy={busy} disabled={!agent || loading}>保存并自动匹配</Button>}
         </div> : <>
         <fieldset className="router-modes" disabled={busy}><legend>适用任务类型</legend>

@@ -10,7 +10,8 @@ import { LocalAgents } from "./local-agents.tsx";
 import type { RouterWorkspace } from "./router-workspace.tsx";
 import type { Act } from "./runs.tsx";
 import { PlanDialog } from "./execution-plans.tsx";
-import type { ExecutionPlan, RouterProject } from "../shared/router.ts";
+import { TierDialog, executionLabel, projectChoices, tierChoice, tiers, type TierEditor } from "./conversation-execution.tsx";
+import { MODEL_PROFILES, type ExecutionPlan, type RouterProject } from "../shared/router.ts";
 import { Button, Heading, Panel, Select, TextLink } from "./ui.tsx";
 
 type Setup = {
@@ -21,7 +22,31 @@ type Setup = {
   addProject(agent?: string): void;
 };
 
-export function AssistantSettings({ work, live, act }: Pick<Setup, "work" | "live" | "act">) {
+function ProjectTiers({ project, act, changed }: { project: RouterProject; act: Act; changed(): void }) {
+  const [editing, edit] = useState<{ project: RouterProject; editor: TierEditor }>();
+  const choices = projectChoices(project);
+  return <>
+    {MODEL_PROFILES.map(tier => {
+      const { label, icon: Icon } = tiers[tier];
+      const { item, suggested, editor } = tierChoice(choices, tier);
+      const saved = item && !suggested ? item.config : undefined;
+      const details = saved ? executionLabel(saved) : "未设置";
+      const action = saved ? "编辑" : "设置";
+      return <div key={tier} className="assistant-row saved-agent">
+        <span className="assistant-avatar" data-kind={tier}><Icon size={18} /></span>
+        <div className="assistant-label">
+          <strong>{label}<span>{tier === "fast" ? "简单任务" : "复杂任务"}</span></strong>
+          <small title={details}>{details}</small>
+        </div>
+        <Button aria-label={action + (tier === "fast" ? " Fast" : " Strong")}
+          onClick={() => edit({ project, editor })}>{action}</Button>
+      </div>;
+    })}
+    {editing && <TierDialog {...editing} act={act} changed={changed} close={() => edit(undefined)} />}
+  </>;
+}
+
+export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work" | "live" | "act"> & { simple: boolean }) {
   const [selected, select] = useState("");
   const [editor, edit] = useState<{ project: RouterProject; plan?: ExecutionPlan } | { all: true; id?: string }>();
   const projects = work.projects.filter(item => item.scope && !item.error);
@@ -31,11 +56,12 @@ export function AssistantSettings({ work, live, act }: Pick<Setup, "work" | "liv
   const ready = !!project && !work.loading && !work.projectError;
   return <>
     <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} />
-    <Panel icon={Layers} title="执行组合" className="combination-settings"
-      extra={<Button icon={Plus} disabled={!ready} onClick={() => edit({ project })}>新增组合</Button>}>
+    <Panel icon={Layers} title={simple ? "项目档位" : "执行组合"} className={simple ? "tier-settings" : "combination-settings"}
+      extra={!simple && <Button icon={Plus} disabled={!ready} onClick={() => edit({ project })}>新增组合</Button>}>
       <div className="agent-library">
         {project && <Select label="所属项目" choices={projects.map(item => [item.id, item.name])} value={project.id} onChange={select} />}
-        {!ready ? <p className="muted">{work.projectError || (work.loading ? "正在读取项目…" : "添加项目后即可设置组合。")}</p> :
+        {!ready ? <p className="muted">{work.projectError || (work.loading ? "正在读取项目…" : "添加项目后即可配置执行方式。")}</p> :
+          simple ? <ProjectTiers project={project} act={act} changed={work.reloadProjects} /> :
           !plans.length ? <p className="muted">这个项目还没有保存的组合。</p> : plans.map(plan => {
             const { name, model, effort, use } = plan.execution;
             const label = plan.shortcut ? (plan.shortcut === "fast" ? "Fast" : "Strong") + " · " + name :
@@ -49,7 +75,7 @@ export function AssistantSettings({ work, live, act }: Pick<Setup, "work" | "liv
               </Button>
             </div>;
           })}
-        <Button variant="quiet" className="all-plans" disabled={work.loading || !!work.projectError} onClick={() => edit({ all: true })}>管理全部方案</Button>
+        {!simple && <Button variant="quiet" className="all-plans" disabled={work.loading || !!work.projectError} onClick={() => edit({ all: true })}>管理全部方案</Button>}
       </div>
     </Panel>
     {editor && <PlanDialog act={act} projects={work.projects} close={close} changed={work.reloadProjects}
@@ -88,7 +114,7 @@ export function SimpleSettings({ work, connection, live, act, theme, changeTheme
         </Panel>
       </div>
       <div className="preferences-stack">
-        <AssistantSettings work={work} live={live} act={act} />
+        <AssistantSettings simple work={work} live={live} act={act} />
         <Panel icon={CircleHelp} title="帮助"><div className="setup-copy">
           <TextLink to="#help">快速使用与常见问题</TextLink>
           <Button onClick={guide}>打开首次使用引导</Button>
@@ -157,7 +183,7 @@ export function Help({ simple }: { simple: boolean }) {
       <Panel title="常见问题"><div className="setup-copy">
         <details><summary>为什么任务没有执行或一直等待？</summary><p>检查 AI 是否已配置、项目目录是否仍可访问，以及执行助手是否在线。等候期间可在任务里查看执行详情。</p></details>
         <details><summary>为什么需要确认？</summary><p>助手需要你补充信息或决定下一步。提交答复后，已配置的任务会按原流程继续。</p></details>
-        <details><summary>如何更换模型或助手？</summary><p>进入「设置 → 执行助手」修改助手默认值。在「执行组合」选择项目，管理已有组合。项目会话中可直接编辑 Fast 和 Strong。</p></details>
+        <details><summary>如何更换模型或助手？</summary><p>进入「设置 → 执行助手」修改助手默认值。在「项目档位」选择项目，设置 Fast 和 Strong。普通执行组合可在高级模式的「运行设置」中管理。</p></details>
         <details><summary>如何查看详细执行过程？</summary><p>打开历史任务，点击「查看执行详情」，再选择具体执行记录。</p></details>
         <details><summary>如何启动与关闭系统？</summary><p>Windows 和 macOS 使用项目根目录的启动与关闭脚本。通过终端启动的控制台可用 Ctrl+C 停止。</p></details>
       </div></Panel>

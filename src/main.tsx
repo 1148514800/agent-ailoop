@@ -277,7 +277,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           pid === "settings" ? <>{simple ? <SimpleSettings work={work} connection={aiConnection} live={live} act={write} theme={theme}
             changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><Panel title="AI 连接">
               <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel><div className="preferences-stack"><AssistantSettings work={work} live={live} act={write} /></div>
+            </Panel><div className="preferences-stack"><AssistantSettings simple={false} work={work} live={live} act={write} /></div>
             </div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}

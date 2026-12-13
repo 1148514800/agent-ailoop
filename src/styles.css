@@ -807,15 +807,17 @@ dialog::backdrop { background: var(--overlay); }
 .agent-library { gap: 0; padding: 0 18px; }
 .settings-content .dialog[aria-labelledby="plan-title"] { border-radius: 18px; padding: 20px; }
 .settings-content .dialog[aria-labelledby="plan-title"] > p { margin: 8px 0 16px; }
-.combination-settings .select { margin: 4px 0 14px; min-width: 0; max-width: none; }
-.combination-settings .select-field { flex: 1; min-width: 0; }
-.combination-settings .select-field select { width: 100%; text-overflow: ellipsis; }
+:is(.tier-settings, .combination-settings) .select { margin: 4px 0 14px; min-width: 0; max-width: none; }
+:is(.tier-settings, .combination-settings) .select-field { flex: 1; min-width: 0; }
+:is(.tier-settings, .combination-settings) .select-field select { width: 100%; text-overflow: ellipsis; }
 .combination-settings .all-plans { justify-self: start; margin: 0 0 10px; padding-inline: 0; color: var(--violet); }
-.combination-settings p { margin-bottom: 12px; }
+:is(.tier-settings, .combination-settings) p { margin-bottom: 12px; }
 .saved-agent { min-width: 0; border-top: 1px solid var(--line); }
 .assistant-row { display: flex; align-items: center; gap: 12px; padding: 15px 0; min-width: 0; }
 .assistant-avatar { width: 36px; height: 36px; display: grid; place-items: center; flex-shrink: 0; border-radius: 11px; background: var(--raised); }
-.assistant-avatar[data-kind=codex] { color: var(--blue); background: var(--blue-bg); }
+.tier-settings .assistant-label strong span { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 9px; }
+.assistant-avatar[data-kind=fast] { color: var(--amber); background: var(--amber-bg); }
+.assistant-avatar[data-kind=strong], .assistant-avatar[data-kind=codex] { color: var(--blue); background: var(--blue-bg); }
 .assistant-avatar[data-kind=dsh] { color: var(--green); background: var(--green-bg); }
 .assistant-avatar[data-kind=antigravity] { color: var(--violet); background: var(--violet-bg); }
 .assistant-label { flex: 1; min-width: 0; }
@@ -863,5 +865,5 @@ dialog::backdrop { background: var(--overlay); }
 @media (max-width: 1050px) {
   .preferences-stack { display: contents; }
   .preferences .agent-setup { grid-row: 2; }
-  .preferences .combination-settings { grid-row: 3; }
+  .preferences .tier-settings { grid-row: 3; }
 }

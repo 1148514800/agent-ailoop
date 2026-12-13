@@ -32,13 +32,14 @@ export function projectChoices(project: RouterProject): Choice[] {
 }
 
 // A suggestion points to a real, selectable configuration. Never synthesize an effort or a model.
-function tierChoice(choices: Choice[], tier: ModelProfile) {
+export function tierChoice(choices: Choice[], tier: ModelProfile) {
   const saved = choices.find(item => item.plan?.shortcut === tier) ?? choices.find(item => item.id === tier);
-  if (saved) return { item: saved, suggested: false };
-  const item = choices.find(({ id, plan, config }) =>
+  const item = saved ?? choices.find(({ id, plan, config }) =>
     (id === "default" || (plan?.manualOnly && !plan.shortcut && TASK_TYPES.every(type => plan.tasks.includes(type)))) &&
     tiers[tier].efforts.includes(config.effort ?? ""));
-  return { item, suggested: !!item };
+  const editor: TierEditor = saved?.id === tier ? { kind: "profile", profile: tier } :
+    { kind: "plan", shortcut: tier, plan: saved?.plan, initial: item?.config };
+  return { item, suggested: !!item && !saved, editor };
 }
 
 export function automaticLabel(project: RouterProject) {
@@ -49,29 +50,32 @@ export function automaticLabel(project: RouterProject) {
   return "按项目方案匹配，保存档位后可自动切换";
 }
 
-type Editor = { kind: "plan"; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut: ModelProfile } |
+export type TierEditor = { kind: "plan"; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut: ModelProfile } |
   { kind: "profile"; profile: ModelProfile };
 type Props = {
   project: RouterProject; selected?: ManualChoice; choose(selection?: ManualChoice): void;
   close(): void; act: Act; changed(): void;
 };
 
-export function ExecutionPicker(props: Props) {
-  const [editor, edit] = useState<Editor>();
-  const { project, act, changed, choose } = props;
-  const back = () => edit(undefined);
-  const saved = () => { changed(); back(); };
-  if (editor?.kind === "profile") return <ModelProfileDialog project={project} act={act} initialProfile={editor.profile}
-    saved={saved} close={back} />;
-  if (editor?.kind === "plan") return <PlanDialog projects={[project]} act={act} changed={changed} close={back}
-    manual={{ ...editor, project, use: (id, executionRevision, auto) => {
+export function TierDialog({ project, editor, act, changed, close, choose }: Omit<Props, "selected" | "choose"> & {
+  editor: TierEditor; choose?: Props["choose"];
+}) {
+  if (editor.kind === "profile") return <ModelProfileDialog project={project} act={act} initialProfile={editor.profile}
+    saved={() => { changed(); close(); }} close={close} />;
+  return <PlanDialog projects={[project]} act={act} changed={changed} close={close}
+    manual={{ ...editor, project, use: choose ? (id, executionRevision, auto) => {
       choose(auto ? undefined : { executionProfile: "plan:" + id, executionRevision, tier: editor.shortcut });
       changed();
-    } }} />;
+    } : undefined }} />;
+}
+
+export function ExecutionPicker(props: Props) {
+  const [editor, edit] = useState<TierEditor>();
+  if (editor) return <TierDialog {...props} editor={editor} close={() => edit(undefined)} />;
   return <ChoiceList {...props} edit={edit} />;
 }
 
-function ChoiceList({ project, selected, choose, close, edit }: Props & { edit(editor: Editor): void }) {
+function ChoiceList({ project, selected, choose, close, edit }: Props & { edit(editor: TierEditor): void }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current!;
@@ -95,10 +99,9 @@ function ChoiceList({ project, selected, choose, close, edit }: Props & { edit(e
     </button>
     <div className="execution-tiers">
       {MODEL_PROFILES.map(tier => {
-        const { item, suggested } = tierChoice(choices, tier);
+        const { item, suggested, editor } = tierChoice(choices, tier);
         const { icon: Icon, label, hint } = tiers[tier];
-        const configure = () => edit(item?.id === tier ? { kind: "profile", profile: tier } :
-          { kind: "plan", shortcut: tier, plan: suggested ? undefined : item?.plan, initial: item?.config });
+        const configure = () => edit(editor);
         const active = item && current(item, tier);
         return <div key={tier} className={"tier-card " + tier} data-selected={!!active}>
           <button type="button" aria-pressed={!!active} disabled={!!item && !project.executionRevisions?.[item.id]}
