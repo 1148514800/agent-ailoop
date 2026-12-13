@@ -16,6 +16,8 @@ import {
   openInScope,
   pauseOf,
   routingOf,
+  routerEvent,
+  replayAuthorized,
   sourceOf,
   sameExecution,
   taskOrigin,
@@ -155,8 +157,16 @@ function providerRepaired(draft: Draft, run: Row, rule: Rule, next: Rules) {
 
 // The original event key and lane identify Router work, including older standalone submissions.
 function rejectChangedTask(draft: Draft, run: Row) {
-  if (!run.continuation && !taskOrigin(draft.view, run)) return false;
-  if (sameExecution(draft.view, run) && (run.continuation !== "resume" || run.resume)) return false;
+  const origin = taskOrigin(draft.view, run);
+  // Legacy replays could have switched source or lost the lane before upgrade.
+  const unverified =
+    !origin &&
+    (!run.lane || run.lane.startsWith("task-")) &&
+    eventsOf(draft.view, run.id).some((event) => routerEvent(event) && routingOf(event).paused.includes(run.rule));
+  if (!unverified) {
+    if (!run.continuation && !origin) return false;
+    if (sameExecution(draft.view, run, origin) && (run.continuation !== "resume" || run.resume)) return false;
+  }
   stopRun(draft, run, "执行配置已改变", reviewSession, "继续任务前请重新核对");
   return true;
 }
@@ -304,7 +314,12 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false, mana
     paused,
     sent,
   );
-  if (managed !== undefined) put(draft, "events", id, { managed });
+  const pin = paused.length && routerEvent(draft.view.get("events", id)!);
+  if (managed !== undefined || pin)
+    put(draft, "events", id, {
+      ...(managed !== undefined && { managed }),
+      ...(pin && { rules_version: draft.view.get("config", "rules")!.version }),
+    });
   if (tooDeep) {
     const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
@@ -459,7 +474,8 @@ function controlRun(draft: Draft, root: number, input: Row) {
   }
   const original = draft.view.get("runs", root)!;
   const { rule: name, lane } = original;
-  if (taskOrigin(draft.view, original)) taskProjection(draft.view, root, anchor, anchorKey, false);
+  if (routerEvent(draft.view.get("events", anchor)!) || taskOrigin(draft.view, original))
+    taskProjection(draft.view, root, anchor, anchorKey, false);
   const {
     active: pending,
     latest: previous,
@@ -1019,6 +1035,8 @@ const CONTROL = {
     for (const id of [...events].sort((a, b) => a - b)) {
       const event = draft.view.get("events", id);
       if (!event || !JSON.parse(event.paused ?? "[]").includes(name) || taken(id)) continue;
+      if (routerEvent(event) && !replayAuthorized(draft.view, event, rule))
+        throw new Conflict("无法核对暂停时的执行配置，请人工核对后重新提交任务");
       runs.add(enqueue(draft, rule, id, rule.parallel ? event.subject : ""));
       replayed.push(id);
     }

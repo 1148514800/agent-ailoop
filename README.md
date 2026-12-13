@@ -2,6 +2,8 @@
 
 **v1.0.0 RC2** 增加 Hub 维护门禁、升级事实连续性核对和加密备份改进。 [RC2 验收报告](docs/V1.0.0_RC2_REPORT.md) · [安装](docs/INSTALLATION.md) · [服务管理](docs/SERVICE_MANAGEMENT.md) · [备份升级](docs/BACKUP_AND_UPGRADE.md) · [验收报告](docs/V1.0.0_REPORT.md)
 
+**统筹模型负责理解与分配，Harness 负责规划、实施和验证。** 统筹模型识别项目、判断复杂度和工具需求，程序在已授权配置中匹配助手、Fast / Strong、模型和思考强度。每个开发目标由一个执行工具自主完成。全局协调只分配用户明确提出的多个独立目标。见[架构边界](docs/SUPER_AGENT_ARCHITECTURE.md)与[暂停补跑验收](docs/RC2_REPLAY_SAFETY_REPORT.md)。
+
 v0.5.1 的持续会话默认「仅聊天」。在项目会话中启用「智能执行」后，可从任务卡片补充要求、继续原会话或停止任务。补充会等待当前 Run 安全结束，审批和原会话身份由 Hub 与 Worker 核验。查看 [快速使用指南](docs/QUICK_START.md) 和 [验收报告](docs/V0.5.1_REPORT.md)。
 
 日常任务可从 [简洁模式快速开始](docs/QUICK_START.md) 入手。完整控制项在侧栏的高级模式中。网页配置的测试记录和界面见 [v0.4.8 验收报告](docs/V0.4.8_REPORT.md)。
@@ -164,7 +166,7 @@ npm start
 
 1. 在工作台选择使用 Codex 的项目，再从「高级选项」打开「模型档位设置」。
 2. 选择 Fast 或 Strong，从模型 ID 下拉框选取本机 Codex 缓存中列出的模型。也可以选择「自定义模型 ID」手动填写。模型和思考强度都可以选择继承接单机器上的 Codex CLI 默认值。各模型支持的强度不同。
-3. 提交任务时选择执行档位。「自动判断」可以使用「自动选型」，模型在项目已配置的档位中选择，并另行判断是否先规划。未配置任何档位时自动使用默认配置。「直接执行」可手动选档位，仍然无需调用分类模型。
+3. 提交任务时选择执行档位。「自动判断」可以使用「自动选型」，模型判断类型、难度和工具需求，程序从项目可用档位中选择。是否提示执行工具先规划由模型单独判断。未配置任何档位时自动使用默认配置。「直接执行」可手动选档位，仍然无需调用分类模型。
 
 Fast 和 Strong 是项目的执行档位。Agent 自身配置的模型、思考强度以及 Codex 的 `service_tier` 都照常保留。服务端为每次变更登记一个版本化的 `ai-profile-*` 规则，沿用原有 Agent、工作目录、执行权限与并发组。中台按这个版本生成给 Worker 的 `job.agent.model` 和 `job.agent.effort`，Codex 插件把它们传成命令行参数。保留旧版档位规则供已有 Run 的重试、审批续办和复查使用。手动变更了项目基础规则后，重新保存档位即可应用新的基础设置。
 
@@ -220,7 +222,7 @@ Fast 和 Strong 是项目的执行档位。Agent 自身配置的模型、思考�
 | --- | --- |
 | 运行总览 | `GET /v1/state` 和 `GET /healthz`。进行中按已领取统计，排队数扣除重试，今天和最近七天按中台的完成时间用量统计。条形图按各自的七天已报 Token 或费用总量缩放。缺失轮次单列。 |
 | 任务轮次 | `GET /v1/state?before=<nextBefore>` 翻页。筛选覆盖已加载的页面，活跃轮次取最新快照。用 `GET /v1/runs/:id/why` 读日志并展示时间线，用 `POST /v1/runs/:id/cancel` 请求停止。正在跑的轮次等 Worker 确认停止。 |
-| 自动化规则 | `state.lines` 提供触发类型、统计与暂停状态。用 `POST /v1/rules/:name/{run,pause,resume,replay}` 操作。补跑起始时间来自恢复响应，或手动输入带时区的 ISO 时间。 |
+| 自动化规则 | `state.lines` 提供触发类型、统计与暂停状态。用 `POST /v1/rules/:name/{run,pause,resume,replay}` 操作。Router 补跑须核对事件接收时的执行配置，无法核对时请先检查原任务，再重新提交。补跑起始时间来自恢复响应，或手动输入带时区的 ISO 时间。 |
 | Agent | `state.agents` 提供 Agent 类型、Worker、心跳和统计。共享 Worker 的 Agent 共用在线信号。 |
 | 审批中心 | `state.cards` 和 `state.recentCards`。选项按原顺序提交从 0 开始的 `choice`，自由回复提交 `text`。通知结案提交 `reason` 到 `POST /v1/cards/:id/resolve`。 |
 | 事件动态 | 先读 `state.seq`，再订阅 `GET /v1/stream?after=<seq>`。重连从最后处理的序号续读，浏览器保留本次会话最新 200 条。快照随事件刷新，并定期检查连接与心跳。 |

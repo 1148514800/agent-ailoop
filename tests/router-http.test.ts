@@ -181,11 +181,55 @@ test("the registered worker can claim both Router runs and receives the planning
 
 test("a paused event is recorded for replay without claiming that work started", async () => {
   hubRuntime.execute("pauseRule", ["ai-router", "owner", {}]);
-  const paused = await (await post("修改 README")).json();
+  const request = randomUUID();
+  const paused = await (await post("修改 README", request)).json();
   assert.equal(paused.status, "paused");
   assert.equal(paused.run, null);
   assert.ok(paused.eventId > 0);
-  hubRuntime.execute("resumeRule", ["ai-router"]);
+  const { paused: { since } } = hubRuntime.execute("resumeRule", ["ai-router"]);
+  const replay = () => fetch(hubUrl + "/v1/rules/ai-router/replay", {
+    method: "POST", headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
+    body: JSON.stringify({ since }),
+  });
+  const result = await (await replay()).json();
+  assert.deepEqual(result.events, [paused.eventId]);
+  assert.deepEqual((await (await replay()).json()).runs, []);
+  const run = result.runs[0];
+  const task = await fetch(hubUrl + "/v1/runs/" + run + "/task?anchor=" + paused.eventId + "&anchorKey=router-" + request + "&reports=1",
+    { headers: { authorization: "Bearer " + owner } });
+  assert.equal(task.status, 200);
+  assert.equal((await task.json()).stage.id, run);
+  const history = await fetch(base + "/api/runs/" + run + "/why?view=router", { headers: { cookie } });
+  assert.equal((await history.json()).message, "修改 README");
+  hubRuntime.execute("cancel", [run]);
+});
+
+test("replay rejects an edited Router assignment over HTTP and retains the original paused event", async () => {
+  const disk = process.env.AGENT_AUTOLOOP_RULES!;
+  const saved = await readFile(disk, "utf8");
+  const headers = { authorization: "Bearer " + owner, "content-type": "application/json" };
+  hubRuntime.execute("pauseRule", ["ai-router", "owner", {}]);
+  const paused = await (await post("修改 README")).json();
+  const { paused: { since } } = hubRuntime.execute("resumeRule", ["ai-router"]);
+  try {
+    const edited = JSON.parse(saved);
+    edited.agents.lab.worker = "other-worker";
+    await writeFile(disk, JSON.stringify(edited));
+    assert.deepEqual(hubRuntime.reloadRules(), {});
+    const response = await fetch(hubUrl + "/v1/rules/ai-router/replay", {
+      method: "POST", headers, body: JSON.stringify({ since }),
+    });
+    assert.equal(response.status, 409);
+    assert.match(await response.text(), /重新提交/);
+    const outcome = await fetch(hubUrl + "/v1/events/" + paused.eventId, { headers: { authorization: "Bearer " + source } });
+    const event = await outcome.json();
+    assert.equal(event.event, paused.eventId);
+    assert.deepEqual(event.paused, ["ai-router"]);
+    assert.deepEqual(event.runs, []);
+  } finally {
+    await writeFile(disk, saved);
+    hubRuntime.reloadRules();
+  }
 });
 
 test("bad disk rules stop execution before the event is recorded", async () => {
