@@ -18,6 +18,7 @@ export type GlobalOperationInput =
   | { kind: "cancel_task"; task_ref: string };
 export type GlobalOperation = {
   id: string; kind: Exclude<TaskActionKind, "restart_task"> | "execute"; project: string;
+  requestedAgent?: "codex";
   objective: string; plan: string; autoTier?: "fast" | "strong"; taskRef: string | null; conversation: string | null;
   status: string; reason: string;
 };

@@ -24,7 +24,7 @@ import { DispatchUnknown, type RouterHandler } from "./router-dispatch.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import { classify, PreDispatchRetry, RouterError } from "./router.ts";
 import type { RouterModelConfig } from "./router.ts";
-import { isPlanChoice } from "./execution-plans.ts";
+import { CODEX_AUTO_PROOF, isPlanChoice, requestsCodex } from "./execution-plans.ts";
 import { validProject } from "./router-rule-config.ts";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -105,8 +105,11 @@ export function createRouterMemory(options: {
     const relation = db().events.related(entry.requestId);
     const sources = db().global.sources(entry.requestId);
     const operations = db().global.operations(entry.requestId).map((op) => visibleOperation(db(), op));
-    const tier = entry.decision && (JSON.parse(entry.decision) as Prepared)?.autoTier;
-    return { ...publicTurn(entry), ...(tier === "fast" || tier === "strong" ? { autoTier: tier } : {}), ...(action && { action: visibleAction(action) }), ...relation, ...db().messageProfile(entry.requestId), ...(operations.length && { operations }), ...(sources.length && { sources }) };
+    const prepared = entry.decision ? JSON.parse(entry.decision) as Prepared : null;
+    const tier = prepared?.autoTier;
+    return { ...publicTurn(entry),
+      ...(prepared?.planProof?.startsWith(CODEX_AUTO_PROOF) && { requestedAgent: "codex" }),
+      ...(tier === "fast" || tier === "strong" ? { autoTier: tier } : {}), ...(action && { action: visibleAction(action) }), ...relation, ...db().messageProfile(entry.requestId), ...(operations.length && { operations }), ...(sources.length && { sources }) };
   };
   const answerTask = async (record: ReturnType<typeof session>, row: StoredTurn | undefined, signal: AbortSignal) => {
     const result = row && await task(record, row, signal, true);
@@ -380,7 +383,7 @@ export function createRouterMemory(options: {
           const candidate = (await options.router.projects(signal, false, true)).projects.find(item =>
             item.id === record.projectId && item.scope === record.projectScope && !item.error);
           if (!candidate || !execution.requirements) throw new RouterError(409, "无法核对项目或任务要求，请重新提交。");
-          const resolved = selectGlobalPlan(candidate, execution.requirements, selectedProfile);
+          const resolved = selectGlobalPlan(candidate, execution.requirements, selectedProfile, requestsCodex(content));
           if (selection && resolved.planProof !== "manual:" + selection.revision) throw new RouterError(409, "助手或执行参数已变更，请重新选择后提交。");
           stored = { execution, proposal, policyRevision: record.policyRevision, executionProfile: resolved.profile,
             autoTier: resolved.autoTier, planProof: resolved.planProof };
@@ -650,6 +653,10 @@ export function createRouterMemory(options: {
     if (decision.operations.length > 1 && /然后|之后再|完成后|成功后|再开始|先[^。！？]{1,200}再|\bbefore\b|\bafter\b/i.test(row.content)) {
       return finish("这些操作有先后顺序。请先确认并完成前一项，再发起后续操作。");
     }
+    const requireCodex = requestsCodex(row.content);
+    if (requireCodex && decision.operations.filter(input => input.kind === "execute").length > 1) {
+      return finish("请分别提交指定 Codex 的任务，以便逐项确认项目和执行助手。");
+    }
     const operations = decision.operations.map((input) => {
       const target = "task_ref" in input ? recall.rows.find(({ sequence }) => input.task_ref === "T" + sequence) : undefined;
       const destination = input.kind === "execute" ? input.project_ref : target?.project;
@@ -661,7 +668,7 @@ export function createRouterMemory(options: {
         throw new RouterError(409, "有多个任务可能符合，请给出原任务的 T 编号。");
       }
       const choice = manual?.profile && manual.profile !== "auto" ? manual.profile : "auto";
-      const operation = planData(input, selected, target, target ? database.session(target.session)?.policyRevision : undefined, choice);
+      const operation = planData(input, selected, target, target ? database.session(target.session)?.policyRevision : undefined, choice, requireCodex);
       if (input.kind === "execute" && manual?.revision && operation.planProof !== "manual:" + manual.revision) {
         throw new RouterError(409, "所选助手或执行参数已变更，请刷新后重新选择。");
       }
@@ -730,7 +737,8 @@ export function createRouterMemory(options: {
       const candidate = (await options.router.projects(signal, false, true)).projects.find((item) => item.id === binding.id && item.scope === binding.scope && !item.error);
       const activity = database.proactive.activity(id);
       const currentPlan = candidate && (activity ? proactivePlan(candidate, op.data.profile!)
-        : selectGlobalPlan(candidate, input.requirements, op.data.planProof?.startsWith("manual:") ? op.data.profile : "auto"));
+        : selectGlobalPlan(candidate, input.requirements, op.data.planProof?.startsWith("manual:") ? op.data.profile : "auto",
+          op.data.planProof?.startsWith(CODEX_AUTO_PROOF)));
       if (!currentPlan || currentPlan.profile !== op.data.profile || currentPlan.planProof !== op.data.planProof) {
         throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
       }

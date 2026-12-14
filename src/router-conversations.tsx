@@ -427,8 +427,9 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
               {" · "}{new Date(at).toLocaleString()}
             </li>)}</ul>
         </details>}
-        {turn.autoTier && <small className="tier-decision"><Sparkles size={14} />
-          自动匹配 · {turn.autoTier === "fast" ? "简单任务" : "复杂任务"} · {tiers[turn.autoTier].label}
+        {(turn.autoTier || turn.requestedAgent) && <small className="tier-decision"><Sparkles size={14} />
+          自动匹配 · {turn.requestedAgent === "codex" ? "已指定 Codex" : turn.autoTier === "fast" ? "简单任务" : "复杂任务"}
+          {turn.autoTier && " · " + tiers[turn.autoTier].label}
         </small>}
         {turn.eventId !== null && <TaskCard turn={turn} project={currentProject?.name ?? conversation?.projectId ?? undefined} root={root} csrf={csrf} revision={revision + recheck}
           policy={conversation?.archived === null ? conversation.policy : "chat"}

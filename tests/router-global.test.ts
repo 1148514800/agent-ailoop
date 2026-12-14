@@ -366,6 +366,36 @@ test("global proposals bind hidden agent permissions, provider, worker and appro
     { type: "coding", tools: [], complexity: "simple" }), /档位已失效/);
 });
 
+test("explicit Codex requests constrain routing without treating mentions or negations as directives", async () => {
+  const { requestsCodex } = await import("../server/execution-plans.ts");
+  for (const prompt of ["只读任务，用 Codex 检查入口", "指定使用codex执行", "请交给 CODEX", "让本机 Codex 检查", "Use Codex to review"]) {
+    assert.equal(requestsCodex(prompt), true, prompt);
+  }
+  for (const prompt of ["检查 Codex 配置", "排查 Codex 登录问题", "不要使用 Codex", "别用Codex", "禁用 Codex", "do not use Codex", "使用 codexify"]) {
+    assert.equal(requestsCodex(prompt), false, prompt);
+  }
+});
+
+test("Codex auto never substitutes DSH, hidden manual plans or unverified capabilities", async () => {
+  const { selectGlobalPlan } = await import("../server/router-global.ts");
+  const codex = { agent: "alias", name: "Local", use: "codex", worker: "mac", model: "m", effort: "low", tier: null };
+  const dsh = { ...codex, agent: "codex", name: "Codex", use: "dsh" };
+  const project = { id: "p", name: "p", rule: "r", execution: dsh, profiles: { fast: dsh, strong: codex },
+    executionRevisions: { default: "a".repeat(64), fast: "b".repeat(64), strong: "c".repeat(64) } };
+  const req = { type: "coding" as const, complexity: "simple" as const, tools: [] };
+  assert.equal(selectGlobalPlan(project, req).profile, "fast");
+  assert.equal(selectGlobalPlan(project, req, "auto", true).profile, "strong");
+  assert.equal(selectGlobalPlan({ ...project, profiles: { fast: codex, strong: codex } }, req, "auto", true).profile, "fast");
+  assert.equal(selectGlobalPlan({ ...project, profiles: {}, execution: codex }, req, "auto", true).profile, "default");
+  assert.throws(() => selectGlobalPlan(project, req, "fast", true), /不一致/);
+  assert.throws(() => selectGlobalPlan(project, { ...req, tools: ["browser_use"] }, "auto", true), /工具能力/);
+  const plan = { id: randomUUID(), name: "m", agentId: "alias", model: "m", effort: "low", tasks: [req.type],
+    complexity: req.complexity, projects: ["p"], enabled: true, priority: 0, capabilities: [], execution: codex };
+  for (const flags of [{ manualOnly: true }, { enabled: false }, { proactiveOnly: true }]) {
+    assert.throws(() => selectGlobalPlan({ ...project, profiles: {}, plans: [{ ...plan, ...flags }] }, req, "auto", true), /没有适合.*Codex/);
+  }
+});
+
 test("unified project policies sync existing and new unified sessions, pass descriptions, enforce directory identity and revoke on change", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ailoop-unified-policy-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -512,6 +542,23 @@ test("unified project policies sync existing and new unified sessions, pass desc
     await call("POST", "/" + unified.id + "/messages", linked);
     assert.equal(submitted.length, 3);
     assert.equal(submitted[2].projectId, "beta");
+
+    // A simple request explicitly names Codex. The model strips that instruction
+    // from its objective. Fast is absent and the project default is DSH.
+    const alphaProject = projectList[0];
+    const prior = alphaProject.execution;
+    alphaProject.execution = { ...prior, use: "dsh", agent: "local", name: "DSH" };
+    Object.assign(alphaProject.plans![0], { globalTier: undefined, shortcut: "strong", manualOnly: true });
+    const named = { requestId: randomUUID(), content: "请给像素游戏创建只读任务，用 Codex 检查计分板" };
+    const namedTurn = await call("POST", "/" + unified.id + "/messages", named) as {
+      operations: { id: string; plan: string; autoTier: string }[] };
+    assert.match(namedTurn.operations[0].plan, /Strong.*Codex.*strong-m/);
+    assert.equal(namedTurn.operations[0].autoTier, "strong");
+    const confirmNamed = () => call("POST", "/" + unified.id + "/coordinate/" + named.requestId,
+      { selected: [namedTurn.operations[0].id] });
+    await confirmNamed();
+    assert.deepEqual(submitted[3], { projectId: "alpha", profile: submitted[0].profile, expectedPlan: "auto:codex:" + "b".repeat(64) });
+    alphaProject.execution = prior;
 
     // 6. Revoking execution in unified policies cancels pending proposals immediately, and directory change invalidates grant.
     const pendingReq = randomUUID();

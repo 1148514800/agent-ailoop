@@ -1,6 +1,6 @@
 import { streamDecision } from "./router-stream.ts";
 import { memoryDates, memoryTerms, normalizedProject } from "./router-memory-search.ts";
-import { resolveExecution } from "./execution-plans.ts";
+import { CODEX_AUTO_PROOF, resolveExecution } from "./execution-plans.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import type { GlobalOperation, GlobalOperationInput, GlobalTask, GlobalTaskPage } from "../shared/router-global.ts";
 import type { RouterProject, TaskRequirements } from "../shared/router.ts";
@@ -144,7 +144,7 @@ export const statusLine = (task: GlobalTask) => [
   task.proposals ? "等待确认的订阅 " + task.proposals + " 项" : "",
 ].filter(Boolean).join("\n");
 
-export function selectGlobalPlan(project: RouterProject, requirements: TaskRequirements, choice = "auto") {
+export function selectGlobalPlan(project: RouterProject, requirements: TaskRequirements, choice = "auto", requireCodex = false) {
   const entries = project.plans?.filter(plan => plan.enabled && !plan.proactiveOnly).map(plan => ({ plan })) ?? [];
   let effectiveChoice = choice;
   let manualTier: "fast" | "strong" | undefined;
@@ -155,13 +155,17 @@ export function selectGlobalPlan(project: RouterProject, requirements: TaskRequi
     else if (project.profiles?.[choice]) manualTier = choice;
     else throw new RouterError(409, `项目「${project.name}」尚未配置 ${choice === "fast" ? "Fast" : "Strong"} 档位，请先在设置中配置。`);
   }
-  const { selected, profile, tier } = resolveExecution(entries, key => !!project.profiles?.[key], requirements, effectiveChoice, false, project.unavailableTiers);
+  const constrained = choice === "auto" && requireCodex;
+  const { selected, profile, tier } = resolveExecution(entries, key => !!project.profiles?.[key], requirements, effectiveChoice,
+    false, project.unavailableTiers, constrained ? candidate => (typeof candidate !== "string" ? candidate.plan.execution :
+      candidate === "default" ? project.execution : project.profiles?.[candidate])?.use === "codex" : undefined);
   const revision = project.executionRevisions?.[profile];
   if (!revision || !/^[a-f0-9]{64}$/.test(revision)) throw new RouterError(409, "无法核对执行配置，请刷新后重新生成方案。");
   const execution = selected?.plan.execution ?? (profile === "fast" || profile === "strong" ? project.profiles?.[profile] : project.execution);
+  if (requireCodex && execution?.use !== "codex") throw new RouterError(409, "所选方案与指定的 Codex 不一致，请切换到自动匹配或选择 Codex。");
   const displayTier = tier ?? manualTier;
   const plan = [displayTier && (displayTier === "fast" ? "Fast" : "Strong"), execution?.name ?? "项目默认", execution?.model, execution?.effort].filter(Boolean).join(" · ");
-  return { plan, profile, autoTier: choice === "auto" ? tier : undefined, planProof: (choice === "auto" ? "auto:" : "manual:") + revision };
+  return { plan, profile, autoTier: choice === "auto" ? tier : undefined, planProof: (constrained ? CODEX_AUTO_PROOF : choice === "auto" ? "auto:" : "manual:") + revision };
 }
 
 export function visibleOperation(store: Store, op: StoredOperation): GlobalOperation {
@@ -170,6 +174,7 @@ export function visibleOperation(store: Store, op: StoredOperation): GlobalOpera
   const status = op.status === "approved" ? (action?.status ?? (origin?.status === "done" ? "accepted" :
     origin?.status === "checking" ? "unknown" : origin?.status === "ready" ? "approved" : origin?.status) ?? "approved") : op.status;
   return { id: op.id, project: op.data.project, objective: op.data.objective, plan: op.data.plan, kind: op.data.input.kind,
+    ...(op.data.planProof?.startsWith(CODEX_AUTO_PROOF) && { requestedAgent: "codex" }),
     ...(op.data.autoTier && { autoTier: op.data.autoTier }),
     taskRef: origin?.eventId ? "T" + origin.sequence : op.data.targetRef ?? null, conversation: op.origin_session ?? op.data.targetSession ?? null,
     status, reason: action?.message || origin?.answer || (status === "accepted" ? "" : op.reason) };
@@ -202,8 +207,8 @@ export function globalRecall(store: Store, projects: string[], session: string, 
   return { rows: set, tasks: set.map((row) => taskView(row, identity, secrets, false)), history, specific };
 }
 
-export function planData(input: GlobalOperationInput, project: RouterProject, target?: RegistryRow, targetRevision?: number, choice = "auto"): OperationData {
-  if (input.kind === "execute") return { input, project: project.id, objective: input.objective, ...selectGlobalPlan(project, input.requirements, choice) };
+export function planData(input: GlobalOperationInput, project: RouterProject, target?: RegistryRow, targetRevision?: number, choice = "auto", requireCodex = false): OperationData {
+  if (input.kind === "execute") return { input, project: project.id, objective: input.objective, ...selectGlobalPlan(project, input.requirements, choice, requireCodex) };
   if (!target || targetRevision === undefined) throw invalid();
   const snapshot = parseSnapshot(target.snapshot);
   return { input, project: project.id, objective: "instruction" in input ? input.instruction : target.objective,

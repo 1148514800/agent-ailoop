@@ -22,7 +22,7 @@ import { routerRecords } from "./router-records.ts";
 import { agentNameTaken, discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
 import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
 import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
-import { effectiveTier, globalRevision, executionVersion, prepareAgentPlans, isProactiveAgent, resolveExecution, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { CODEX_AUTO_PROOF, requestsCodex, effectiveTier, globalRevision, executionVersion, prepareAgentPlans, isProactiveAgent, resolveExecution, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -466,9 +466,18 @@ export function createRouter(options: {
             const { entries } = await readPlans();
             const plans = matchingPlans(entries, rules, projectId);
             const automatic = remote?.expectedPlan?.startsWith("auto:");
-            const requested = automatic ? "auto" : saved?.profile ?? legacyProfile ?? choice;
+            // A coordinated submission carries the constraint in its frozen proof.
+            // Never infer it again from the model's rewritten task description.
+            const requireCodex = remote?.decision ? !!remote.expectedPlan?.startsWith(CODEX_AUTO_PROOF)
+              : choice === "auto" && requestsCodex(message);
+            const requested = automatic || requireCodex ? "auto" : saved?.profile ?? legacyProfile ?? choice;
             const resolved = resolveExecution(plans, key => !!profileRule(rules, projectId, key),
-              requirements ?? { type: "general", tools: [], complexity: "simple" }, String(requested), !!probe, unavailableTiers(entries, rules, projectId, plans));
+              requirements ?? { type: "general", tools: [], complexity: "simple" }, String(requested), !!probe, unavailableTiers(entries, rules, projectId, plans),
+              requireCodex ? candidate => {
+                const rule = typeof candidate !== "string" ? candidate.rule :
+                  candidate === "default" ? projectRule(rules, projectId) : profileRule(rules, projectId, candidate);
+                return !!rule && rules.agents[rule.to]?.use === "codex";
+              } : undefined);
             if (automatic && resolved.profile !== choice) throw new RouterError(409, "自动匹配档位已变更，请重新提交。");
             profile = resolved.profile as ExecutionProfile;
             const selectedPlan = resolved.selected;
@@ -499,7 +508,7 @@ export function createRouter(options: {
             }
             const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
             if (remote?.decision && !remote.proactive) {
-              if ((automatic ? "auto:" : "manual:") + executionVersion(selected, rules) !== remote.expectedPlan) {
+              if ((requireCodex ? CODEX_AUTO_PROOF : automatic ? "auto:" : "manual:") + executionVersion(selected, rules) !== remote.expectedPlan) {
                 throw new RouterError(409, "助手或执行参数已变更，请重新选择后提交。");
               }
             } else if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {

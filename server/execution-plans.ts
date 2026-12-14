@@ -190,22 +190,49 @@ export function choosePlan<T extends { plan: ExecutionPlan }>(entries: readonly 
   if (requirements.tools.length) throw new RouterError(409, "没有适用且已验证所需工具能力的方案。请先配置并验证执行方案。");
 }
 
+// Only the user's current instruction can constrain automatic routing. Model
+// summaries, project names, history and tool output are not routing authority.
+export function requestsCodex(message: string): boolean {
+  const text = message.normalize("NFKC").replace(/\s+/gu, " ");
+  const directive = /(?:使用|调用|选用|指定|交给|派给|分配给|通过|由|用|让|请|委派给|选择|\buse|\busing|\bassign to)\s*(?:本地|本机|Mac 上的)?\s*(?:助手|Agent)?\s*[`「“"]?codex\b|(?:^|[，,。!！\s])codex\s*(?:来|负责|帮我|执行|检查|分析|实现|修复)/giu;
+  for (const match of text.matchAll(directive)) {
+    const prefix = text.slice(0, match.index).trimEnd();
+    if (!/(?:不|别|勿|禁|禁止|避免|无需|不要|不用|不得|不能|不想|不许|不要再|不是|\bnot|\bdon't|\bnever)\s*$/iu.test(prefix)) return true;
+  }
+  return false;
+}
+
+export const CODEX_AUTO_PROOF = "auto:codex:";
+
 // All interactive entry points resolve the same already-authorized candidates.
 export function resolveExecution<T extends { plan: ExecutionPlan }>(
   entries: readonly T[], hasProfile: (tier: "fast" | "strong") => boolean, requirements: TaskRequirements,
   choice: string, probe = false, unavailable: readonly string[] = [],
+  codexOnly?: (candidate: T | "default" | "fast" | "strong") => boolean,
 ): { profile: string; selected?: T; tier?: "fast" | "strong" } {
   const tier = requirements.complexity === "simple" ? "fast" : "strong";
   if (choice === "auto") {
     if (unavailable.includes(tier)) throw new RouterError(409, "项目档位已失效，请重新设置后提交。");
-    const saved = entries.find(({ plan }) => plan.globalTier === tier) ?? entries.find(({ plan }) => plan.shortcut === tier);
-    if (saved && !saved.plan.proactiveOnly && saved.plan.tasks.includes(requirements.type) &&
-        requirements.tools.every(tool => saved.plan.capabilities.includes(tool))) {
-      return { profile: "plan:" + saved.plan.id, selected: saved, tier };
+    // Try the preferred tier first, then the other tier only for a named
+    // Harness. A shadowed legacy profile must not replace a configured tier.
+    const tiers = [tier] as ("fast" | "strong")[];
+    if (codexOnly) tiers.push(tier === "fast" ? "strong" : "fast");
+    for (const level of tiers) {
+      if (unavailable.includes(level)) continue;
+      const saved = entries.find(({ plan }) => plan.globalTier === level) ?? entries.find(({ plan }) => plan.shortcut === level);
+      if (saved && (!codexOnly || codexOnly(saved)) && !saved.plan.proactiveOnly && saved.plan.tasks.includes(requirements.type) &&
+          requirements.tools.every(tool => saved.plan.capabilities.includes(tool))) {
+        return { profile: "plan:" + saved.plan.id, selected: saved, tier: level };
+      }
+      if (!saved && !requirements.tools.length && hasProfile(level) && (!codexOnly || codexOnly(level))) {
+        return { profile: level, tier: level };
+      }
     }
-    if (!saved && !requirements.tools.length && hasProfile(tier)) return { profile: tier, tier };
   }
-  const selected = choosePlan(entries, requirements, choice, probe);
+  const selected = choosePlan(codexOnly ? entries.filter(codexOnly) : entries, requirements, choice, probe);
+  if (codexOnly && !selected && !codexOnly("default")) {
+    throw new RouterError(409, "此项目没有适合该任务的 Codex 方案。请先为项目配置 Codex 档位，未派发给其他助手。");
+  }
   return { profile: selected ? "plan:" + selected.plan.id : choice === "auto" ? "default" : choice, selected };
 }
 

@@ -68,7 +68,7 @@ const model = createServer(async (req, res) => {
       return { action: "coordinate", operations: [{ kind: "execute", project_ref: "game-box", objective: "为像素风小游戏新增计分板功能",
         needs_plan: false, requirements: { type: "coding", complexity: "simple", tools: [] } }] };
     })()
-    : input === "帮核心服务检查测试入口" ? (() => {
+    : input === "请用 Codex 帮核心服务检查测试入口" ? (() => {
       assert.ok(data.projects.some((p) => p.id === "default" && p.description?.includes("核心服务") && p.execute));
       return { action: "coordinate", operations: [{ kind: "execute", project_ref: "default", objective: "检查核心服务的测试入口",
         needs_plan: false, requirements: { type: "coding", complexity: "simple", tools: [] } }] };
@@ -191,7 +191,8 @@ try {
   assert.equal(unifiedGameJob.rule.name, "ai-project-game-box");
   await hub.finish(unifiedGameJob, { outcome: "done", summary: "像素小游戏计分板已完成。", session: "unified-game-native" });
   await panel.getByText("像素小游戏计分板已完成。", { exact: true }).waitFor();
-  await send("帮核心服务检查测试入口");
+  await send("请用 Codex 帮核心服务检查测试入口");
+  await panel.getByText("自动匹配 · 已指定 Codex", { exact: true }).waitFor();
   const confirmDefault = page.waitForResponse((r) => r.url().includes("/coordinate/") && r.request().method() === "POST");
   await panel.getByRole("button", { name: "确认派发" }).click();
   assert.ok((await confirmDefault).ok());
@@ -990,7 +991,8 @@ try {
   await assistant.click();
   await fast.filter({ hasText: /跟随全局.*global-fast/ }).waitFor();
   await chooser.getByRole("button", { name: /自动匹配/ }).click();
-  const globalTask = await send("发起第二个隔离任务", true);
+  const globalTask = await send("发起第二个隔离任务，用 Codex 检查入口", true);
+  await panel.getByText("自动匹配 · 已指定 Codex · Fast 快速", { exact: true }).waitFor();
   const sessionUrl = globalTask.url.replace(/\/messages$/, "");
   assert.equal((await request(sessionUrl, { remove: true })).status(), 409);
   assert.ok((await request(sessionUrl, { hidden: true })).ok());

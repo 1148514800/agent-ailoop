@@ -212,14 +212,16 @@ export function GlobalOperations({ items, projects, busy, archived, submit, reco
       </div>
       <p>{op.objective}</p>
       <small className="global-operation-meta">
-        {op.autoTier && <span className="tier-decision"><Sparkles size={13} />自动匹配 · {op.autoTier === "fast" ? "简单任务" : "复杂任务"}</span>}
+        {(op.autoTier || op.requestedAgent) && <span className="tier-decision"><Sparkles size={13} />
+          自动匹配 · {op.requestedAgent === "codex" ? "已指定 Codex" : op.autoTier === "fast" ? "简单任务" : "复杂任务"}
+        </span>}
         <span>{op.plan}</span>
       </small>
       {op.reason && <p>{op.reason}</p>}
       {op.status === "blocked" && !archived && <button type="button" disabled={busy}
         onClick={() => reconsider("请重新生成项目 " + op.project + " 的协调方案。原操作：" +
           ({ execute: "新任务", resume_task: "继续任务", follow_up: "补充要求", cancel_task: "停止任务" }[op.kind]) +
-          (op.taskRef ? " " + op.taskRef : "") + "。目标：" + op.objective)}>准备重新确认</button>}
+          (op.taskRef ? " " + op.taskRef : "") + (op.requestedAgent === "codex" ? "。请用 Codex" : "") + "。目标：" + op.objective)}>准备重新确认</button>}
       {op.status === "accepted" && op.kind === "execute" && op.conversation && op.taskRef && renderTask
         ? renderTask(op)
         : op.conversation && op.taskRef && <a href={"#router?conversation=" + encodeURIComponent(op.conversation) + "&ref=" + op.taskRef}>{op.taskRef} 原任务</a>}
