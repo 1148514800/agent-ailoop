@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { CODEX_EFFORTS, DSH_APIS, DSH_EFFORTS, TASK_TYPES, TOOL_CAPABILITIES } from "../shared/router.ts";
-import type { AntigravityCatalog, DshCatalogEntry, ExecutionPlan, RouterProject, RouterResult, TaskRequirements, ToolCapability } from "../shared/router.ts";
+import type { AntigravityCatalog, DshCatalogEntry, ExecutionConfig, ModelProfile, ExecutionPlan, RouterProject, RouterResult, TaskRequirements, ToolCapability } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
 import type { Act } from "./runs.tsx";
 import { ModelPicker } from "./router-models.tsx";
@@ -10,7 +10,9 @@ import { Button, ErrorLine, Notice } from "./ui.tsx";
 export const taskLabels = { coding: "编程", research: "研究", operation: "操作", general: "通用" };
 const toolLabels = { browser_use: "浏览器操作", desktop_use: "桌面操作" };
 const complexityLabels = { simple: "简单", complex: "复杂", any: "不限" };
-type PlanData = { antigravityCatalogs?: Record<string, AntigravityCatalog>; agents: { id: string; use: string; access: string; name: string }[]; plans: ExecutionPlan[]; dshCatalog: DshCatalogEntry[] };
+type AgentDefaults = ExecutionConfig & { access?: string; revision?: string };
+type ModelOptions = { id: string; currentCatalog?: AntigravityCatalog; dshCatalog?: DshCatalogEntry[]; providerId?: string };
+type PlanData = { antigravityCatalogs?: Record<string, AntigravityCatalog>; agents: { id: string; use: string; access?: string; name: string; defaults?: AgentDefaults }[]; plans: ExecutionPlan[]; dshCatalog: DshCatalogEntry[] };
 
 const apiLabels = {
   "openai-completions": "OpenAI Chat Completions",
@@ -19,26 +21,30 @@ const apiLabels = {
   "google-generative-ai": "Gemini API",
 };
 
-function DshFields({ plan, plans, catalog, busy }: {
+function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
   plan?: ExecutionPlan; plans: ExecutionPlan[]; catalog: DshCatalogEntry[]; busy: boolean;
+  initial?: ExecutionConfig; providerId?: string;
 }) {
-  const source = plan?.provider?.source;
+  const matches = !plan && initial?.model ? catalog.filter(item => item.id === providerId && !item.reason &&
+    item.models.some(m => m.id === initial.model && !m.reason && (!initial.effort || m.efforts.some(e => e === initial.effort)))) : [];
+  const source = plan?.provider?.source ?? (matches.length === 1 ? matches[0] : undefined);
   const sourceId = source ? source.profile + "/" + source.id : "";
-  const [mode, setMode] = useState(source ? "existing" : plan?.provider ? "custom" : "default");
+  const [mode, setMode] = useState(source ? "existing" : plan?.provider ? "custom" : !plan && initial?.model ? "" : "default");
   const [routeId, setRouteId] = useState(sourceId || (catalog[0] ? catalog[0].profile + "/" + catalog[0].id : ""));
   const route = catalog.find(({ profile, id }) => profile + "/" + id === routeId);
-  const [modelId, setModelId] = useState(source ? plan?.model ?? "" : "");
+  const [modelId, setModelId] = useState(source ? plan?.model ?? initial?.model ?? "" : "");
   const model = route?.models.find(({ id }) => id === modelId);
   const problem = route?.reason ?? model?.reason ?? (route && modelId && !model ? "原模型已从 DSH 配置中移除。" :
     sourceId && !route ? "原供应商配置已移除或无法读取。已保存的任务仍可使用原版本。" : undefined);
   const [protocol, setProtocol] = useState(plan?.provider?.api ?? "openai-completions");
   const [baseURL, setBaseURL] = useState(plan?.provider?.baseURL ?? "");
-  const [effort, setEffort] = useState(plan?.effort ?? "");
+  const [effort, setEffort] = useState(plan?.effort ?? initial?.effort ?? "");
   const models = [...new Set(plans.flatMap((item) =>
     item.provider?.api === protocol && item.provider.baseURL === baseURL.trim().replace(/\/+$/, "") ? [item.model] : []))];
   return <>
     <label className="field">DSH 供应商
-      <select name="dsh-provider" value={mode} disabled={busy} onChange={(event) => { setMode(event.target.value); setEffort(""); }}>
+      <select name="dsh-provider" required value={mode} disabled={busy} onChange={(event) => { setMode(event.target.value); setEffort(""); }}>
+        {!mode && <option value="" disabled>请重新选择供应商</option>}
         <option value="default">使用 DSH 内部默认模型</option>
         <option value="existing" disabled={!catalog.length && !source}>复用 DSH 已配置的供应商</option>
         <option value="custom">自定义供应商</option>
@@ -105,8 +111,8 @@ function DshFields({ plan, plans, catalog, busy }: {
   </>;
 }
 
-function AntigravityFields({ plan, catalog, busy }: {
-  plan?: ExecutionPlan; catalog?: AntigravityCatalog; busy: boolean;
+export function AntigravityFields({ plan, catalog, busy }: {
+  plan?: Pick<ExecutionPlan, "model" | "effort">; catalog?: AntigravityCatalog; busy: boolean;
 }) {
   const [model, setModel] = useState(plan?.model ?? "");
   const [effort, setEffort] = useState(plan?.effort ?? "");
@@ -141,26 +147,62 @@ export function TaskFields({ requirements, change }: { requirements: TaskRequire
   </div>;
 }
 
-export function PlanDialog({ projects, act, close, changed }: {
+export function PlanDialog({ projects, act, close, changed, manual, initialPlanId }: {
+  initialPlanId?: string;
+  manual?: { project?: RouterProject; globalRevision?: string; plan?: ExecutionPlan; initial?: ExecutionConfig; shortcut?: ModelProfile; use?(id: string, revision: string, automatic: boolean): void };
   projects: RouterProject[]; act: Act; close(): void; changed(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<PlanData>();
-  const [editing, setEditing] = useState("");
-  const [agentId, setAgentId] = useState("");
+  const [editing, setEditing] = useState(manual?.plan?.id ?? "");
+  const [agentId, setAgentId] = useState(manual?.plan?.agentId ?? manual?.initial?.agent ?? manual?.project?.execution?.agent ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const plan = data?.plans.find(({ id }) => id === editing);
+  const plan = manual?.plan ?? data?.plans.find(({ id }) => id === editing);
   const agent = data?.agents.find(({ id }) => id === agentId);
+  const [options, setOptions] = useState<ModelOptions>();
+  const needsOptions = manual && (agent?.use === "dsh" || agent?.use === "antigravity");
+  const loading = needsOptions && options?.id !== agentId;
+  const initial = manual?.initial?.agent === agentId ? manual.initial : agent?.defaults;
+  const parameters = plan?.agentId === agentId ? plan : {
+    model: initial?.model ?? "",
+    effort: manual?.shortcut && manual.initial?.agent !== agentId ? manual.shortcut === "fast" ? "low" : "high" : initial?.effort ?? "",
+  };
+  useEffect(() => {
+    if (!needsOptions) return;
+    let cancelled = false;
+    setOptions(undefined);
+    setError("");
+    void act<ModelOptions>("/router/agents/options", { id: agentId, revision: agent?.defaults?.revision })
+      .then(result => { if (!cancelled) setOptions({ ...result, id: agentId }); })
+      .catch(error => { if (!cancelled) setError(messageOf(error)); });
+    return () => { cancelled = true; };
+  }, [needsOptions, agentId, agent?.defaults?.revision]);
   const tool: ToolCapability = "browser_use";
   const [probeRun, setProbeRun] = useState("");
   const [catalog, setCatalog] = useState<string[] | null>(null);
-  const reload = () => api<PlanData>("/router/plans").then(setData);
+  const reload = async (selectId?: string) => {
+    const loaded = await api<PlanData>("/router/plans");
+    if (selectId) {
+      const selected = loaded.plans.find(item => item.id === selectId);
+      if (!selected) throw new Error("找不到该方案，请刷新后重试。");
+      setEditing(selected.id);
+      setAgentId(selected.agentId);
+    }
+    setData(loaded);
+  };
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
-    void reload().catch((error) => setError(messageOf(error)));
+    if (manual) {
+      // Avoid probing every CLI before the user has selected an assistant.
+      void api<{ agents: Record<string, AgentDefaults> }>("/router/agent-models").then(({ agents }) =>
+        setData({ agents: Object.values(agents).filter(a => a.use === "codex" || a.use === "claude" ||
+          (a.revision && (a.use === "dsh" || (a.use === "antigravity" && a.access === "full"))))
+          .map(defaults => ({ ...defaults, id: defaults.agent, defaults })), plans: manual.project?.plans ?? [], dshCatalog: [] }))
+        .catch(error => setError(messageOf(error)));
+    } else void reload(initialPlanId).catch((error) => setError(messageOf(error)));
     void api<{ models: string[] }>("/router/model-options").then(({ models }) => setCatalog(models)).catch(() => setCatalog([]));
     return () => element?.close();
   }, []);
@@ -176,10 +218,13 @@ export function PlanDialog({ projects, act, close, changed }: {
     event.preventDefault();
     if (!busy) close();
   }}>
-    <div className="dialog-head"><h2 id="plan-title">执行方案</h2>
+    <div className="dialog-head"><h2 id="plan-title">{!manual ? "执行方案" : manual.shortcut ?
+        manual.shortcut === "fast" ? "设置 Fast 快速" : "设置 Strong 深度" : manual.plan ? "编辑执行组合" : "新增执行组合"}</h2>
       <Button icon={X} className="icon-button" aria-label="关闭" onClick={close} disabled={busy} /></div>
     {!data && !error && <p className="muted">正在读取方案…</p>}
     {data && <>
+      {manual ? <p className="muted">{manual.project?.name ?? "全局默认"} · {manual.shortcut ? (manual.shortcut === "fast" ? "自动匹配时用于简单任务" : "自动匹配时用于复杂任务") : manual.plan && !manual.plan.manualOnly ?
+        "更改也会用于此方案的自动匹配" : "可在高级模式中手动选择"}</p> :
       <label className="field">选择方案<select value={editing} disabled={busy} onChange={(event) => {
         setEditing(event.target.value);
         setAgentId(data.plans.find((plan) => plan.id === event.target.value)?.agentId ?? "");
@@ -188,10 +233,11 @@ export function PlanDialog({ projects, act, close, changed }: {
         setProbeRun("");
       }}>
         <option value="">新增方案</option>
-        {data.plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.enabled ? "" : "（已禁用）"}</option>)}
-      </select></label>
+        {data.plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.shortcut ? (plan.shortcut === "fast" ? "（会话 Fast）" : "（会话 Strong）") : plan.manualOnly ? "（手动）" : ""}{plan.enabled ? "" : "（已禁用）"}</option>)}
+      </select></label>}
       <form key={editing} onSubmit={(event) => {
         event.preventDefault();
+        const automatic = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "auto";
         const fields = new FormData(event.currentTarget);
         const apiKey = event.currentTarget.elements.namedItem("dsh-key") as HTMLInputElement | null;
         const [profile, id] = String(fields.get("dsh-existing") ?? "").split("/");
@@ -204,8 +250,23 @@ export function PlanDialog({ projects, act, close, changed }: {
           effort: fields.get("effort") ?? "", tasks: fields.getAll("tasks"), projects: fields.getAll("projects"),
           complexity: fields.get("complexity"), priority: Number(fields.get("priority")), enabled: fields.has("enabled"), ...(provider && { provider }) };
         void perform(async () => {
-          const saved = await act<{ id: string }>("/router/plans", body);
+          const saved = await act<{ id: string; executionRevision?: string }>("/router/plans", manual ? {
+            ...body, name: [agent?.name, body.model || "默认模型", body.effort || "默认强度"].join(" · ").slice(0, 80),
+            tasks: TASK_TYPES, complexity: "any", priority: 0, enabled: true,
+            ...(manual.project ? {
+              ...(manual.shortcut && { shortcut: manual.shortcut }),
+              ...(manual.plan && { previousRevision: manual.project.executionRevisions?.["plan:" + manual.plan.id] }),
+              manualScope: manual.project.scope, projects: [manual.project.id],
+            } : { projects: [], globalTier: manual.shortcut, previousRevision: manual.globalRevision }),
+          } : body);
           if (apiKey) apiKey.value = "";
+          if (manual) {
+            if (!manual.project) { changed(); close(); return; }
+            if (!saved.executionRevision) throw new Error("请刷新页面核对已保存的组合。");
+            if (manual.use) manual.use(saved.id, saved.executionRevision, automatic);
+            else { changed(); close(); }
+            return;
+          }
           await reload();
           setEditing(saved.id);
           setProbeRun("");
@@ -213,22 +274,29 @@ export function PlanDialog({ projects, act, close, changed }: {
           setNotice("执行方案已保存。");
         });
       }}>
-        <label className="field">方案名称<input name="name" defaultValue={plan?.name} required maxLength={80} disabled={busy} /></label>
+        {!manual && <label className="field">方案名称<input name="name" defaultValue={plan?.name} required maxLength={80} disabled={busy} /></label>}
         <label className="field">绑定 Agent<select value={agentId} onChange={(event) => setAgentId(event.target.value)} required disabled={busy}>
           <option value="">选择已注册 Agent</option>
-          {data.agents.map(({ id, name, access }) => <option key={id} value={id}>{name} · {access === "full" ? "完全访问" : access === "edit" ? "工作区可写" : "只读"}</option>)}
+          {data.agents.filter(item => !manual || item.use !== "codex-proactive").map(({ id, name, access }) => <option key={id} value={id}>{name} · {!access ? "项目授权" : access === "full" ? "完全访问" : access === "edit" ? "工作区可写" : "只读"}</option>)}
         </select></label>
-        {agent?.use === "dsh" && <DshFields key={agent.id} plan={plan?.agentId === agentId ? plan : undefined} plans={data.plans} catalog={data.dshCatalog} busy={busy} />}
-        {agent?.use === "antigravity" && <AntigravityFields key={agent.id + ":" + editing}
-          plan={plan?.agentId === agentId ? plan : undefined} catalog={data.antigravityCatalogs?.[agent.id]} busy={busy} />}
+        {loading && !error && <p role="status">正在读取助手模型…</p>}
+        {!loading && agent?.use === "dsh" && <DshFields key={agent.id} plan={plan?.agentId === agentId ? plan : undefined} plans={data.plans} initial={initial} providerId={options?.providerId} catalog={options?.dshCatalog ?? data.dshCatalog} busy={busy} />}
+        {!loading && agent?.use === "antigravity" && <AntigravityFields key={agent.id + ":" + editing}
+          plan={parameters} catalog={options?.currentCatalog ?? data.antigravityCatalogs?.[agent.id]} busy={busy} />}
         {agent && agent.use !== "dsh" && agent.use !== "antigravity" && <div key={agent.id}>
-          <ModelPicker initial={plan?.agentId === agentId ? plan.model : ""} models={agent.use === "codex" || agent.use === "codex-proactive" ? catalog : []}
+          <ModelPicker initial={parameters.model} models={agent.use === "codex" || agent.use === "codex-proactive" ? catalog : []}
             defaultLabel={agent.use === "codex" ? undefined : "继承 Claude Code 默认"} disabled={busy} />
-          <label className="field">思考强度<select name="effort" defaultValue={plan?.agentId === agentId ? plan.effort : ""} disabled={busy}>
+          <label className="field">思考强度<select name="effort" defaultValue={parameters.effort} disabled={busy}>
             <option value="">继承 CLI 默认</option>
             {(agent.use === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"]).map((level) => <option key={level}>{level}</option>)}
           </select></label>
         </div>}
+        {manual && !manual.project && <p className="muted">使用所选助手的现有权限，适用于同一设备上已有和新建的项目。项目单独设置优先。</p>}
+        {manual ? <div className="dialog-actions">
+          <Button type="button" onClick={close} disabled={busy}>取消</Button>
+          <Button type="submit" variant={manual.use && manual.shortcut ? "default" : "primary"} busy={busy} disabled={!agent || loading}>{manual.use ? "保存并使用" : manual.shortcut ? "保存档位" : "保存组合"}</Button>
+          {manual.use && manual.shortcut && <Button type="submit" value="auto" variant="primary" busy={busy} disabled={!agent || loading}>保存并自动匹配</Button>}
+        </div> : <>
         <fieldset className="router-modes" disabled={busy}><legend>适用任务类型</legend>
           {TASK_TYPES.map((type) => <label key={type}><input type="checkbox" name="tasks" value={type}
             defaultChecked={plan?.tasks.includes(type) ?? type === "general"} />{taskLabels[type]}</label>)}
@@ -246,9 +314,9 @@ export function PlanDialog({ projects, act, close, changed }: {
         <div className="dialog-actions">
           <label><input type="checkbox" name="enabled" defaultChecked={plan?.enabled ?? true} disabled={busy} />启用方案</label>
           <Button type="submit" variant="primary" busy={busy}>保存方案</Button>
-        </div>
+        </div></>}
       </form>
-      {plan && <div className="router-form">
+      {!manual && plan && <div className="router-form">
         <strong>已验证工具能力</strong>
         <p>{plan.capabilities.map((tool) => toolLabels[tool]).join("、") || "暂无"}。桌面交互目前无法核验。</p>
         {plan.enabled && data.agents.some((agent) => agent.id === plan.agentId && agent.use === "codex") && <form

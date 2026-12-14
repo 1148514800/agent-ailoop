@@ -155,10 +155,13 @@ const routerActions = new Map<string, RouterAction>([
   ["GET /api/router/plans", (router, signal) => router.listPlans(signal)],
   ["GET /api/router/projects", (router, signal) => router.projects(signal)],
   ["GET /api/router/project-options", (router, signal) => router.projectOptions(signal)],
+  ["POST /api/router/agents/options", (router, signal, body) => router.agentOptions(body, signal)],
+  ["POST /api/router/agents/discover", (router, signal) => router.discoverAgents(signal)],
   ["POST /api/router/agents", (router, signal, body) => router.registerAgent(body, signal)],
   ["POST /api/router/message", (router, signal, body) => router(body, signal, "auto")],
   ["POST /api/router/task", (router, signal, body) => router(body, signal, "direct")],
   ["POST /api/router/plans", (router, signal, body) => router.changePlan(body, signal)],
+  ["POST /api/router/plans/source", (router, signal, body) => router.changeTierSource(body, signal)],
   ["POST /api/router/plans/probe", (router, signal, body, origin) => router.planProbe(body, signal, origin)],
   ["POST /api/router/plans/verify", (router, signal, body) => router.verifyPlan(body, signal)],
   ["POST /api/router/projects", (router, signal, body) => router.changeProject("create", body, signal)],
@@ -317,8 +320,22 @@ export function createConsole(options: {
         if (!options.routerMemory) throw new RouterError(503, "控制台未加载会话服务。");
         if (req.method !== "GET" && req.method !== "POST") throw new RequestError(405, "会话请求方法不支持。");
         const signal = requestSignal(false);
-        const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal);
-        if (!res.destroyed) await reply(200, result);
+        const streaming = req.method === "POST" && url.pathname.endsWith("/messages") && req.headers.accept === "application/x-ndjson";
+        const preview = (answer: string) => {
+          if (signal.aborted || res.destroyed || res.writableNeedDrain) return;
+          if (!res.headersSent) res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" });
+          res.write(JSON.stringify({ answer }) + "\n");
+        };
+        try {
+          const result = await options.routerMemory.route(req.method, url, req.method === "POST" ? await readObject(req) : {}, signal,
+            streaming ? preview : undefined);
+          if (res.destroyed) return;
+          if (res.headersSent) res.end(JSON.stringify({ turn: redactData(result, await credentials()) }) + "\n");
+          else await reply(200, result);
+        } catch (error) {
+          if (!res.headersSent) throw error;
+          res.end();
+        }
         return;
       }
       if (url.pathname === "/api/router/event-sources" && !url.search && (req.method === "GET" || req.method === "POST")) {
@@ -356,6 +373,7 @@ export function createConsole(options: {
       }
       const action = !url.search && routerActions.get(req.method + " " + url.pathname);
       if (action) {
+        if (!local && url.pathname.startsWith("/api/router/agents")) throw new RequestError(403, "只能在本机管理助手。");
         if (!options.router) throw new RouterError(503, "控制台未加载 AI Router。");
         const signal = requestSignal(true);
         const result = await action(options.router, signal, req.method === "POST" ? await readObject(req) : {}, origin);
@@ -398,6 +416,8 @@ export function createConsole(options: {
         if (target.stream) throw new Error("Invalid stream response");
         if (target.historyRun) {
           const history = routerHistory(target.historyRun, value as Fact[]);
+          const dispatch = history?.run.events[0]?.subject?.slice(5);
+          if (history && dispatch && !target.chain) history.sidebar = options.routerMemory?.sidebarTask(dispatch);
           if (!history || !target.chain) return await reply(200, history, hub);
           const chain = await routerChain(history, value as Fact[], async (id) => {
             try {

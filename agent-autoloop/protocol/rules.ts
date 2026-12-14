@@ -193,6 +193,12 @@ export function parseRules(json: string, now: number, timezone: string): Rules {
       ["use", isId, ID_WORDS],
       ["model", isText, NOT_EMPTY, true],
       ["effort", isText, NOT_EMPTY, true],
+      [
+        "providerRef",
+        (value) => !!agent?.model && typeof value === "string" && /^[a-f0-9]{32}$/.test(value),
+        "要指定模型和有效的本机供应商配置编号",
+        true,
+      ],
       ["tier", isText, NOT_EMPTY, true],
       ["access", (value) => ACCESS.includes(value as string), `只能是 ${ACCESS.join("、")}`, true],
       ["command", isSomeWords, "要是命令行的列表", !isObject(agent) || agent.use !== "command"],

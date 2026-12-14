@@ -11,9 +11,12 @@ export type ExecutionConfig = { agent: string; name: string; use: string; worker
 export type RouterProject = {
   id: string; name: string; rule: string; error?: string; directory?: string; scope?: string;
   execution?: ExecutionConfig;
+  executionRevisions?: Record<string, string>;
+  unavailableTiers?: ModelProfile[];
   profiles?: Partial<Record<ModelProfile, ExecutionConfig>>;
   plans?: (ExecutionPlan & { execution: ExecutionConfig })[];
 };
+export type GlobalTier = { plan: ExecutionPlan; execution: ExecutionConfig; revision: string };
 export type RouterProjectOptions = { agents: { id: string; name: string }[] };
 export type RouterMode = "auto" | "direct";
 
@@ -32,10 +35,10 @@ export type RouterResult = RouterReply | (ExecuteDecision & {
 export const LOCAL_AGENT_KINDS = ["codex", "dsh", "claude", "antigravity"] as const;
 export type LocalAgentKind = typeof LOCAL_AGENT_KINDS[number];
 export type AntigravityCatalog = { models: { id: string; fixedEffort: boolean }[]; issue?: string };
-export type AgentScan = { workers: string[]; agents: {
+export type AgentScan = { dshCatalog?: DshCatalogEntry[]; codexModels?: string[]; workers: string[]; agents: {
   kind: LocalAgentKind; name: string; program: string | null; version: string | null;
   adapter: boolean; registered: string[]; executionVerified: boolean;
-  capabilities: string[]; reason: string | null; authentication?: "required" | "unverified";
+  catalog?: AntigravityCatalog; capabilities: string[]; reason: string | null; authentication?: "required" | "unverified";
 }[] };
 export const TASK_TYPES = ["coding", "research", "operation", "general"] as const;
 export const TOOL_CAPABILITIES = ["browser_use", "desktop_use"] as const;
@@ -55,10 +58,14 @@ export type ExecutionPlan = {
   complexity: TaskRequirements["complexity"] | "any"; projects: string[]; enabled: boolean; priority: number;
   capabilities: ToolCapability[];
   proactiveOnly?: boolean;
+  manualOnly?: boolean;
+  shortcut?: ModelProfile;
+  globalTier?: ModelProfile;
   provider?: DshProvider;
 };
 
 export type RouterHistory = {
+  sidebar?: { title?: string; hidden?: boolean };
   projectId: string; projectScope: string; message: string; needsPlan: boolean; planName?: string;
   execution?: ExecutionConfig; run: Run;
   approvals: { id: number; title: string }[];

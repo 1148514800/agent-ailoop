@@ -1,8 +1,115 @@
 import { usePolling } from "./live.ts";
-import { useState } from "react";
-import type { GlobalOperation, GlobalScope, GlobalTaskPage } from "../shared/router-global.ts";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Sparkles, X } from "lucide-react";
+import type { GlobalOperation, GlobalScope, GlobalTaskPage, ProjectPolicy } from "../shared/router-global.ts";
 import type { RouterProject } from "../shared/router.ts";
 import { taskLabels } from "../shared/router-progress.ts";
+import { api, messageOf } from "./data.ts";
+import { Button } from "./ui.tsx";
+
+export function useProjectPolicies(csrf: string, key: string) {
+  const [policies, setPolicies] = useState<ProjectPolicy[]>([]);
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    const stop = new AbortController();
+    void api<{ policies: ProjectPolicy[] }>("/router/conversations/project-policies", { csrf, signal: stop.signal })
+      .then((result) => { if (!stop.signal.aborted) setPolicies(result.policies); })
+      .catch(() => {});
+    return () => stop.abort();
+  }, [csrf, key, reload]);
+  const refresh = useCallback(() => setReload((value) => value + 1), []);
+  return { policies, refresh };
+}
+
+type PolicyDraft = { expected: number; action?: "grant" | "revoke"; projectId: string; visible: boolean; allowExecution: boolean; description: string };
+
+export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, changed }: {
+  csrf: string; projects: RouterProject[]; policies: ProjectPolicy[]; focusProject?: string; changed(): void;
+}) {
+  const valid = projects.filter(({ scope, error }) => scope && !error);
+  const items = focusProject ? valid.filter(({ id }) => id === focusProject) : valid;
+  const initial = (list: RouterProject[]) => Object.fromEntries(list.map(({ id }) => {
+    const saved = policies.find((entry) => entry.projectId === id);
+    return [id, { projectId: id, expected: saved?.updated ?? 0, visible: saved ? saved.visible : true, allowExecution: saved ? saved.executionValid : false, description: saved?.description ?? "" }];
+  }));
+  const [drafts, setDrafts] = useState<Record<string, PolicyDraft>>(() => initial(items));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const signature = items.map(({ id }) => id).join(",") + "|" + JSON.stringify(policies);
+  useEffect(() => { setDrafts(initial(items)); }, [signature]);
+
+  async function save(entries: PolicyDraft[]) {
+    if (busy || !entries.length) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await api("/router/conversations/project-policies", { csrf, body: { items: entries.map(({ allowExecution: _, ...entry }) => entry) } });
+      setNotice("项目授权已保存，所有全局统筹会话已即时生效。");
+      changed();
+    } catch (failure) { setError(messageOf(failure)); }
+    finally { setBusy(false); }
+  }
+
+  if (!items.length) return <p className="muted">添加可用项目后，可在此统一配置项目的可见性、执行权限和描述。</p>;
+  return <div className="project-policies">
+    <p className="muted">统一管理项目对全局统筹 AI 的可见性、执行权限及项目描述。设置后所有全局统筹会话自动生效，无需逐个会话重复授权。</p>
+    {items.map((project) => {
+      const saved = policies.find((entry) => entry.projectId === project.id);
+      const draft = drafts[project.id] ?? { projectId: project.id, expected: 0, visible: true, allowExecution: false, description: "" };
+      const update = (patch: Partial<PolicyDraft>) => setDrafts((old) => ({ ...old, [project.id]: { ...draft, ...patch } }));
+      const staleGrant = !!saved?.allowExecution && !saved.executionValid;
+      return <div className="policy-card" key={project.id}>
+        <div className="policy-head">
+          <strong>{project.name}</strong>
+          <small className="muted">{project.id}</small>
+          {staleGrant && <small className="task-state-amber">目录已变更，需重新授权</small>}
+        </div>
+        <div className="policy-toggles">
+          <label><input type="checkbox" disabled={busy} checked={draft.visible} onChange={(e) => {
+            const visible = e.target.checked;
+            update({ visible, action: visible ? draft.action : "revoke", allowExecution: visible ? draft.allowExecution : false });
+          }} />统筹可见</label>
+          <label><input type="checkbox" disabled={busy || !draft.visible} checked={draft.allowExecution} onChange={(e) => {
+            update({ action: e.target.checked ? "grant" : "revoke", allowExecution: e.target.checked });
+          }} />允许统筹执行</label>
+        </div>
+        <label className="field">项目描述（可选，帮助 AI 自动匹配项目）
+          <input maxLength={300} disabled={busy} value={draft.description}
+            placeholder="例如：像素风小游戏前端，负责界面、关卡和得分系统"
+            onChange={(e) => update({ description: e.target.value })} />
+        </label>
+      </div>;
+    })}
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status" className="muted">{notice}</p>}
+    <div className="dialog-actions">
+      <Button variant="primary" busy={busy} disabled={busy} onClick={() => void save(items.map(({ id }) => drafts[id]).filter((item) => {
+        const saved = policies.find((entry) => entry.projectId === item?.projectId);
+        return item && (item.action || item.description !== (saved?.description ?? "") || item.visible !== (saved?.visible ?? true));
+      }))}>
+        保存项目授权
+      </Button>
+    </div>
+  </div>;
+}
+
+export function ProjectPolicyDialog({ csrf, projects, policies, focusProject, changed, close }: {
+  csrf: string; projects: RouterProject[]; policies: ProjectPolicy[]; focusProject?: string; changed(): void; close(): void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} className="dialog policy-dialog" aria-labelledby="policy-dialog-title" onCancel={(e) => { e.preventDefault(); close(); }}>
+    <div className="dialog-head">
+      <h2 id="policy-dialog-title">{focusProject ? "项目授权与描述" : "全局项目授权"}</h2>
+      <Button className="icon-button" icon={X} aria-label="关闭" onClick={close} />
+    </div>
+    <ProjectPoliciesPanel csrf={csrf} projects={projects} policies={policies} focusProject={focusProject} changed={changed} />
+  </dialog>;
+}
 
 export function GlobalWorkbench({ projects, revision, scope, open, create }: {
   projects: RouterProject[]; revision: number; scope?: string; open(id: string, task?: string): void; create(): void;
@@ -90,33 +197,44 @@ const operationLabel: Record<string, string> = {
   accepted: "中台已接收", cancelled: "已撤回", discarded: "已撤回", blocked: "暂不能执行", confirm: "待确认",
 };
 
-export function GlobalOperations({ items, projects, busy, archived, submit, reconsider }: {
+export function GlobalOperations({ items, projects, busy, archived, submit, reconsider, renderTask }: {
   items: GlobalOperation[]; projects: RouterProject[]; busy: boolean; archived: boolean; submit(selected?: string[]): void; reconsider(objective: string): void;
+  renderTask?(op: GlobalOperation): ReactNode;
 }) {
   const [removed, setRemoved] = useState<string[]>([]);
   const proposed = items.filter(({ status }) => status === "proposed");
   return <div className="global-operations">
-    {items.map((op) => <article key={op.id}>
-      <strong>{projects.find(({ id }) => id === op.project)?.name ?? op.project} · {
-        { execute: "新任务", resume_task: "继续任务", follow_up: "补充要求", cancel_task: "停止任务" }[op.kind]}</strong>
+    {items.map((op) => <article key={op.id} className="global-operation-card">
+      <div className="global-operation-head">
+        <strong>{projects.find(({ id }) => id === op.project)?.name ?? op.project} · {
+          { execute: "新任务", resume_task: "继续任务", follow_up: "补充要求", cancel_task: "停止任务" }[op.kind]}</strong>
+        <small>{operationLabel[op.status] ?? op.status}</small>
+      </div>
       <p>{op.objective}</p>
-      <small>{op.plan} · {operationLabel[op.status] ?? op.status}</small>
+      <small className="global-operation-meta">
+        {(op.autoTier || op.requestedAgent) && <span className="tier-decision"><Sparkles size={13} />
+          自动匹配 · {op.requestedAgent === "codex" ? "已指定 Codex" : op.autoTier === "fast" ? "简单任务" : "复杂任务"}
+        </span>}
+        <span>{op.plan}</span>
+      </small>
       {op.reason && <p>{op.reason}</p>}
       {op.status === "blocked" && !archived && <button type="button" disabled={busy}
         onClick={() => reconsider("请重新生成项目 " + op.project + " 的协调方案。原操作：" +
           ({ execute: "新任务", resume_task: "继续任务", follow_up: "补充要求", cancel_task: "停止任务" }[op.kind]) +
-          (op.taskRef ? " " + op.taskRef : "") + "。目标：" + op.objective)}>准备重新确认</button>}
-      {op.conversation && op.taskRef && <a href={"#router?conversation=" + encodeURIComponent(op.conversation) + "&ref=" + op.taskRef}>{op.taskRef} 原任务</a>}
+          (op.taskRef ? " " + op.taskRef : "") + (op.requestedAgent === "codex" ? "。请用 Codex" : "") + "。目标：" + op.objective)}>准备重新确认</button>}
+      {op.status === "accepted" && op.kind === "execute" && op.conversation && op.taskRef && renderTask
+        ? renderTask(op)
+        : op.conversation && op.taskRef && <a href={"#router?conversation=" + encodeURIComponent(op.conversation) + "&ref=" + op.taskRef}>{op.taskRef} 原任务</a>}
       {op.status === "proposed" && <label><input type="checkbox" disabled={busy || archived} checked={!removed.includes(op.id)}
         onChange={(event) => {
           const checked = event.target.checked;
           setRemoved((old) => checked ? old.filter((id) => id !== op.id) : [...old, op.id]);
         }} />包含此操作</label>}
     </article>)}
-    {proposed.length > 0 && !archived && <button disabled={busy} onClick={() => submit(proposed.filter(({ id }) => !removed.includes(id)).map(({ id }) => id))}>
-      确认所选操作
+    {proposed.length > 0 && !archived && <button type="button" disabled={busy} onClick={() => submit(proposed.filter(({ id }) => !removed.includes(id)).map(({ id }) => id))}>
+      {proposed.length > 1 ? "确认所选操作" : "确认派发"}
     </button>}
     {items.some(({ status }) => ["approved", "queued", "posting", "unknown"].includes(status)) &&
-      <button disabled={busy} onClick={() => submit()}>核对协调结果</button>}
+      <button type="button" disabled={busy} onClick={() => submit()}>核对协调结果</button>}
   </div>;
 }

@@ -1,3 +1,4 @@
+import { RouterError } from "./router.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { GlobalOperationInput, GlobalScope, MemorySource } from "../shared/router-global.ts";
@@ -18,9 +19,26 @@ export const globalSchema = `
 `;
 
 export type Grant = { id: string; scope: string; identity: string };
+export type StoredProjectPolicy = {
+  projectId: string; visible: number; allowExecution: number;
+  scope: string | null; identity: string | null; description: string; updated: number;
+};
+export function computeUnifiedScope(bindings: readonly Grant[], policies: ReadonlyMap<string, StoredProjectPolicy>) {
+  const projects: string[] = [];
+  const grants: Grant[] = [];
+  for (const binding of bindings) {
+    const policy = policies.get(binding.id);
+    if (policy && policy.visible === 0) continue;
+    projects.push(binding.id);
+    if (policy?.allowExecution === 1 && policy.scope === binding.scope && policy.identity === binding.identity) {
+      grants.push(binding);
+    }
+  }
+  return { projects, grants };
+}
 export type OperationData = {
-  input: GlobalOperationInput; project: string; objective: string; plan: string;
-  profile?: string; planProof?: string; configuration?: string; hubIdentity?: string; target?: string; targetRef?: string; targetSession?: string; targetRevision?: number;
+  related?: string; input: GlobalOperationInput; project: string; objective: string; plan: string;
+  autoTier?: "fast" | "strong"; profile?: string; planProof?: string; configuration?: string; hubIdentity?: string; target?: string; targetRef?: string; targetSession?: string; targetRevision?: number;
 };
 type OperationRow = { id: string; session: string; turn: string; revision: number; status: string; reason: string;
   data: string; origin_session: string | null };
@@ -37,11 +55,23 @@ type RegistryQuery = { projects?: string[]; project?: string; search?: string; s
   identity?: string | null; bindings?: Grant[]; history?: boolean; autoRecall?: boolean; finishedSince?: number; finishedBefore?: number };
 const currentStates = "'claimed','queued','stopping','retry','continuing'";
 
-export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) => T) {
+export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) => T, discardSession: (id: string) => void) {
+  function projectPolicies() {
+    return db.prepare(`SELECT project_id AS projectId,visible,allow_execution AS allowExecution,scope,identity,description,updated
+        FROM router_project_policies ORDER BY project_id`).all() as StoredProjectPolicy[];
+  }
+  function currentScope(bindings: Grant[]) {
+    return computeUnifiedScope(bindings, new Map(projectPolicies().map(item => [item.projectId, item])));
+  }
   const entry = (id: string) => db.prepare("SELECT scope,grants FROM router_global_sessions WHERE session=?").get(id);
+  const isUnified = (id: string) => !!db.prepare("SELECT 1 FROM router_unified_sessions WHERE session=?").get(id);
   const scope = (id: string): GlobalScope | undefined => {
     const row = entry(id);
-    if (row) return { projects: JSON.parse(String(row.scope)), execution: (JSON.parse(String(row.grants)) as Grant[]).map(({ id }) => id) };
+    if (row) return {
+      projects: JSON.parse(String(row.scope)),
+      execution: (JSON.parse(String(row.grants)) as Grant[]).map(({ id }) => id),
+      ...(isUnified(id) && { unified: true }),
+    };
   };
   const grant = (id: string, project: string) => (JSON.parse(String(entry(id)?.grants ?? "[]")) as Grant[]).find((item) => item.id === project);
   const unpack = (row: OperationRow): StoredOperation => ({ ...row, data: JSON.parse(row.data) });
@@ -50,6 +80,28 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
     return row && unpack(row);
   };
   const operations = (turn: string) => (db.prepare("SELECT * FROM router_global_operations WHERE turn=? ORDER BY position").all(turn) as OperationRow[]).map(unpack);
+  // Only synthetic execution sessions inherit their coordinator's permissions.
+  // A control operation targeting an independent project never owns that session.
+  const originJoin = `FROM router_global_operations op JOIN router_sessions child ON child.id=op.origin_session
+    JOIN router_sessions parent ON parent.id=op.session JOIN router_global_sessions g ON g.session=parent.id`;
+  const originAllowed = `parent.archived IS NULL AND parent.policy='smart' AND EXISTS (
+    SELECT 1 FROM json_each(g.grants) b WHERE json_extract(b.value,'$.id')=child.project_id
+      AND json_extract(b.value,'$.scope')=child.scope AND json_extract(b.value,'$.identity')=child.identity)
+    AND (NOT EXISTS (SELECT 1 FROM router_unified_sessions WHERE session=parent.id)
+      OR EXISTS (SELECT 1 FROM router_project_policies p WHERE p.project_id=child.project_id
+        AND p.visible=1 AND p.allow_execution=1 AND p.scope=child.scope AND p.identity=child.identity))`;
+  function originPermitted(id: string) {
+    return !db.prepare(`SELECT 1 ${originJoin} WHERE child.id=? AND NOT (${originAllowed})`).get(id);
+  }
+  function restrictOrigins(parent?: string) {
+    const lost = db.prepare(`SELECT child.id ${originJoin} WHERE child.policy='smart'
+      AND (? IS NULL OR parent.id=?) AND NOT (${originAllowed})`).all(parent ?? null, parent ?? null);
+    for (const row of lost) {
+      db.prepare("UPDATE router_sessions SET policy='chat',policy_revision=policy_revision+1,events_after=? WHERE id=?")
+        .run(Date.now(), row.id);
+      discardSession(String(row.id));
+    }
+  }
   function authorized(op: StoredOperation) {
     const row = db.prepare("SELECT archived,policy,policy_revision FROM router_sessions WHERE id=?").get(op.session);
     const binding = grant(op.session, op.data.project);
@@ -121,7 +173,7 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
     "SELECT 1 FROM router_sessions WHERE id=? AND archived IS NULL AND policy_revision=?"
   ).get(id, revision);
   return {
-    scope, grant, get, operations, authorized, revoke, scopeMatches,
+    scope, grant, get, operations, authorized, revoke, scopeMatches, restrictOrigins, originPermitted,
     pending(now = Date.now()) {
       return db.prepare(`SELECT op.id FROM router_global_operations op
         LEFT JOIN router_messages m ON m.request_id=op.id
@@ -142,13 +194,13 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
       return row ? JSON.parse(String(row.sources)) as MemorySource[] : [];
     },
     conversation(id: string, before: number, revision: number, bindings: string) {
-      return db.prepare(`SELECT m.sequence,m.created,m.content,m.answer,g.sources
+      return db.prepare(`SELECT m.request_id AS requestId,m.sequence,m.created,m.content,m.answer,g.sources
         FROM router_global_memory g JOIN router_messages m ON m.request_id=g.turn
         WHERE m.session_id=? AND m.sequence<? AND m.status='done' AND g.revision=? AND g.bindings=?
         AND NOT EXISTS (SELECT 1 FROM json_each(g.sources) src
           JOIN router_sessions s ON s.id=json_extract(src.value,'$.session') WHERE s.archived IS NOT NULL)
-        ORDER BY m.sequence DESC LIMIT 4`).all(id, before, revision, bindings) as
-        { sequence: number; created: number; content: string; answer: string; sources: string }[];
+        ORDER BY m.sequence DESC LIMIT 6`).all(id, before, revision, bindings) as
+        { requestId: string; sequence: number; created: number; content: string; answer: string; sources: string }[];
     },
     saveConstraint(id: string, text: string) {
       if (!text) db.prepare("DELETE FROM router_work_constraints WHERE session=?").run(id);
@@ -162,18 +214,83 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
         WHERE s.archived IS NULL ORDER BY c.updated DESC LIMIT 4`).all(JSON.stringify(bindings)) as
         { content: string; created: number; session: string; project: string }[];
     },
+    isUnified,
+    projectPolicies,
+    projectPolicy(projectId: string) {
+      return db.prepare(`SELECT project_id AS projectId,visible,allow_execution AS allowExecution,scope,identity,description,updated
+        FROM router_project_policies WHERE project_id=?`).get(projectId) as StoredProjectPolicy | undefined;
+    },
+    saveProjectPolicies(entries: (StoredProjectPolicy & { expected: number })[], bindings: readonly Grant[]) {
+      return transaction(() => {
+        const upsert = db.prepare(`INSERT INTO router_project_policies(project_id,visible,allow_execution,scope,identity,description,updated)
+          VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET
+          visible=excluded.visible,allow_execution=excluded.allow_execution,scope=excluded.scope,
+          identity=excluded.identity,description=excluded.description,updated=excluded.updated`);
+        for (const item of entries) {
+          const saved = db.prepare("SELECT updated FROM router_project_policies WHERE project_id=?").get(item.projectId);
+          if ((saved?.updated ?? 0) !== item.expected) throw new RouterError(409, "项目授权已变更，请刷新后重新确认。");
+          upsert.run(item.projectId, item.visible, item.allowExecution, item.scope, item.identity, item.description, item.updated);
+        }
+        const map = new Map((db.prepare(`SELECT project_id AS projectId,visible,allow_execution AS allowExecution,scope,identity,description,updated
+          FROM router_project_policies`).all() as StoredProjectPolicy[]).map((item) => [item.projectId, item]));
+        const next = computeUnifiedScope(bindings, map);
+        const nextScope = JSON.stringify(next.projects);
+        const nextGrants = JSON.stringify(next.grants);
+        const activeUnified = db.prepare(`SELECT s.id,s.policy,s.policy_revision AS revision,g.scope,g.grants
+          FROM router_unified_sessions u JOIN router_sessions s ON s.id=u.session JOIN router_global_sessions g ON g.session=u.session
+          WHERE s.archived IS NULL`).all() as { id: string; policy: string; revision: number; scope: string; grants: string }[];
+        for (const row of activeUnified) {
+          const wantPolicy = next.grants.length > 0 ? "smart" : "chat";
+          if (row.scope === nextScope && row.grants === nextGrants && row.policy === wantPolicy) continue;
+          db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1 WHERE id=? AND archived IS NULL AND policy_revision=?")
+            .run(wantPolicy, row.id, row.revision);
+          revoke(row.id);
+          db.prepare("UPDATE router_global_sessions SET scope=?,grants=? WHERE session=?").run(nextScope, nextGrants, row.id);
+        }
+        restrictOrigins();
+        return map;
+      });
+    },
     create(id: string, projects: string[]) {
       db.prepare("INSERT INTO router_global_sessions VALUES(?,?,'[]')").run(id, JSON.stringify(projects));
       db.prepare("UPDATE router_sessions SET title='全局会话' WHERE id=?").run(id);
     },
+    createUnified(id: string, bindings: Grant[]) {
+      const { projects, grants } = currentScope(bindings);
+      db.prepare("INSERT INTO router_global_sessions VALUES(?,?,?)").run(id, JSON.stringify(projects), JSON.stringify(grants));
+      db.prepare("INSERT INTO router_unified_sessions VALUES(?)").run(id);
+      if (grants.length > 0) db.prepare("UPDATE router_sessions SET policy='smart' WHERE id=?").run(id);
+    },
+    syncUnified(id: string, bindings: Grant[]) {
+      return transaction(() => {
+        if (!isUnified(id)) return false;
+        const { projects, grants } = currentScope(bindings);
+        const row = db.prepare(`SELECT s.policy,s.policy_revision AS revision,g.scope,g.grants
+          FROM router_sessions s JOIN router_global_sessions g ON g.session=s.id
+          WHERE s.id=? AND s.archived IS NULL`).get(id) as { policy: string; revision: number; scope: string; grants: string } | undefined;
+        if (!row) return false;
+        const nextScope = JSON.stringify(projects);
+        const nextGrants = JSON.stringify(grants);
+        const wantPolicy = grants.length > 0 ? "smart" : "chat";
+        if (row.scope === nextScope && row.grants === nextGrants && row.policy === wantPolicy) return false;
+        db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1 WHERE id=? AND archived IS NULL AND policy_revision=?")
+          .run(wantPolicy, id, row.revision);
+        revoke(id);
+        db.prepare("UPDATE router_global_sessions SET scope=?,grants=? WHERE session=?").run(nextScope, nextGrants, id);
+        restrictOrigins(id);
+        return true;
+      });
+    },
     configure(id: string, projects: string[], grants: Grant[], smart: boolean, expected: number) {
       return transaction(() => {
+        if (isUnified(id)) throw new RouterError(409, "请使用统一项目授权。");
         const changed = db.prepare(`UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1
           WHERE id=? AND archived IS NULL AND policy_revision=?`).run(smart ? "smart" : "chat", id, expected);
         if (!changed.changes) return false;
         revoke(id);
         db.prepare("UPDATE router_global_sessions SET scope=?,grants=? WHERE session=?")
           .run(JSON.stringify(projects), JSON.stringify(grants), id);
+        restrictOrigins(id);
         return true;
       });
     },
@@ -183,6 +300,9 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
           WHERE request_id=? AND status='thinking' AND lease=? AND EXISTS (SELECT 1 FROM router_sessions
           WHERE id=? AND policy='smart' AND archived IS NULL AND policy_revision=?)`).run(turn, lease, session, revision);
         if (!changed.changes) return;
+        if (items.length === 1 && items[0].related) {
+          db.prepare("INSERT INTO router_related_tasks VALUES(?,?,?)").run(turn, items[0].related, "auto");
+        }
         const insert = db.prepare("INSERT INTO router_global_operations(id,session,turn,revision,position,status,data) VALUES(?,?,?,?,?,'proposed',?)");
         items.forEach((data, position) => insert.run(randomUUID(), session, turn, revision, position, JSON.stringify(data)));
       });
@@ -211,6 +331,9 @@ export function globalStore(db: DatabaseSync, transaction: <T>(work: () => T) =>
           VALUES(?,?,?,?,?,?,?,'smart')`).run(id, [...op.data.objective].slice(0, 42).join(""), binding.id, binding.scope, binding.identity, now, now);
         db.prepare(`INSERT INTO router_messages(request_id,dispatch_id,session_id,digest,content,allow_execution,status,lease,decision,hub_identity,created)
           VALUES(?,?,?,?,?,1,'ready',0,?,?,?)`).run(op.id, randomUUID(), id, op.id, op.data.objective, prepared, hubIdentity, now);
+        if (current.data.related) {
+          db.prepare("INSERT INTO router_related_tasks VALUES(?,?,?)").run(op.id, current.data.related, current.data.profile ?? "auto");
+        }
         db.prepare("UPDATE router_global_operations SET origin_session=? WHERE id=?").run(id, op.id);
         return id;
       });

@@ -29,7 +29,31 @@ const sessions = `id,title,project_id AS projectId,scope AS projectScope,identit
 const turns = `sequence,request_id AS requestId,session_id AS sessionId,dispatch_id AS dispatchId,digest,content,allow_execution AS allowExecution,
   answer,status,lease,decision,hub_identity AS hubIdentity,event_id AS eventId,run_id AS runId,created`;
 
+// Presentation metadata only. Original Hub facts and operation receipts remain immutable.
 const queryIndexes = `
+  CREATE TABLE IF NOT EXISTS router_message_profiles (
+    request TEXT PRIMARY KEY REFERENCES router_messages(request_id) ON DELETE CASCADE,
+    profile TEXT NOT NULL, revision TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_message_targets (
+    request TEXT PRIMARY KEY REFERENCES router_messages(request_id) ON DELETE CASCADE,
+    project TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_sidebar (
+    item TEXT PRIMARY KEY, title TEXT, deleted INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_project_policies (
+    project_id TEXT PRIMARY KEY,
+    visible INTEGER NOT NULL DEFAULT 1,
+    allow_execution INTEGER NOT NULL DEFAULT 0,
+    scope TEXT,
+    identity TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    updated INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS router_unified_sessions (
+    session TEXT PRIMARY KEY REFERENCES router_global_sessions(session)
+  ) STRICT;
   CREATE INDEX IF NOT EXISTS router_accepted_run ON router_task_actions(run_id,task_id) WHERE status='accepted';
   CREATE INDEX IF NOT EXISTS router_watchdog_messages ON router_messages(status) WHERE status IN ('checking','unknown','blocked');
   CREATE INDEX IF NOT EXISTS router_watchdog_conflicts ON router_subscriptions(conflict_event) WHERE conflict_event IS NOT NULL;
@@ -125,7 +149,7 @@ export function openRouterMemory(home: string) {
 
   const events = eventStore(db, transaction);
   const facts = factStore(db, transaction);
-  const global = globalStore(db, transaction);
+  const global = globalStore(db, transaction, discardSession);
   const proactive = proactiveStore(db, transaction);
   proactive.recover();
   const session = (id: string) => db.prepare("SELECT " + sessions + " FROM router_sessions WHERE id=?").get(id) as Session | undefined;
@@ -139,8 +163,10 @@ export function openRouterMemory(home: string) {
     const owner = session(id);
     return !!owner && owner.archived === null && owner.policy === "smart" && owner.policyRevision === revision;
   };
+  transaction(() => global.restrictOrigins());
   function discardSession(id: string) {
     global.revoke(id);
+    if (global.scope(id)) global.restrictOrigins(id);
     const targets = db.prepare("SELECT id FROM router_tasks WHERE session_id=?").all(id);
     for (const target of targets) events.revoke(String(target.id));
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='会话权限已变更。'
@@ -162,6 +188,17 @@ export function openRouterMemory(home: string) {
     events, facts, global, proactive,
     session,
     turn,
+    messageProfile(request: string) {
+      const profile = db.prepare("SELECT profile AS executionProfile, revision AS executionRevision FROM router_message_profiles WHERE request=?")
+        .get(request) as { executionProfile: string; executionRevision: string } | undefined;
+      const target = db.prepare("SELECT project AS targetProject FROM router_message_targets WHERE request=?")
+        .get(request) as { targetProject: string } | undefined;
+      if (!profile && !target) return undefined;
+      return {
+        ...(profile && { executionProfile: profile.executionProfile, ...(profile.executionRevision && { executionRevision: profile.executionRevision }) }),
+        ...target,
+      };
+    },
     task,
     action,
     pendingStop,
@@ -293,10 +330,38 @@ export function openRouterMemory(home: string) {
         return action(request)!;
       });
     },
+    removed(id: string) {
+      return !!db.prepare("SELECT 1 FROM router_sidebar WHERE item=? AND deleted=1").get("chat:" + id);
+    },
+    hide(id: string, hidden: boolean) {
+      db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,?) ON CONFLICT(item) DO UPDATE SET deleted=excluded.deleted")
+        .run("hidden:" + id, Number(hidden));
+    },
+    hasTasks(id: string) {
+      return !!db.prepare("SELECT 1 FROM router_messages WHERE session_id=? AND event_id IS NOT NULL LIMIT 1").get(id);
+    },
+    sidebarTask(dispatch: string) {
+      if (db.prepare("SELECT 1 FROM router_messages WHERE dispatch_id=?").get(dispatch)) return { hidden: true };
+      const row = db.prepare("SELECT title, deleted FROM router_sidebar WHERE item=?").get("task:" + dispatch);
+      return row?.deleted ? { hidden: true } : row?.title ? { title: String(row.title) } : undefined;
+    },
+    editSidebarTask(dispatch: string, title: string | null) {
+      if (db.prepare("SELECT 1 FROM router_messages WHERE dispatch_id=?").get(dispatch))
+        throw new RouterError(409, "请直接编辑该任务所属的会话。");
+      const result = db.prepare(`INSERT INTO router_sidebar(item,title,deleted) VALUES(?,?,?)
+        ON CONFLICT(item) DO UPDATE SET title=excluded.title,deleted=excluded.deleted WHERE deleted=0`)
+        .run("task:" + dispatch, title, Number(title === null));
+      if (!result.changes) throw new RouterError(409, "该记录已删除。");
+    },
     list(before: number, beforeId: string, search: string, archived: boolean) {
+      const run = Number(/^(?:run\s*)?#?([1-9]\d*)$/i.exec(search.trim())?.[1]);
       return db.prepare(`SELECT ${sessions} FROM router_sessions
-        WHERE archived IS ${archived ? "NOT " : ""}NULL AND (updated<? OR (updated=? AND id>?)) AND instr(lower(title),lower(?))>0
-        ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, search) as unknown as Session[];
+        WHERE ${archived ? "" : "NOT"} (archived IS NOT NULL OR EXISTS (
+          SELECT 1 FROM router_sidebar WHERE item='hidden:'||router_sessions.id AND deleted=1))
+        AND NOT EXISTS (SELECT 1 FROM router_sidebar WHERE item='chat:'||router_sessions.id AND deleted=1)
+        AND (updated<? OR (updated=? AND id>?)) AND (instr(lower(title),lower(?))>0 OR (? > 0 AND EXISTS (
+          SELECT 1 FROM router_messages WHERE session_id=router_sessions.id AND run_id=?
+        ))) ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, search, run || 0, run || 0) as unknown as Session[];
     },
     create(projectId: string | null, scope: string | null, identity: string | null, projects?: string[]) {
       const id = randomUUID();
@@ -308,17 +373,39 @@ export function openRouterMemory(home: string) {
         return session(id)!;
       });
     },
+    createUnified(bindings: import("./router-global-store.ts").Grant[]) {
+      const id = randomUUID();
+      const now = Date.now();
+      return transaction(() => {
+        db.prepare("INSERT INTO router_sessions(id,title,project_id,scope,identity,created,updated,archived) VALUES (?,?,NULL,NULL,NULL,?,?,NULL)")
+          .run(id, "新会话", now, now);
+        global.createUnified(id, bindings);
+        return session(id)!;
+      });
+    },
     rename(id: string, title: string) {
       db.prepare("UPDATE router_sessions SET title=? WHERE id=?").run(title, id);
     },
-    archive(id: string, archived: boolean) {
+    archive(id: string, archived: boolean, remove = false) {
       transaction(() => {
+        if (remove) {
+          if (!archived || db.prepare("SELECT 1 FROM router_messages WHERE session_id=? AND status IN ('thinking','checking','unknown')").get(id))
+            throw new RouterError(409, "请先核对尚未完成的消息。");
+          if (this.hasTasks(id) || db.prepare("SELECT 1 FROM router_global_operations WHERE session=? AND status IN ('proposed','approved')").get(id))
+            throw new RouterError(409, "此会话关联任务或协调操作，请使用「隐藏会话」保留管理入口。");
+          db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,1)").run("chat:" + id);
+        }
         db.prepare("UPDATE router_sessions SET archived=?,policy_revision=policy_revision+1 WHERE id=?").run(archived ? Date.now() : null, id);
         if (archived) discardSession(id);
+        else {
+          this.hide(id, false);
+          db.prepare("UPDATE router_sidebar SET deleted=0 WHERE item=?").run("chat:" + id);
+        }
       });
     },
     setPolicy(id: string, policy: ExecutionPolicy) {
       transaction(() => {
+        if (policy === "smart" && !global.originPermitted(id)) throw new RouterError(403, "原全局会话未授权此项目。");
         if (policy === "smart" && session(id)?.archived !== null) throw new RouterError(409, "请先恢复会话。");
         db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1,events_after=? WHERE id=? AND policy<>?").run(policy, Date.now(), id, policy);
         if (policy === "chat") discardSession(id);
@@ -345,7 +432,7 @@ export function openRouterMemory(home: string) {
       return db.prepare("SELECT " + turns + ` FROM router_messages WHERE session_id=? AND sequence<?
         AND event_id IS NOT NULL ORDER BY sequence DESC LIMIT 30`).all(id, before) as unknown as StoredTurn[];
     },
-    begin(id: string, request: string, digest: string, content: string, allow: boolean) {
+    begin(id: string, request: string, digest: string, content: string, allow: boolean, selection?: { profile: string; revision: string }, targetProject?: string) {
       return transaction(() => {
         const current = session(id);
         if (!current || current.archived !== null) throw new RouterError(409, "该会话已归档或不存在。");
@@ -366,6 +453,8 @@ export function openRouterMemory(home: string) {
         if (saved) db.prepare("UPDATE router_messages SET status='thinking',answer=NULL,lease=? WHERE request_id=?").run(lease, request);
         else db.prepare(`INSERT INTO router_messages(session_id,request_id,dispatch_id,digest,content,allow_execution,status,lease,created)
           VALUES (?,?,?,?,?,?,'thinking',?,?)`).run(id, request, randomUUID(), digest, content, Number(allow), lease, now);
+        if (!saved && selection) db.prepare("INSERT INTO router_message_profiles VALUES (?,?,?)").run(request, selection.profile, selection.revision);
+        if (!saved && targetProject) db.prepare("INSERT INTO router_message_targets VALUES (?,?)").run(request, targetProject);
         const title = content.replace(/\s+/gu, " ").trim();
         db.prepare("UPDATE router_sessions SET title=CASE WHEN title='新会话' THEN ? ELSE title END,updated=? WHERE id=?")
           .run([...title].slice(0, 42).join(""), now, id);

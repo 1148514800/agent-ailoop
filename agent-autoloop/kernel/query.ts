@@ -2,7 +2,7 @@ import { Conflict, NotFound } from "./errors.ts";
 // Reading the view: what the decisions and the doors ask of it, and the shapes they hand out.
 import { credential, type Environment } from "./credentials.ts";
 import { rows, type Fact, type Row, type View } from "./evolve.ts";
-import { eventRule, ruleOf, type Rule, type Rules } from "./rules.ts";
+import { eventRule, ruleOf, typeMatches, type Rule, type Rules } from "./rules.ts";
 import { CONTROL_SOURCE, CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT, type Job } from "../protocol/job.ts";
 
 export function configuration(view: View, version?: number): Rules {
@@ -146,24 +146,44 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
   };
 }
 
-// Router issues a unique lane and external event key together. The original link and
-// historical routing are required even when the view is rebuilt from an old log.
+const taskLane = /^task-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+export function routerEvent(event: Row) {
+  return (
+    !!event.sent &&
+    taskLane.test(event.subject) &&
+    event.key === "router-" + event.subject.slice(5) &&
+    event.type.startsWith("router.")
+  );
+}
+
+// The stored match list includes skipped rules. The public routing result deliberately does not.
+// A match alone never proves execution: the original event must actually be linked to the root.
+function matched(event: Row, rule: Rule) {
+  return (
+    eventRule(rule) &&
+    rule.when.source === event.source &&
+    !!rule.parallel &&
+    typeMatches(rule.when.types, event.type) &&
+    JSON.parse(event.routed).includes(rule.name)
+  );
+}
+
+function linkedRun(view: View, event: Row, name: string) {
+  return rows(view, "run_events", { event_id: event.id })
+    .map(({ run_id }) => view.get("runs", run_id))
+    .find((candidate) => candidate && candidate.rule === name && candidate.lane === event.subject && !candidate.manual);
+}
+
 export function taskOrigin(view: View, run: Row) {
-  if (typeof run.lane !== "string" || !/^task-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(run.lane)) return null;
-  const rule = ruleOf(configuration(view, run.rules_version), run.rule);
+  if (typeof run.lane !== "string" || !taskLane.test(run.lane)) return null;
+  const historical = configuration(view, run.rules_version);
+  const rule = historical && ruleOf(historical, run.rule);
   if (!rule || !eventRule(rule)) return null;
   const key = "router-" + run.lane.slice(5);
   const [event] = rows(view, "events", { source: rule.when.source, key }, 1);
-  if (
-    !event?.sent ||
-    event.subject !== run.lane ||
-    !event.type.startsWith("router.") ||
-    !routingOf(event).routed.includes(run.rule)
-  )
-    return null;
-  const root = rows(view, "run_events", { event_id: event.id })
-    .map(({ run_id }) => view.get("runs", run_id))
-    .find((candidate) => candidate && candidate.rule === run.rule && candidate.lane === run.lane && !candidate.manual);
+  if (!event || !routerEvent(event) || event.subject !== run.lane || !matched(event, rule)) return null;
+  const root = linkedRun(view, event, run.rule);
   return root ? { root, event } : null;
 }
 
@@ -215,18 +235,29 @@ export function taskThread(view: View, root: Row) {
   return { active, latest, approvals, waiting, timers, stopped };
 }
 
-export function sameExecution(view: View, run: Row) {
-  const previous = configuration(view, run.rules_version);
-  const original = ruleOf(previous, run.rule);
-  const currentRules = configuration(view);
-  const current = ruleOf(currentRules, run.rule);
+function sameBinding(view: View, version: number, current: Rule) {
+  const previous = configuration(view, version);
+  const original = previous && ruleOf(previous, current.name);
+  const active = configuration(view);
   return (
     !!original &&
-    !!current &&
-    current.to === run.agent &&
-    JSON.stringify([original, previous.agents[run.agent], previous.askFirst]) ===
-      JSON.stringify([current, currentRules.agents[run.agent], currentRules.askFirst])
+    !!active.agents[current.to] &&
+    JSON.stringify([original, previous.agents[original.to], previous.askFirst]) ===
+      JSON.stringify([current, active.agents[current.to], active.askFirst])
   );
+}
+
+export function replayAuthorized(view: View, event: Row, rule: Rule) {
+  // Never let a missing pre-upgrade receipt version resolve to the current configuration.
+  return (
+    Number.isSafeInteger(event.rules_version) && matched(event, rule) && sameBinding(view, event.rules_version, rule)
+  );
+}
+
+export function sameExecution(view: View, run: Row, origin = taskOrigin(view, run)) {
+  const current = ruleOf(configuration(view), run.rule);
+  if (!current || current.to !== run.agent || !sameBinding(view, run.rules_version, current)) return false;
+  return !origin || !routingOf(origin.event).paused.includes(run.rule) || replayAuthorized(view, origin.event, current);
 }
 
 export function taskProjection(
@@ -249,13 +280,14 @@ export function taskProjection(
     !rule.cwd ||
     rows(view, "runs", { ...thread, manual: 1 }, 1).length ||
     rows(view, "events", { subject: root.lane, sent: 1 }).some(
-      (other) => other.id !== event.id && routingOf(other).routed.includes(root.rule),
+      (other) =>
+        other.id !== event.id && (routingOf(other).routed.includes(root.rule) || linkedRun(view, other, root.rule)),
     )
   )
     throw new Conflict("任务通道归属无法核对");
   const { active, latest, approvals, waiting, timers, stopped } = taskThread(view, root);
   const stage = active.at(-1) ?? latest;
-  const agent = configuration(view, stage.rules_version)?.agents[stage.agent];
+  const agent = assignedAgent(configuration(view, stage.rules_version), stage);
   const statusRow = (run: Row) => ({
     id: run.id,
     state: run.state,
@@ -279,7 +311,10 @@ export function taskProjection(
     stage: {
       ...statusRow(stage),
       session: taskSession(stage),
-      assistant: agent?.name,
+      pickedUp: !!stage.claimed_at || stage.attempts > 0 || stage.state === "done",
+      model: agent.model,
+      effort: agent.effort,
+      assistant: agent.name,
       use: agent?.use,
       updatedAt: stage.finished_at ?? stage.claimed_at ?? stage.created_at,
       finishedAt: stage.finished_at ?? null,
@@ -318,16 +353,22 @@ export function controlReceipt(view: View, root: number, anchor: number, anchorK
   return { event: event.id, run: linked?.run_id ?? null, type: event.type };
 }
 
-export function jobOf(view: View, run: Row, env: Environment): Job {
-  const rules = configuration(view, run.rules_version);
-  const { name, cwd, skill, prompt, title, emits, execution } = ruleOf(rules, run.rule)!;
+function assignedAgent(rules: Rules, run: Row) {
+  const { execution } = ruleOf(rules, run.rule)!;
   const { maxActive: _maxActive, ...agent } = rules.agents[run.agent];
   if (execution) {
+    delete agent.providerRef;
     if (execution.model === null) delete agent.model;
     else agent.model = execution.model;
     if (execution.effort === null) delete agent.effort;
     else agent.effort = execution.effort;
   }
+  return { ...agent, id: run.agent, ...(execution?.providerRef && { providerRef: execution.providerRef }) };
+}
+
+export function jobOf(view: View, run: Row, env: Environment): Job {
+  const rules = configuration(view, run.rules_version);
+  const { name, cwd, skill, prompt, title, emits } = ruleOf(rules, run.rule)!;
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
   const thread = { rule: run.rule, lane: run.lane };
@@ -350,7 +391,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     token: credential(env, "run", run.id, run.issued),
     attempt: run.attempts + 1,
     rule: { name, cwd, skill, prompt, title, emits },
-    agent: { ...agent, id: run.agent, ...(execution?.providerRef && { providerRef: execution.providerRef }) },
+    agent: assignedAgent(rules, run),
     session: run.session ?? run.resume,
     ...(run.continuation && { continuation: run.continuation }),
     ...(taskOrigin(view, run) && { subscriptionRequests: true as const }),

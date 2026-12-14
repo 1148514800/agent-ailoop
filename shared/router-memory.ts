@@ -17,7 +17,11 @@ export type RouterTurn = {
   operations?: GlobalOperation[];
   sources?: { project: string; session: string; ref: string; at: number; kind: "task" | "message" | "constraint" }[];
   relatedRef?: string;
+  targetProject?: string;
+  requestedAgent?: "codex";
+  autoTier?: import("./router.ts").ModelProfile;
   executionProfile?: string;
+  executionRevision?: string;
   status: RouterTurnStatus; created: number; eventId: number | null; runId: number | null;
 };
 
@@ -25,6 +29,7 @@ export type RouterConversationPage = { conversation: RouterConversation; turns: 
 
 export type RouterTaskMemory = {
   eventId: number; runId: number | null; status: TaskStatus; summary: string; detail?: string;
+  assignment?: { pickedUp: boolean; label: string };
   historyBefore?: number | null;
   historyIncomplete?: boolean;
   control?: TaskControls;

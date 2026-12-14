@@ -181,11 +181,55 @@ test("the registered worker can claim both Router runs and receives the planning
 
 test("a paused event is recorded for replay without claiming that work started", async () => {
   hubRuntime.execute("pauseRule", ["ai-router", "owner", {}]);
-  const paused = await (await post("修改 README")).json();
+  const request = randomUUID();
+  const paused = await (await post("修改 README", request)).json();
   assert.equal(paused.status, "paused");
   assert.equal(paused.run, null);
   assert.ok(paused.eventId > 0);
-  hubRuntime.execute("resumeRule", ["ai-router"]);
+  const { paused: { since } } = hubRuntime.execute("resumeRule", ["ai-router"]);
+  const replay = () => fetch(hubUrl + "/v1/rules/ai-router/replay", {
+    method: "POST", headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
+    body: JSON.stringify({ since }),
+  });
+  const result = await (await replay()).json();
+  assert.deepEqual(result.events, [paused.eventId]);
+  assert.deepEqual((await (await replay()).json()).runs, []);
+  const run = result.runs[0];
+  const task = await fetch(hubUrl + "/v1/runs/" + run + "/task?anchor=" + paused.eventId + "&anchorKey=router-" + request + "&reports=1",
+    { headers: { authorization: "Bearer " + owner } });
+  assert.equal(task.status, 200);
+  assert.equal((await task.json()).stage.id, run);
+  const history = await fetch(base + "/api/runs/" + run + "/why?view=router", { headers: { cookie } });
+  assert.equal((await history.json()).message, "修改 README");
+  hubRuntime.execute("cancel", [run]);
+});
+
+test("replay rejects an edited Router assignment over HTTP and retains the original paused event", async () => {
+  const disk = process.env.AGENT_AUTOLOOP_RULES!;
+  const saved = await readFile(disk, "utf8");
+  const headers = { authorization: "Bearer " + owner, "content-type": "application/json" };
+  hubRuntime.execute("pauseRule", ["ai-router", "owner", {}]);
+  const paused = await (await post("修改 README")).json();
+  const { paused: { since } } = hubRuntime.execute("resumeRule", ["ai-router"]);
+  try {
+    const edited = JSON.parse(saved);
+    edited.agents.lab.worker = "other-worker";
+    await writeFile(disk, JSON.stringify(edited));
+    assert.deepEqual(hubRuntime.reloadRules(), {});
+    const response = await fetch(hubUrl + "/v1/rules/ai-router/replay", {
+      method: "POST", headers, body: JSON.stringify({ since }),
+    });
+    assert.equal(response.status, 409);
+    assert.match(await response.text(), /重新提交/);
+    const outcome = await fetch(hubUrl + "/v1/events/" + paused.eventId, { headers: { authorization: "Bearer " + source } });
+    const event = await outcome.json();
+    assert.equal(event.event, paused.eventId);
+    assert.deepEqual(event.paused, ["ai-router"]);
+    assert.deepEqual(event.runs, []);
+  } finally {
+    await writeFile(disk, saved);
+    hubRuntime.reloadRules();
+  }
 });
 
 test("bad disk rules stop execution before the event is recorded", async () => {
@@ -641,11 +685,60 @@ test("versioned profiles reach the Worker with the selected model, effort and pr
   }
 });
 
+test("global tiers respect native overrides, worker boundaries, session checks and stale revisions", async () => {
+  const file = process.env.AGENT_AUTOLOOP_RULES!;
+  const original = await readFile(file, "utf8");
+  const sidecar = file + ".router-plans.json";
+  const prior = await readFile(sidecar, "utf8").catch(() => null);
+  const config = JSON.parse(original);
+  config.agents.primary = { name: "Primary", use: "codex", worker: "profile-worker", access: "read" };
+  config.agents.other = { ...config.agents.primary, name: "Other", worker: "other-worker" };
+  config.rules = [{ ...rule, to: "primary" }, { ...rule, name: "ai-project-other", to: "other",
+    when: { source: rule.when.source, types: ["router.project.other.*"] } }];
+  const api = (path: string, body?: object, token = csrf) => fetch(base + "/api/router/" + path, {
+    headers: { cookie, origin: base, "content-type": "application/json", "x-console-csrf": token },
+    ...(body && { method: "POST", body: JSON.stringify(body) }),
+  });
+  const draft = { id: "", globalTier: "fast", name: "Global", model: "shared-model", agentId: "primary", effort: "low",
+    tasks: ["coding", "general", "research", "operation"], complexity: "any", priority: 0, enabled: true, projects: [] };
+  try {
+    await writeFile(file, JSON.stringify(config));
+    hubRuntime.reloadRules();
+    assert.equal((await api("projects/profile", { projectId: "default", profile: "fast", model: "own", effort: "low" })).status, 200);
+    assert.equal((await api("plans", { ...draft, projects: ["other"] })).status, 400);
+    assert.equal((await api("plans", draft)).status, 200);
+    assert.equal((await api("plans", draft)).status, 409);
+    const { globalTiers: [global], projects: [primary, other] } = await (await api("projects")).json();
+    assert.equal(primary.profiles.fast.model, "own");
+    assert.equal(primary.plans.length, 0);
+    assert.equal(other.error, undefined);
+    assert.equal(other.plans.length, 0);
+    assert.equal((await api("plans", { ...draft, id: global.plan.id, previousRevision: "stale" })).status, 409);
+    const source = { projectId: "default", scope: primary.scope, tier: "fast", inherit: true,
+      revision: global.revision, localRevision: primary.executionRevisions.fast };
+    assert.equal((await api("plans/source", source, "wrong")).status, 403);
+    assert.equal((await api("plans/source", { ...source, scope: other.scope })).status, 409);
+    assert.equal((await api("plans/source", { ...source, localRevision: "stale" })).status, 409);
+    assert.equal((await api("plans/source", source)).status, 200);
+    const inherited = (await (await api("projects")).json()).projects[0];
+    assert.equal(inherited.plans[0].execution.model, "shared-model");
+    assert.equal((await api("plans/source", { ...source, inherit: false })).status, 200);
+    const restored = (await (await api("projects")).json()).projects[0];
+    assert.equal(restored.plans.length, 0);
+    assert.equal(restored.profiles.fast.model, "own");
+  } finally {
+    await writeFile(file, original);
+    if (prior === null) await rm(sidecar, { force: true }); else await writeFile(sidecar, prior);
+    hubRuntime.reloadRules();
+  }
+});
+
 test("named plans bind each Run to the selected agent revision and reject unverified computer tools", async () => {
   const disk = process.env.AGENT_AUTOLOOP_RULES!;
   const config = JSON.parse(await readFile(disk, "utf8"));
   key = modelKey;
-  config.agents["fixture-dsh"] = { name: "DSH", use: "dsh", worker: "plans-worker", access: "read" };
+  config.agents["fixture-dsh"] = { name: "DSH", use: "dsh", worker: "plans-worker", access: "read",
+    model: "assistant-default", effort: "low", providerRef: "a".repeat(32) };
   config.agents["fixture-codex"] = { name: "Codex", use: "codex", worker: "plans-worker", access: "edit" };
   await writeFile(disk, JSON.stringify(config));
   assert.deepEqual(hubRuntime.reloadRules(), {});
@@ -715,6 +808,8 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   assert.equal(dsh.run, researchRun.result.run.id);
   assert.equal(dsh.agent.id, "fixture-dsh");
   assert.equal(dsh.agent.model, undefined);
+  assert.equal(dsh.agent.effort, undefined);
+  assert.equal(dsh.agent.providerRef, undefined);
   assert.equal(dsh.agent.access, "read");
   await worker.result(dsh.run, dsh.token, { outcome: "done" });
   const legacyWorker = await worker.work({ claim: randomUUID(), wait: 0, running: [], capacity: true });
@@ -722,6 +817,7 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   const customWorkerJob = (await worker.work({ claim: randomUUID(), wait: 0, running: [], capacity: true, providers: true })).job;
   assert.equal(customWorkerJob.run, customTask.result.run.id);
   assert.equal(customWorkerJob.agent.model, custom.model);
+  assert.notEqual(customWorkerJob.agent.providerRef, config.agents["fixture-dsh"].providerRef);
   assert.equal(customWorkerJob.agent.effort, "high");
   const providerFolder = join(home, "dsh-routes", customWorkerJob.agent.providerRef!);
   assert.ok((await readFile(join(providerFolder, "route.yml"), "utf8")).includes('"reasoningEffort": "high"'));
@@ -1019,6 +1115,12 @@ test("Feishu private messages route once, resume delivery after restart and foll
     await router.changePlan({ id: "", agentId, name, model, effort: "", tasks, complexity: "any", projects: ["feishu"], enabled: true, priority: 51 },
       new AbortController().signal);
   }
+  const tier = await router.changePlan({ id: "", agentId: "feishu-codex", name: "飞书 Fast", model: "tier-fast",
+    effort: "low", tasks: ["coding", "general", "research", "operation"], complexity: "any", projects: [],
+    globalTier: "fast", enabled: true, priority: 0 }, new AbortController().signal);
+  const { selectGlobalPlan } = await import("../server/router-global.ts");
+  const catalog = (await router.projects(new AbortController().signal)).projects.find(item => item.id === "feishu")!;
+  assert.equal(selectGlobalPlan(catalog, { type: "coding", complexity: "simple", tools: [] }).profile, "plan:" + tier.id);
   await writeFile(join(home, "feishu-chat.json"), JSON.stringify({ enabled: true, program, maxConcurrent: 4,
     users: { ou_allowed: { projects: ["feishu"] }, ou_chat_only: { projects: [] } } }), { mode: 0o600 });
   const send = (id: string, text: string, fields: object = {}) => appendFile(input, JSON.stringify({
@@ -1070,8 +1172,8 @@ test("Feishu private messages route once, resume delivery after restart and foll
     await send("om_changes", "飞书测试修改 README");
     const accepted = await receipt("om_changes", "任务已创建");
     const simple = await claim();
-    assert.ok(accepted.text.includes("Run #" + simple.run) && accepted.text.includes("飞书编程"));
-    assert.equal(simple.agent.id, "feishu-codex");
+    assert.ok(accepted.text.includes("Run #" + simple.run) && accepted.text.includes("飞书 Fast"));
+    assert.deepEqual([simple.agent.id, simple.agent.model, simple.agent.effort], ["feishu-codex", "tier-fast", "low"]);
     assert.ok(simple.context.events[0].type.endsWith(".direct"));
     await send("om_changes", "飞书测试修改 README");
     await send("om_research", "飞书测试重构并研究");

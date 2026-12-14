@@ -21,7 +21,11 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
   const simple = () => page.getByRole("complementary").getByRole("button", { name: "切换高级模式" });
   const advanced = () => page.getByRole("complementary").getByRole("button", { name: "切换简洁模式" });
   const requestTo = (suffix) => (request) => request.url().endsWith(suffix) && request.method() === "POST";
-  const home = () => button("新建任务").click();
+  const home = async () => {
+    await page.goto(address + "#router?independent=1");
+    await page.reload();
+    await page.getByRole("heading", { name: "今天想完成什么？" }).waitFor();
+  };
 
   try {
     await page.goto(address + "#router?independent=1");
@@ -29,6 +33,8 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
     await project.locator('option[value="default"]').waitFor({ state: "attached" });
     assert.equal(await page.getByRole("dialog", { name: "首次使用引导" }).count(), 0);
     assert.equal(await nav("运行总览").count(), 0);
+    assert.equal(await button("新建任务").count(), 0);
+    assert.equal(await button("新建会话").count(), 1);
     assert.equal(await mode.count(), 0);
     await capture("simple-home-dark");
 
@@ -133,7 +139,7 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
     await project.getByRole("option", { name: "简洁验收工程" }).waitFor({ state: "attached" });
     assert.equal(await project.locator("option:checked").textContent(), "简洁验收工程");
     await button("管理项目 简洁验收工程").click();
-    await button("移除项目").click();
+    await page.getByRole("menuitem", { name: "移除项目", exact: true }).click();
     await button("确认移除").click();
     await project.getByRole("option", { name: "简洁验收工程" }).waitFor({ state: "detached" });
 

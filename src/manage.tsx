@@ -151,7 +151,7 @@ export function Agents({ state, act }: { state: State; act: Act }) {
         <td className="mono">{agent.totals.running}</td><td className="mono">{agent.totals.done}</td><td className="mono">{agent.totals.nothing}</td><td>{fmtDate(agent.seenAt, state.timezone)}</td>
       </tr>)}</tbody></table></div> : <Empty title="暂无已配置的 Agent" icon={Bot} />}
     </Panel>
-    <LocalAgents act={act} />
+    <LocalAgents act={act} agents={state.agents} revision={state.rulesRevision} connected />
   </>;
 }
 

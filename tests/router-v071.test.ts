@@ -322,7 +322,7 @@ test("three confirmed operations recover after process termination; only missing
       const request = randomUUID();
       const { entry } = db.begin(record.id, request, request, "seed", true);
       db.global.propose(record.id, request, entry.lease, 1, names.map((project) => ({
-        project, objective: "核对 " + project, plan: "项目默认", profile: "default", planProof: "null", hubIdentity: "hub",
+        project, objective: "核对 " + project, plan: "项目默认", profile: "default", planProof: "auto:" + "a".repeat(64), hubIdentity: "hub",
         input: { kind: "execute", project_ref: project, objective: "核对", needs_plan: false,
           requirements: { type: "coding", complexity: "simple", tools: [] } },
         ...extra(project)
@@ -330,7 +330,7 @@ test("three confirmed operations recover after process termination; only missing
       return request;
     }
     const unconfirmed = makePlan(["c"]);
-    const invalid = makePlan(projects, (id) => id === "b" ? { hubIdentity: "different" } : id === "c" ? { planProof: "old-plan" } : {});
+    const invalid = makePlan(projects, (id) => id === "b" ? { hubIdentity: "different" } : id === "c" ? { planProof: "null" } : {});
     db.global.confirm(record.id, invalid, db.global.operations(invalid).map(({id}) => id));
     const request = makePlan(projects);
     const ops = db.global.operations(request);
@@ -362,7 +362,7 @@ test("three confirmed operations recover after process termination; only missing
   const router = {
     memoryProject: async (id: string) => id === "a" ? "new-directory" : id,
     memoryTarget: async () => "hub",
-    projects: async () => ({ projects: [...catalog, { id: "c", name: "c", scope: binding, rule: "c" }] }),
+    projects: async () => ({ projects: [...catalog, { id: "c", name: "c", scope: binding, rule: "c", executionRevisions: { default: "a".repeat(64) } }] }),
     memorySubmit: async (input: { projectId: string }, _signal: AbortSignal, _execution: unknown, _hub: string,
       authorize: () => Promise<unknown>, posting: () => void) => {
       await authorize(); posting(); submitted.push(input.projectId);

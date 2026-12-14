@@ -234,8 +234,10 @@ export function stateOf(now = Date.now(), before?: number) {
       hubIdentity: digest("hub-installation:" + environment.secret),
       maintenance: maintenance().phase,
       rulesRevision: rulesRevision(configuration),
+      pinnedTaskQueue: true,
       ruleExecutionOverrides: true,
       ruleProviderOverrides: true,
+      agentProviderDefaults: true,
       ...state(now, before, configuration, { all, view, unrouted }),
     };
   } finally {

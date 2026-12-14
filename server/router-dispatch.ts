@@ -6,10 +6,10 @@ import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { eventRule, typeMatches, type Rule } from "../agent-autoloop/kernel/rules.ts";
+import { eventRule, typeMatches } from "../agent-autoloop/kernel/rules.ts";
 import { CONTINUATION_EVENT, RESTART_EVENT, STOP_EVENT } from "../agent-autoloop/protocol/job.ts";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
-import { LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
+import { CODEX_EFFORTS, LOCAL_AGENT_KINDS, MODEL_PROFILES, ROUTER_MESSAGE_LIMIT, routerProjectOf } from "../shared/router.ts";
 import type { ExecuteDecision, ExecutionConfig, ExecutionProfile, RouterMode, RouterProject, RouterReply, RouterResult } from "../shared/router.ts";
 import type { Fact, RunState, State } from "../shared/types.ts";
 import type { taskProjection } from "../agent-autoloop/kernel/query.ts";
@@ -19,10 +19,10 @@ import { projectedProgress, taskProgress } from "../shared/router-progress.ts";
 import type { TaskActionKind } from "../shared/router-controls.ts";
 import type { RouterTaskMemory } from "../shared/router-memory.ts";
 import { routerRecords } from "./router-records.ts";
-import { localAgent, scanAgents } from "./local-agents.ts";
-import { dshCatalog } from "./dsh-catalog.ts";
-import { antigravityCatalog } from "./local-agents.ts";
-import { isProactiveAgent, choosePlan, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
+import { agentNameTaken, discoverDefaults, editableAgent, newAgentId, antigravityCatalog, localAgent, scanAgents, validateAntigravityPlan } from "./local-agents.ts";
+import { savedProviderId, prepareDshProvider, writeDshProvider, removeUnpublishedDshProvider } from "./dsh-provider.ts";
+import { configuredDshRoute, dshCatalog } from "./dsh-catalog.ts";
+import { CODEX_AUTO_PROOF, requestsCodex, effectiveTier, globalRevision, executionVersion, prepareAgentPlans, isProactiveAgent, resolveExecution, isPlanChoice, matchingPlans, planManagement, readPlans } from "./execution-plans.ts";
 import { PreDispatchRetry, classify, parseRequirements, RouterError } from "./router.ts";
 import type { routerConfig } from "./router.ts";
 
@@ -132,8 +132,15 @@ async function validateProject(rules: Rules, id: string, source: string) {
   return digest(JSON.stringify([resolved, rule.to, rules.agents[rule.to]]));
 }
 
+function unavailableTiers(entries: Awaited<ReturnType<typeof readPlans>>["entries"], rules: Rules, project: string, matches: ReturnType<typeof matchingPlans>) {
+  return MODEL_PROFILES.filter(level => {
+    const bound = effectiveTier(entries, rules, project, level);
+    return bound && !matches.some(({ plan }) => !plan.proactiveOnly && plan.id === bound.plan.id);
+  });
+}
+
 async function activeState(hub: Hub, signal: AbortSignal) {
-  const active = await hubRequest<State & { rulesRevision: string; ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean }>(hub, "/v1/state", hub.owner, signal);
+  const active = await hubRequest<State & { rulesRevision: string; pinnedTaskQueue?: boolean; ruleExecutionOverrides?: boolean; ruleProviderOverrides?: boolean; agentProviderDefaults?: boolean }>(hub, "/v1/state", hub.owner, signal);
   if (!active?.rulesRevision || !/^[a-f0-9]{64}$/.test(active.rulesRevision)) {
     throw new RouterError(503, "当前中台不支持规则版本校验，请用此项目附带的中台启动。任务未提交。");
   }
@@ -190,7 +197,64 @@ export function createRouter(options: {
     await guardRevision(hub, rules, signal);
     const secrets = await safeSecrets(hub);
     return { agents: Object.fromEntries(Object.keys(rules.agents).filter((id) => !secrets.some((key) => id.includes(key)))
-      .map((id) => [id, publicExecution(executionConfig(rules, id)!, secrets)])) };
+      .map((id) => {
+        const agent = editableAgent(rules, id, hub.localWorker);
+        return [id, { ...publicExecution(executionConfig(rules, id)!, secrets),
+          ...(agent && { access: agent.access, revision: digest(JSON.stringify(agent)) }) }];
+      })) };
+  }
+
+  async function agentOptions(body: Record<string, unknown>, signal: AbortSignal) {
+    const [rules, hub] = await Promise.all([loadRules(), options.loadHub()]);
+    await guardRevision(hub, rules, signal);
+    const agent = typeof body.id === "string" && editableAgent(rules, body.id, hub.localWorker);
+    if (!agent || digest(JSON.stringify(agent)) !== body.revision) throw new RouterError(409, "助手配置已变化，请刷新后再编辑。");
+    return { workers: [agent.worker], agents: [],
+      ...(agent.use === "codex" && { codexModels: (await modelOptions(signal)).models }),
+      ...(agent.use === "antigravity" && { currentCatalog: await antigravityCatalog(agent.program, signal) }),
+      ...(agent.use === "dsh" && { dshCatalog: await dshCatalog(),
+        providerId: agent.providerRef && await savedProviderId(agent.providerRef) }) };
+  }
+
+  async function discoverAgents(signal: AbortSignal) {
+    const hub = await options.loadHub();
+    const worker = hub.localWorker;
+    if (!worker) return { added: [], needsApproval: false };
+    const initial = await loadRules();
+    await guardRevision(hub, initial, signal);
+    const scans = (await discoverDefaults(initial, worker, signal)).filter(item => item.adapter && item.program);
+    if (!scans.length) return { added: [], needsApproval: false };
+    const file = rulesFile();
+    return withProjectLock(file, signal, async () => {
+      const before = await configSnapshot(file);
+      if (!before) throw new RouterError(503, "找不到规则文件。");
+      const rules = parseRouterRules(before.raw);
+      await guardRevision(hub, rules, signal, true);
+      const secrets = await safeSecrets(hub);
+      const rawRules = JSON.parse(before.raw);
+      const added: string[] = [];
+      let needsApproval = false;
+      for (const item of scans) {
+        if (Object.values(rules.agents).some(a => a.worker === worker && a.use === item.kind)) continue;
+        if (item.kind === "antigravity") { needsApproval = true; continue; }
+        if (secrets.some(key => item.program!.includes(key) || item.name.includes(key))) continue;
+        const id = newAgentId(rules, item.kind);
+        let name = item.name;
+        for (let i = 2; agentNameTaken(rules, name); i++) name = item.name + " " + i;
+        rawRules.agents[id] = { name, worker, use: item.kind, program: item.program, access: "read" };
+        added.push(name);
+      }
+      if (added.length) {
+        const raw = JSON.stringify(rawRules, null, 2) + "\n";
+        const prepared = parseRouterRules(raw);
+        await replaceConfig(file, before, raw, async () => {
+          if (signal.aborted || (await options.loadHub()).localWorker !== worker) throw new RouterError(409, "本机执行位置已变化。");
+          await guardRevision(hub, rules, signal);
+        });
+        await confirmLoaded(hub, prepared, file, raw);
+      }
+      return { added, needsApproval };
+    });
   }
 
   async function projects(signal: AbortSignal, inventoryOnly = false, strict = false) {
@@ -214,28 +278,40 @@ export function createRouter(options: {
     entries.sort((a, b) => a.id === "default" ? -1 : b.id === "default" ? 1 : a.id.localeCompare(b.id));
     const classifier = await options.config().catch(() => null);
     const { entries: plans } = await readPlans();
-    return { classifierModel: classifier ? redactText(classifier.model, [...secrets, classifier.key].filter(Boolean)) : null,
+    const globalTiers = plans.flatMap(entry => {
+      const { plan } = entry;
+      if (!plan.globalTier || !plan.enabled) return [];
+      const agent = rules.agents[plan.agentId];
+      const config = agent && executionConfig(rules, plan.agentId, { model: plan.model || null, effort: plan.effort || null,
+        ...(plan.provider && { providerRef: plan.provider.ref }) });
+      if (!config || secrets.some(key => [plan.name, plan.agentId, plan.model].some(field => field.includes(key)))) return [];
+      return [{ plan, execution: publicExecution(config, secrets), revision: globalRevision(entry) }];
+    });
+    return { globalTiers, classifierModel: classifier ? redactText(classifier.model, [...secrets, classifier.key].filter(Boolean)) : null,
       projects: await Promise.all(entries.map(async (entry) => {
       const error = await validateProject(rules, entry.id, hub.source.name).then(() => revisionError, (error: RouterError) => error.message);
       if (error) return { ...entry, error };
       const base = projectRule(rules, entry.id);
       const execution = publicExecution(executionConfig(rules, base.to, base.execution)!, secrets);
+      const executionRevisions: Record<string, string> = { default: executionVersion(base, rules) };
       const profiles = Object.fromEntries(MODEL_PROFILES.flatMap((level) => {
         const selected = profileRule(rules, entry.id, level);
+        if (selected) executionRevisions[level] = executionVersion(selected, rules);
         return selected ? [[level, publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets)]] : [];
       }));
-      const availablePlans = matchingPlans(plans, rules, entry.id).map(({ plan, rule }) => ({
+      const matches = matchingPlans(plans, rules, entry.id);
+      for (const { plan, rule } of matches) executionRevisions["plan:" + plan.id] = executionVersion(rule, rules);
+      const availablePlans = matches.map(({ plan, rule }) => ({
         ...plan, execution: publicExecution(executionConfig(rules, rule.to, rule.execution)!, secrets),
       }));
-      return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, plans: availablePlans };
+      return { ...entry, scope: projectScopeOf(entry.id, base.cwd), execution, profiles, executionRevisions, unavailableTiers: unavailableTiers(plans, rules, entry.id, matches), plans: availablePlans };
     })) };
   }
 
-  const executionVersion = (rule: Rule, rules: Rules) => digest(JSON.stringify([rule, rules.agents[rule.to], rules.askFirst]));
   async function proactiveBinding(projectId: string, profile: string) {
     const [rules, hub, { entries }] = await Promise.all([loadRules(), loadSource(), readPlans()]);
     const selected = profile === "default" ? projectRule(rules, projectId)
-      : matchingPlans(entries, rules, projectId).find(({ plan }) => "plan:" + plan.id === profile)?.rule;
+      : matchingPlans(entries, rules, projectId).find(({ plan }) => !plan.globalTier && "plan:" + plan.id === profile)?.rule;
     const agent = selected && rules.agents[selected.to];
     if (!selected || !agent) throw new RouterError(409, "主动工作执行方案不可用。");
     return { version: executionVersion(selected, rules), access: agent.access ?? "edit",
@@ -306,7 +382,8 @@ export function createRouter(options: {
         : [];
       const offered = new Map(available);
       const structured = !saved && mode === "auto" && (!!remote || (await readPlans()).entries.some(({ plan }) =>
-        plan.enabled && plan.projects.includes(projectId)));
+        plan.enabled && (plan.globalTier || ((!plan.manualOnly || plan.shortcut) && plan.projects.includes(projectId)))));
+      let legacyProfile: ExecutionProfile | undefined;
       let planning = saved?.needsPlan;
       let requirements = saved?.requirements ?? declared;
       let profile: ExecutionProfile = saved?.profile ?? (isModelProfile(choice) || isPlanChoice(choice) ? choice : "default");
@@ -336,7 +413,7 @@ export function createRouter(options: {
           if (saved?.needsPlan === null) throw new RouterError(409, "该请求已得到直接回答，无法重新派发。");
           planning = decision.needs_plan;
           requirements = decision.requirements;
-          if (choice === "auto") profile = decision.execution_profile ?? "default";
+          if (choice === "auto" && !requirements) legacyProfile = decision.execution_profile;
         }
       }
       if (!saved) {
@@ -385,8 +462,25 @@ export function createRouter(options: {
             checkScope(rules);
             const baseRoute = await validateProject(rules, projectId, source.name);
             const active = await guardRevision(hub, rules, signal, !!remote?.expectedPlan);
-            const plans = matchingPlans((await readPlans()).entries, rules, projectId);
-            const selectedPlan = requirements && choosePlan(plans, requirements, saved?.profile ?? choice, !!probe);
+            if (!active.pinnedTaskQueue) throw new RouterError(409, "请升级中台以保护排队任务的执行权限。任务未提交。");
+            const { entries } = await readPlans();
+            const plans = matchingPlans(entries, rules, projectId);
+            const automatic = remote?.expectedPlan?.startsWith("auto:");
+            // A coordinated submission carries the constraint in its frozen proof.
+            // Never infer it again from the model's rewritten task description.
+            const requireCodex = remote?.decision ? !!remote.expectedPlan?.startsWith(CODEX_AUTO_PROOF)
+              : choice === "auto" && requestsCodex(message);
+            const requested = automatic || requireCodex ? "auto" : saved?.profile ?? legacyProfile ?? choice;
+            const resolved = resolveExecution(plans, key => !!profileRule(rules, projectId, key),
+              requirements ?? { type: "general", tools: [], complexity: "simple" }, String(requested), !!probe, unavailableTiers(entries, rules, projectId, plans),
+              requireCodex ? candidate => {
+                const rule = typeof candidate !== "string" ? candidate.rule :
+                  candidate === "default" ? projectRule(rules, projectId) : profileRule(rules, projectId, candidate);
+                return !!rule && rules.agents[rule.to]?.use === "codex";
+              } : undefined);
+            if (automatic && resolved.profile !== choice) throw new RouterError(409, "自动匹配档位已变更，请重新提交。");
+            profile = resolved.profile as ExecutionProfile;
+            const selectedPlan = resolved.selected;
             if (selectedPlan) {
               const agent = rules.agents[selectedPlan.plan.agentId];
               if (probe && (agent.use !== "codex" || agent.worker !== hub.localWorker || agent.access === "full")) {
@@ -402,8 +496,7 @@ export function createRouter(options: {
               throw new RouterError(409, "项目已暂停。请恢复项目后再提交档位任务。");
             }
             const selected = variant ?? projectRule(rules, projectId);
-            const route = selectedPlan ? digest(JSON.stringify([baseRoute, selected, rules.agents[selected.to]]))
-              : variant ? digest(JSON.stringify([baseRoute, variant])) : baseRoute;
+            const route = digest(JSON.stringify([baseRoute, executionVersion(selected, rules)]));
             if (selectedPlan?.plan.proactiveOnly && !remote?.proactive?.directory) {
               throw new RouterError(403, "该只读方案专供明确授权的自动派发使用。");
             }
@@ -414,7 +507,11 @@ export function createRouter(options: {
               throw new RouterError(409, "主动任务授权的规则、Agent 或权限已变更。");
             }
             const config = publicExecution(executionConfig(rules, selected.to, selected.execution)!, secrets);
-            if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
+            if (remote?.decision && !remote.proactive) {
+              if ((requireCodex ? CODEX_AUTO_PROOF : automatic ? "auto:" : "manual:") + executionVersion(selected, rules) !== remote.expectedPlan) {
+                throw new RouterError(409, "助手或执行参数已变更，请重新选择后提交。");
+              }
+            } else if (remote?.expectedPlan && JSON.stringify(selectedPlan ? { ...selectedPlan.plan, execution: config } : config) !== remote.expectedPlan) {
               throw new RouterError(409, "执行方案已变更。请重新生成协调方案。");
             }
             saved ??= await store.bind({ digest: fingerprint, needsPlan: planning as boolean, target, route,
@@ -506,7 +603,7 @@ export function createRouter(options: {
         const catalog = await antigravityCatalog(rules.agents[id].program, signal);
         return [id, { ...catalog, models: catalog.models.filter(({ id }) => safe([id])) }] as const;
       }))]);
-    return { agents, dshCatalog: dshModels, antigravityCatalogs: Object.fromEntries(agyModels), plans: saved.entries.map(({ plan }) => plan)
+    return { agents, dshCatalog: dshModels, antigravityCatalogs: Object.fromEntries(agyModels), plans: saved.entries.map(({ plan }) => plan).filter(plan => !plan.globalTier)
       .filter((plan) => safe([plan.name, plan.agentId, plan.model, ...plan.projects])) };
   }
 
@@ -536,9 +633,11 @@ export function createRouter(options: {
     const active = await guardRevision(hub, rules, signal);
     const verified = new Set(active.runs.filter((run) => run.state === "done" && run.session)
       .map((run) => run.agent));
-    const result = await scanAgents(rules, hub.localWorker, signal, verified);
+    const [result, catalog, codex] = await Promise.all([
+      scanAgents(rules, hub.localWorker, signal, verified), dshCatalog(), modelOptions(signal),
+    ]);
     const secrets = await safeSecrets(hub);
-    return { workers: result.workers.filter((name) => !secrets.some((key) => name.includes(key))),
+    return { dshCatalog: catalog, codexModels: codex.models, workers: result.workers.filter((name) => !secrets.some((key) => name.includes(key))),
       agents: result.agents.map((item) => ({ ...item, program: item.program && redactText(item.program, secrets),
         registered: item.registered.map((id) => redactText(id, secrets)) })) };
   }
@@ -550,16 +649,58 @@ export function createRouter(options: {
       const before = await configSnapshot(file);
       if (!before) throw new RouterError(503, "找不到规则文件。");
       const rules = parseRouterRules(before.raw);
-      await guardRevision(hub, rules, signal);
-      const { agentId, agent } = await localAgent(body, rules, hub.localWorker, signal, await safeSecrets(hub));
+      const active = await guardRevision(hub, rules, signal);
+      const secrets = await safeSecrets(hub);
+      const { model = "", effort = "", source, editId, revision, ...registration } = body;
+      if (editId !== undefined && (typeof editId !== "string" || !Object.hasOwn(rules.agents, editId) ||
+          digest(JSON.stringify(rules.agents[editId])) !== revision)) {
+        throw new RouterError(409, "助手配置已被修改，请刷新后再试。");
+      }
+      const { agentId, agent } = await localAgent(registration, rules, hub.localWorker, signal, secrets, editId);
+      const previous = editId === undefined ? undefined : rules.agents[editId];
+      const keep = source === "keep" && agent.use === "dsh" && previous?.providerRef;
+      if (keep && (model || effort)) throw new RouterError(400, "更换模型时请重新选择本机供应商。");
+      const levels = agent.use === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"];
+      if (typeof model !== "string" || typeof effort !== "string" ||
+          (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
+          secrets.some(key => model.includes(key)) || /^(sk-|ghp_|github_pat_|AIza)/.test(model) ||
+          (agent.use !== "dsh" && (source !== undefined || (effort && !levels.some(level => level === effort))))) {
+        throw new RouterError(400, "请核对助手的模型 ID 和思考强度。");
+      }
+      if (agent.use === "antigravity") await validateAntigravityPlan(agent.program, model, effort, signal);
+      let route: Awaited<ReturnType<typeof prepareDshProvider>> | undefined;
+      if (!keep && agent.use === "dsh" && (source !== undefined || model || effort)) {
+        if (!active.agentProviderDefaults) throw new RouterError(503, "请先重启本机中台以启用 DSH 助手模型。");
+        if (!model || !source) throw new RouterError(400, "请选择 DSH 本机供应商和模型。");
+        const imported = await configuredDshRoute(source, model, effort);
+        route = await prepareDshProvider(imported.settings, model, effort, undefined, imported.imported);
+        if ([agent.name, model].some(value => value.includes(route!.secret))) throw new RouterError(400, "助手设置包含凭据。");
+      }
       const rawRules = JSON.parse(before.raw);
-      rawRules.agents[agentId] = agent;
+      const saved = previous ? rawRules.agents[agentId] : agent;
+      saved.access = agent.access;
+      if (!keep) {
+        if (model) saved.model = model; else delete saved.model;
+        if (effort) saved.effort = effort; else delete saved.effort;
+        if (route) saved.providerRef = route.provider.ref; else delete saved.providerRef;
+      }
+      rawRules.agents[agentId] = saved;
+      const stage = previous && await prepareAgentPlans(agentId, rules, rawRules);
       const raw = JSON.stringify(rawRules, null, 2) + "\n";
       const prepared = parseRouterRules(raw);
-      await replaceConfig(file, before, raw, async () => {
-        if (signal.aborted) throw new RouterError(408, "注册已取消。");
-        await guardRevision(hub, rules, signal);
-      });
+      if (route) await writeDshProvider(route.provider, route.secret, model, effort, route.imported);
+      let commitPlans;
+      try {
+        commitPlans = await stage?.();
+        await replaceConfig(file, before, raw, async () => {
+          if (signal.aborted) throw new RouterError(408, "注册已取消。");
+          await guardRevision(hub, rules, signal);
+        });
+      } catch (error) {
+        if (route) await removeUnpublishedDshProvider(route.provider);
+        throw error;
+      }
+      await commitPlans?.();
       await confirmLoaded(hub, prepared, file, raw);
       return { agentId };
     });
@@ -639,6 +780,8 @@ export function createRouter(options: {
         .filter(Boolean).join("\n\n");
       return { eventId: found.event, runId: run.run, status: projectedProgress(current),
         summary: clean(stage.summary || stage.error || "", 500),
+        ...(typeof stage.pickedUp === "boolean" && { assignment: { pickedUp: stage.pickedUp,
+          label: clean([stage.assistant, stage.model || "默认模型", stage.effort || "默认强度"].join(" · "), 300) } }),
         approvalCount: current.approvals.length,
         approvals: current.approvals.slice(0, 8).map(({ id, title }) => ({ id, title: clean(title, 250) })),
         ...(report && { detail: clean(report, 180_000) }),
@@ -737,7 +880,7 @@ export function createRouter(options: {
   const remoteMessage = (requestId: string, message: string, projectId: string | undefined, signal: AbortSignal, authorize: () => Promise<void>) =>
     submit({ requestId, message, ...(projectId && { projectId, executionProfile: "auto" }) }, signal, "auto", undefined, { authorize });
 
-  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
+  return Object.assign(submit, { remoteMessage, memoryProject, memoryTarget, memoryTask, memoryControl, memorySubmit, proactiveBinding, projects, agentModels, modelOptions, agentScan, agentOptions, discoverAgents, registerAgent, changeProfile, listPlans, planProbe, ...plans, ...management });
 }
 
 export type RouterHandler = ReturnType<typeof createRouter>;

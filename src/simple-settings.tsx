@@ -1,71 +1,170 @@
+import { CircleHelp, Cable, Layers, Plus, ShieldCheck, SlidersHorizontal, Radio } from "lucide-react";
 import { usePolling } from "./live.ts";
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
+import type { ProjectPolicy } from "../shared/router-global.ts";
 import { AiConnection } from "./ai-connection.tsx";
 import type { AiConnectionState } from "./ai-connection.tsx";
 import { feishuLabels } from "./data.ts";
 import type { Live } from "./live.ts";
 import { LocalAgents } from "./local-agents.tsx";
+import { ProjectPoliciesPanel } from "./router-global.tsx";
 import type { RouterWorkspace } from "./router-workspace.tsx";
 import type { Act } from "./runs.tsx";
-import { Button, Heading, Panel, TextLink } from "./ui.tsx";
+import { PlanDialog } from "./execution-plans.tsx";
+import { TierDialog, executionLabel, projectChoices, tierChoice, tiers, type TierEditor } from "./conversation-execution.tsx";
+import { MODEL_PROFILES, type ExecutionPlan, type GlobalTier, type ModelProfile, type RouterProject } from "../shared/router.ts";
+import { Button, Heading, Panel, Select, TextLink } from "./ui.tsx";
 
 type Setup = {
   work: RouterWorkspace;
   connection: AiConnectionState;
   live: Live;
   act: Act;
-  addProject(): void;
+  addProject(agent?: string): void;
 };
 
-export function SimpleSettings({ work, connection, live, act, addProject, theme, changeTheme, advanced, guide }: Setup & {
+function ProjectTiers({ project, defaults, act, changed }: {
+  project?: RouterProject; defaults: GlobalTier[]; act: Act; changed(): void;
+}) {
+  const [editing, edit] = useState<{ project: RouterProject; editor: TierEditor } | { tier: ModelProfile; current?: GlobalTier }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const choices = project ? projectChoices(project) : [];
+  return <>
+    {MODEL_PROFILES.map(tier => {
+      const { label, icon: Icon } = tiers[tier];
+      const name = tier === "fast" ? "Fast" : "Strong";
+      const { item, local, editor } = tierChoice(choices, tier);
+      const current = defaults.find(entry => entry.plan.globalTier === tier);
+      const inherited = !!item?.plan?.globalTier;
+      const saved = project ? (inherited ? item?.config : local?.config) : current?.execution;
+      const details = saved ? executionLabel(saved) : current ? "此项目无法使用全局档位" : "未设置";
+      const action = inherited ? "自定义" : saved ? "编辑" : "设置";
+      const source = inherited ? "恢复项目设置" : "跟随全局";
+      const switchSource = async () => {
+        if (!project || !current || !local) return;
+        setBusy(true); setError("");
+        try {
+          await act("/router/plans/source", { projectId: project.id, scope: project.scope, tier, inherit: !inherited,
+            revision: current.revision, localRevision: project.executionRevisions?.[local.id] });
+          changed();
+        } catch (err) { setError(err instanceof Error ? err.message : "切换失败，请刷新后重试。"); }
+        finally { setBusy(false); }
+      };
+      const badge = project && saved ? inherited ? "跟随全局" : "项目自定义" : tier === "fast" ? "简单任务" : "复杂任务";
+      return <div key={tier} className="assistant-row saved-agent">
+        <span className="assistant-avatar" data-kind={tier}><Icon size={18} /></span>
+        <div className="assistant-label">
+          <strong>{label}<span>{badge}</span></strong>
+          <small title={details}>{details}</small>
+          {project && local && current && project.execution?.worker === current.execution.worker &&
+            <button className="tier-source" aria-label={name + " " + source} disabled={busy} onClick={switchSource}>{source}</button>}
+        </div>
+        <Button aria-label={action + " " + name} disabled={busy}
+          onClick={() => edit(project ? { project, editor } : { tier, current })}>{action}</Button>
+      </div>;
+    })}
+    {error && <p role="alert">{error}</p>}
+    {editing && ("project" in editing
+      ? <TierDialog {...editing} act={act} changed={changed} close={() => edit(undefined)} />
+      : <PlanDialog projects={[]} act={act} changed={changed} close={() => edit(undefined)}
+          manual={{ shortcut: editing.tier, plan: editing.current?.plan, globalRevision: editing.current?.revision }} />)}
+  </>;
+}
+
+export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work" | "live" | "act"> & { simple: boolean }) {
+  const [individual, setIndividual] = useState(false);
+  const [selected, select] = useState("");
+  const [editor, edit] = useState<{ project: RouterProject; plan?: ExecutionPlan } | { all: true; id?: string }>();
+  const projects = work.projects.filter(item => item.scope && !item.error);
+  const project = projects.find(item => item.id === (selected || work.projectId)) ?? projects[0];
+  const plans = project?.plans?.filter(plan => !plan.globalTier && !plan.proactiveOnly && plan.enabled) ?? [];
+  const close = () => edit(undefined);
+  const global = simple && !individual;
+  const ready = (global || !!project) && !work.loading && !work.projectError;
+  return <>
+    <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} />
+    <Panel icon={Layers} title={simple ? "项目档位" : "执行组合"} className={simple ? "tier-settings" : "combination-settings"}
+      extra={!simple && <Button icon={Plus} disabled={!ready} onClick={() => edit({ project })}>新增组合</Button>}>
+      <div className="agent-library">
+        {simple && <div className="tier-scope" role="group" aria-label="档位范围">
+          <button aria-pressed={global} onClick={() => setIndividual(false)}>全局默认</button>
+          <button aria-pressed={individual} onClick={() => setIndividual(true)}>项目单独设置</button>
+        </div>}
+        {global && <p className="muted">新任务优先使用项目档位，其次使用同一设备的全局档位。未匹配时使用适用方案或项目默认助手。</p>}
+        {!global && project && <Select label="所属项目" choices={projects.map(item => [item.id, item.name])} value={project.id} onChange={select} />}
+        {!ready ? <p className="muted">{work.projectError || (work.loading ? "正在读取项目…" : "添加项目后即可配置执行方式。")}</p> :
+          simple ? <ProjectTiers key={global ? "" : project.id} defaults={work.globalTiers} project={global ? undefined : project} act={act} changed={work.reloadProjects} /> :
+          !plans.length ? <p className="muted">这个项目还没有保存的组合。</p> : plans.map(plan => {
+            const { name, model, effort, use } = plan.execution;
+            const label = plan.shortcut ? (plan.shortcut === "fast" ? "Fast" : "Strong") + " · " + name :
+              plan.manualOnly ? name : plan.name;
+            const details = [!plan.manualOnly && name, model || "默认模型", effort || (use === "antigravity" ? "随模型" : "默认强度")].filter(Boolean).join(" · ");
+            return <div key={plan.id} className="assistant-row saved-agent">
+              <div className="assistant-label"><strong title={label}>{label}</strong><small title={details}>{details}</small></div>
+              <Button aria-label={"编辑组合 " + label + " · " + details}
+                onClick={() => edit(plan.projects.length === 1 ? { project, plan } : { all: true, id: plan.id })}>
+                {plan.projects.length === 1 ? "编辑" : "管理共享方案"}
+              </Button>
+            </div>;
+          })}
+        {!simple && <Button variant="quiet" className="all-plans" disabled={work.loading || !!work.projectError} onClick={() => edit({ all: true })}>管理全部方案</Button>}
+      </div>
+    </Panel>
+    {editor && <PlanDialog act={act} projects={work.projects} close={close} changed={work.reloadProjects}
+      initialPlanId={"all" in editor ? editor.id : undefined}
+      manual={"all" in editor ? undefined : { ...editor, shortcut: editor.plan?.shortcut }} />}
+  </>;
+}
+
+export function SimpleSettings({ csrf, work, policies, refreshPolicies, connection, live, act, theme, changeTheme, advanced, guide }: Omit<Setup, "addProject"> & {
+  csrf: string; policies: ProjectPolicy[]; refreshPolicies(): void;
   theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
 }) {
   const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
-  const assistant = live.state?.agents.find((agent) => agent.id === work.project?.execution?.agent);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
   return <>
     <Heading title="设置" />
-    <div className="settings-grid simple-settings">
-      <Panel title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
-      <Panel title="执行助手">
-        <div className="setup-copy">
-          <p>{live.state?.agents.map((agent) => agent.name).join("、") || "暂无已配置的助手。"}</p>
-          <p>{work.project?.execution && !work.project.error
-            ? "当前项目的助手 " + work.project.execution.name + " · " + (live.online && !live.error && assistant?.online ? "在线" : "待验证")
-            : work.project?.error || work.projectError || "请添加项目并选择执行助手。"}</p>
-          <Button onClick={addProject}>添加项目</Button>
-        </div>
-      </Panel>
-      <LocalAgents act={act} simple />
-      <Panel title="远程控制">
-        <div className="setup-copy">
-          <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
-          <p>飞书确认通知 {feishuApproval ? (feishuApproval.online ? "在线" : "离线") : live.state ? "未配置" : "状态待检查"}。</p>
-          {feishu?.error && <p role="alert">{feishu.error}</p>}
-          {feishu?.entry === "listening" && <p>{feishu.receive === "verified" ? "已收到授权私聊。" : "私聊接收待验证。"}</p>}
-          <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
-        </div>
-      </Panel>
-      <Panel title="常规">
-        <div className="setup-copy">
-          <div className="segmented" aria-label="主题">
-            <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
-            <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+    <div className="settings-grid simple-settings preferences">
+      <div className="preferences-stack">
+        <Panel icon={Cable} title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
+        <Panel icon={ShieldCheck} title="项目授权">
+          <ProjectPoliciesPanel csrf={csrf} projects={work.projects} policies={policies} changed={refreshPolicies} />
+        </Panel>
+        <Panel icon={Radio} title="远程控制">
+          <div className="setup-copy">
+            <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
+            <p>飞书确认通知 {feishuApproval ? (feishuApproval.online ? "在线" : "离线") : live.state ? "未配置" : "状态待检查"}。</p>
+            {feishu?.error && <p role="alert">{feishu.error}</p>}
+            {feishu?.entry === "listening" && <p>{feishu.receive === "verified" ? "已收到授权私聊。" : "私聊接收待验证。"}</p>}
+            <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
           </div>
-          <Button onClick={advanced}>切换高级模式</Button>
-        </div>
-      </Panel>
-      <Panel title="帮助"><div className="setup-copy">
-        <TextLink to="#help">快速使用与常见问题</TextLink>
-        <Button onClick={guide}>打开首次使用引导</Button>
-      </div></Panel>
+        </Panel>
+        <Panel icon={SlidersHorizontal} title="常规">
+          <div className="setup-copy">
+            <div className="segmented" aria-label="主题">
+              <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
+              <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+            </div>
+            <Button onClick={advanced}>切换高级模式</Button>
+          </div>
+        </Panel>
+      </div>
+      <div className="preferences-stack">
+        <AssistantSettings simple work={work} live={live} act={act} />
+        <Panel icon={CircleHelp} title="帮助"><div className="setup-copy">
+          <TextLink to="#help">快速使用与常见问题</TextLink>
+          <Button onClick={guide}>打开首次使用引导</Button>
+        </div></Panel>
+      </div>
     </div>
   </>;
 }
 
 export function SetupGuide({ work, connection, live, act, addProject, close, complete }: Setup & { close(): void; complete(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const [savedAgent, setSavedAgent] = useState<string>();
   const [selectedStep, setSelectedStep] = useState<number>();
   const projectReady = work.projects.some((project) => project.scope && project.execution && !project.error);
   const assistantReady = projectReady || !!live.state?.agents.length;
@@ -89,13 +188,14 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
       {step === 0 && <AiConnection connection={connection} guided saved={() => { work.reloadProjects(); setSelectedStep(undefined); }} />}
       {step === 1 && <>
         <p>执行助手负责读取文件、修改代码、运行程序和完成实际任务。</p>
-        <p>扫描能检查本机安装情况。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
-        <LocalAgents simple act={act} />
-        <p>添加项目时选择助手即可使用默认执行设置。需要按任务选择模型时，可在高级模式编辑执行方案。</p>
+        <p>打开控制台时会自动添加支持只读权限的本机助手。Codex、DeepSeek Harness、Claude Code 和 Antigravity 的登录与授权在各自的 CLI 中完成。</p>
+        <LocalAgents simple act={act} agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} onSaved={id => { setSavedAgent(id); setSelectedStep(2); }} />
+
       </>}
       {step === 2 && <>
         <p>选择一个本机工程目录，并指定负责该项目的助手。</p>
-        <Button onClick={addProject}>添加项目</Button>
+        {savedAgent && <p role="status">已添加 {live.state?.agents.find(agent => agent.id === savedAgent)?.name ?? savedAgent}，添加项目时会为你选中。</p>}
+        <Button onClick={() => addProject(savedAgent)}>添加项目</Button>
         {!assistantReady && <p>请先添加一个执行助手。</p>}
       </>}
     </div>
@@ -112,16 +212,16 @@ export function Help({ simple }: { simple: boolean }) {
     <Heading title="帮助" />
     <div className="settings-grid simple-settings help-grid">
       <Panel title="快速开始"><ol>
-        <li>从侧栏添加项目，选择目录和执行助手。</li>
-        <li>点击新建任务，选好项目并描述要完成的事。</li>
-        <li>任务结束后，从侧栏打开任务阅读或复制结果。</li>
-        <li>有待你确认的事项时，打开侧栏的「待确认」并提交答复。</li>
-        <li>需要飞书私聊时，打开「设置 → 远程控制」查看配置方法。</li>
+        <li>从侧栏添加项目，填写名称、目录、执行助手和可选的项目描述。</li>
+        <li>在「设置 → 项目授权」或聊天栏「项目授权」中统一开启项目的可见性与执行权限。</li>
+        <li>直接在新会话窗口聊天或描述任务，统筹 AI 会自动匹配项目并分配 Fast / Strong 助手。</li>
+        <li>在同一个聊天窗口中可以连续处理不同项目的任务、查询进度，或继续、补充、停止已有任务。</li>
+        <li>需要手动指定时，可在输入框下方选择目标项目和执行档位，或从项目菜单创建单项目会话。</li>
       </ol></Panel>
       <Panel title="常见问题"><div className="setup-copy">
         <details><summary>为什么任务没有执行或一直等待？</summary><p>检查 AI 是否已配置、项目目录是否仍可访问，以及执行助手是否在线。等候期间可在任务里查看执行详情。</p></details>
         <details><summary>为什么需要确认？</summary><p>助手需要你补充信息或决定下一步。提交答复后，已配置的任务会按原流程继续。</p></details>
-        <details><summary>如何更换模型或助手？</summary><p>进入设置查看 AI 连接和执行助手。精细的任务选型可以在高级模式下配置。</p></details>
+        <details><summary>如何更换模型或助手？</summary><p>进入「设置 → 执行助手」修改助手默认值。在「项目档位」设置全局 Fast 和 Strong。需要例外时选择「项目单独设置」。普通执行组合可在高级模式的「运行设置」中管理。</p></details>
         <details><summary>如何查看详细执行过程？</summary><p>打开历史任务，点击「查看执行详情」，再选择具体执行记录。</p></details>
         <details><summary>如何启动与关闭系统？</summary><p>Windows 和 macOS 使用项目根目录的启动与关闭脚本。通过终端启动的控制台可用 Ctrl+C 停止。</p></details>
       </div></Panel>

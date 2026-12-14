@@ -31,9 +31,18 @@ try {
   for (const variable of ["ENABLED", "BASE_URL", "API_KEY", "MODEL"]) delete process.env["AUTOLOOP_ROUTER_" + variable];
 
   // Route CLI detection to a disposable stand-in even if the host has signed-in tools.
+  process.env.DSH_HOME = join(sandbox, "dsh");
+  const profile = join(process.env.DSH_HOME, "profiles", "desktop");
+  await mkdir(profile, { recursive: true });
+  await writeFile(join(profile, "cordis.patch.yml"), JSON.stringify([{ id: "llm-pi-ai", config: { providers: {
+    demo: { api: "openai-completions", baseURL: "https://example.invalid", apiKeyEnv: "DEMO_KEY",
+      models: [{ id: "demo-model", reasoningEfforts: { low: "low", high: "high" } }] }
+  } } }]));
+  const fixtureKey = "isolated-dsh-fixture-key";
+  await writeFile(join(process.env.DSH_HOME, ".credentials.yaml"), JSON.stringify({ version: 1, refs: { DEMO_KEY: fixtureKey } }), { mode: 0o600 });
   const fake = join(bin, "fake.cjs");
   await copyFile(join(import.meta.dirname, "../tests/fixtures/agy.cjs"), join(bin, "agy.cjs"));
-  await writeFile(fake, 'console.log(process.argv.includes("--version") ? "codex 1.2.3" : "--json --model --sandbox");');
+  await writeFile(fake, 'console.log(process.argv.includes("--version") ? "codex 1.2.3" : "--json --model --sandbox --approval-policy --permission-mode --session-id");');
   for (const name of ["codex", "dsh", "claude", "agy"]) {
     const entry = name === "agy" ? "agy.cjs" : "fake.cjs";
     if (process.platform === "win32") await writeFile(join(bin, name + ".cmd"), '@ECHO off\r\nnode "%~dp0\\' + entry + '" %*\r\n');
@@ -115,7 +124,15 @@ try {
   const status = (target, name) => target.locator(".topbar").getByText(name, { exact: true });
   const button = (target, name) => target.getByRole("button", { name, exact: true });
   const guide = page.getByRole("dialog", { name: "首次使用引导" });
+  const discovery = page.waitForResponse(response => response.url().endsWith("/agents/discover"));
   await page.goto(address + "#router?independent=1");
+  const scan = await (await discovery).json();
+  assert.equal(scan.needsApproval, true);
+  assert.deepEqual(scan.added.sort(), ["Codex", "DeepSeek Harness"]);
+  const before = JSON.parse(await readFile(process.env.AGENT_AUTOLOOP_RULES, "utf8")).agents;
+  assert.equal(before["codex-local"].access, "read");
+  assert.equal(before["dsh-local"].access, "read");
+  assert.equal(before["antigravity-local"], undefined);
   await guide.getByText("AI 未启用", { exact: true }).waitFor();
   await shot(page, "first-use");
   await button(guide, "稍后继续").click();
@@ -139,11 +156,23 @@ try {
   await guide.getByLabel("模型 ID").fill("fixture-model");
   await guide.getByLabel("API Key").fill(secret);
   await button(guide, "测试并保存").click();
-  await button(guide, "扫描本机助手").click();
-  const codex = guide.locator("li").filter({ has: page.getByText("Codex", { exact: true }) });
-  await button(codex, "添加助手").click();
-  await guide.getByLabel("助手名称").fill("验收助手");
-  await button(guide, "保存助手").click();
+  await guide.getByRole("button", { name: /2 添加执行助手/ }).click();
+  await guide.getByText("已添加 2 个助手").waitFor();
+  await button(guide, "编辑 Codex").click();
+  await guide.getByLabel("执行权限").selectOption("edit");
+  await shot(page, "edit-assistant");
+  await guide.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
+  await guide.getByLabel("自定义模型 ID", { exact: true }).fill("fixture-codex");
+  await guide.getByLabel("思考强度", { exact: true }).selectOption("high");
+  const editResponse = page.waitForResponse(response => response.url().endsWith("/router/agents"));
+  await button(guide, "保存修改").click();
+  const edited = await editResponse;
+  assert.ok(edited.ok());
+  await guide.getByText(/已更新「Codex」/).waitFor();
+  const stale = await page.request.post(edited.url(), { data: edited.request().postDataJSON(),
+    headers: { origin: address, "x-console-csrf": edited.request().headers()["x-console-csrf"] } });
+  assert.equal(stale.status(), 409);
+  await button(guide, "下一步").click();
   await button(guide, "添加项目").click();
   const projectDialog = page.getByRole("dialog", { name: "添加项目" });
   await projectDialog.getByLabel("项目名称").fill("配置验收项目");
@@ -152,6 +181,7 @@ try {
   await picked;
   await page.waitForFunction((value) => [...document.querySelectorAll("dialog input")].some((input) => input.value === value), workspace);
   await projectDialog.getByLabel("执行助手").locator("option[value='codex-local']").waitFor({ state: "attached" });
+  await projectDialog.getByLabel("执行助手").selectOption("codex-local");
   await button(projectDialog, "保存项目").click();
   await button(guide, "开始使用").click();
   await status(page, "已配置，待验证").waitFor(); // The registered assistant has not polled.
@@ -171,6 +201,31 @@ try {
 
   await status(page, "可以使用").click();
   await page.getByText("连接已验证", { exact: true }).waitFor();
+  const saved = page.locator(".saved-agent").filter({ hasText: "Codex" });
+  await saved.getByText("在线", { exact: true }).waitFor();
+  await saved.getByText(/fixture-codex.*high/).waitFor();
+  assert.equal(await page.locator(".agent-setup").getByRole("button", { name: /添加项目/ }).count(), 0);
+  const scanResponse = page.waitForResponse(response => response.url().endsWith("/agents/scan"));
+  await button(page, "扫描本机助手").click();
+  const scanned = (await (await scanResponse).json()).agents.filter(agent => agent.kind === "codex");
+  assert.equal(scanned.length, 1);
+  assert.deepEqual(scanned[0].registered, ["codex-local"]);
+  await page.getByText("扫描结果", { exact: true }).waitFor();
+  assert.equal(await page.locator(".agent-setup .summary-list li").filter({ hasText: /codex/i }).count(), 0);
+  const duplicate = await page.request.post(edited.url(), {
+    data: { name: "  cODeX  ", kind: "codex", worker: before["codex-local"].worker, access: "read" },
+    headers: { origin: address, "x-console-csrf": edited.request().headers()["x-console-csrf"] },
+  });
+  assert.equal(duplicate.status(), 409);
+  assert.match((await duplicate.json()).error, /同名助手/);
+  assert.equal(Object.keys(JSON.parse(await readFile(process.env.AGENT_AUTOLOOP_RULES, "utf8")).agents).length, 2);
+  await button(saved, "编辑 Codex").click();
+  await saved.locator("form").waitFor();
+  await button(page, "编辑 DeepSeek Harness").click();
+  const dsh = page.locator(".saved-agent").filter({ hasText: "DeepSeek Harness" });
+  await dsh.locator("form").waitFor();
+  assert.equal(await saved.locator("form").count(), 0);
+  await button(dsh, "取消").click();
   await shot(page, "configured-dark");
   await button(page, "切换浅色主题").click();
   await shot(page, "configured");
@@ -187,7 +242,7 @@ try {
   await button(page, "测试并保存").click();
   await page.getByText("连接测试通过，配置已生效。").waitFor();
   assert.equal(await page.getByLabel("API Key").count(), 0);
-  await button(page, "新建任务").click();
+  await page.goto(address + "#router?independent=1");
   const composer = page.getByLabel("消息");
   await composer.fill("你好");
   await button(page, "发送").click();
@@ -199,12 +254,15 @@ try {
     ["details", { summary: "摘要示例", detail: "## 检查报告\n\n| 项目 | 结果 |\n| --- | --- |\n| 验证 | 通过 |" }, "详细结果"],
     ["empty", {}, "暂无可用结果。"],
   ]) {
-    await button(page, "新建任务").click();
+    await page.goto(address + "#router?independent=1");
+    await page.reload();
     await composer.fill("调整项目 " + id);
     await button(page, "发送").click();
     await page.getByText("等待执行", { exact: true }).waitFor();
     const { job } = await worker.work({ claim: "browser-" + id, wait: 0, running: [], capacity: true });
     assert.ok(job);
+    assert.equal(job.agent.access, "edit");
+    assert.deepEqual([job.agent.model, job.agent.effort], ["fixture-codex", "high"]);
     await worker.result(job.run, job.token, { outcome: "done", ...receipt });
     if (id === "empty") await page.getByText(title, { exact: true }).waitFor();
     else await page.getByRole("heading", { name: title, exact: true }).waitFor();
@@ -223,6 +281,31 @@ try {
   await shot(phone, "mobile");
   console.log("通过。Chromium 验证首次引导、配置热更新、连接状态、任务结果和移动布局。");
   await page.getByRole("navigation").getByRole("link", { name: "Agent", exact: true }).click();
+  await button(page, "编辑 DeepSeek Harness").click();
+  const form = page.locator(".agent-setup form");
+  await form.getByLabel("DSH 供应商").selectOption({ label: "desktop · demo" });
+  await form.getByLabel("模型 ID").selectOption("demo-model");
+  assert.deepEqual(await form.getByLabel("思考强度", { exact: true }).locator("option").allTextContents(), ["使用模型默认设置", "low", "high"]);
+  await form.getByLabel("思考强度", { exact: true }).selectOption("low");
+  const registered = page.waitForResponse(res => res.url().endsWith("/router/agents"));
+  await button(form, "保存修改").click();
+  assert.ok(!(await (await registered).text()).includes(fixtureKey));
+  await page.getByText(/已更新「DeepSeek Harness」/).waitFor();
+  const rulesText = await readFile(process.env.AGENT_AUTOLOOP_RULES, "utf8");
+  assert.ok(!rulesText.includes(fixtureKey));
+  const assistant = JSON.parse(rulesText).agents["dsh-local"];
+  assert.deepEqual([assistant.model, assistant.effort], ["demo-model", "low"]);
+  assert.match(assistant.providerRef, /^[a-f0-9]{32}$/);
+  await button(page, "编辑 DeepSeek Harness").click();
+  assert.equal(await form.getByLabel("模型 ID").inputValue(), "demo-model");
+  assert.equal(await form.getByLabel("思考强度",{exact:true}).inputValue(), "low");
+  await form.getByLabel("执行权限").selectOption("edit");
+  await button(form, "保存修改").click();
+  await page.getByText(/已更新「DeepSeek Harness」/).waitFor();
+  const after = JSON.parse(await readFile(process.env.AGENT_AUTOLOOP_RULES, "utf8")).agents;
+  assert.equal(after["dsh-local"].providerRef, assistant.providerRef);
+  assert.equal(after["dsh-local"].access, "edit");
+  assert.equal(Object.keys(after).length, 2);
   await button(page, "扫描本机 Agent").click();
   const agyRow = page.locator("li").filter({ hasText: "Google Antigravity" });
   await agyRow.getByText("适配器检查通过", {exact:true}).waitFor();
@@ -232,6 +315,8 @@ try {
   assert.equal(await permission.inputValue(), "");
   assert.equal(await permission.locator("option[value=read]").count(), 0);
   await permission.selectOption("full");
+  await form.getByLabel("Antigravity 模型").selectOption("gemini-3.6-flash-low");
+  assert.equal(await form.getByLabel("思考强度").isDisabled(), true);
   await button(page, "注册 Agent").click();
   await agyRow.getByText(/已注册 antigravity-local/).waitFor();
   await shot(page, "agy-registered", "v0.4.9");
@@ -254,6 +339,13 @@ try {
   await shot(page, "agy-plan", "v0.4.9");
   await button(plan, "关闭").click();
 
+  await page.getByRole("navigation").getByRole("link", { name: "Agent", exact: true }).click();
+  await button(page, "编辑 Antigravity 验收助手").click();
+  await form.getByLabel("Antigravity 模型").selectOption("fixture-plain-model");
+  await form.getByLabel("思考强度").selectOption("medium");
+  await button(form, "保存修改").click();
+  await page.getByText(/已更新「Antigravity 验收助手」/).waitFor();
+  await button(page, "新建任务").click();
   const { createWorker } = await import("../agent-autoloop/worker/worker.ts");
   const executor = createWorker({ hub: worker, name: "browser-worker", wait: 0 });
   await composer.fill("调整项目：验证 agy 自动执行方案");

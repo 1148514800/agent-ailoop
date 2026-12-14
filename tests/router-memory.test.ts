@@ -176,3 +176,42 @@ test("a tight context budget includes escaped strings and the first history fiel
     else process.env.AUTOLOOP_ROUTER_CONTEXT_CHARS = previous;
   }
 });
+
+test("sidebar edits survive restart, preserve run links and exclude deleted conversations from both lists", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "sidebar-memory-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let store = openRouterMemory(home);
+  const independent = randomUUID();
+  const request = randomUUID();
+  try {
+    const { id } = store.create(null, null, null);
+    const { entry } = store.begin(id, request, "digest", "检查", true);
+    assert.throws(() => store.archive(id, true, true), /尚未完成/);
+    assert.equal(store.removed(id), false);
+    store.decide(request, entry.lease, "ready", null, "{}", "hub");
+    store.startDispatch(request);
+    store.complete(request, 1, 19, null);
+    assert.equal(store.list(Number.MAX_SAFE_INTEGER, "", "Run #19", false)[0].id, id);
+    assert.equal(store.sidebarTask(entry.dispatchId)?.hidden, true);
+    assert.throws(() => store.editSidebarTask(entry.dispatchId, "另一标题"), /所属的会话/);
+    store.editSidebarTask(independent, "独立任务新标题");
+    assert.throws(() => store.archive(id, true, true), /隐藏会话/);
+    store.hide(id, true);
+    const empty = store.create(null, null, null);
+    store.archive(empty.id, true, true);
+    store.close();
+    store = openRouterMemory(home);
+    assert.equal(store.removed(empty.id), true);
+    assert.equal(store.removed(id), false);
+    assert.equal(store.list(Number.MAX_SAFE_INTEGER, "", "", false).length, 0);
+    assert.equal(store.list(Number.MAX_SAFE_INTEGER, "", "", true)[0].id, id);
+    assert.equal(store.session(id)?.archived, null);
+    store.hide(id, false);
+    assert.equal(store.list(Number.MAX_SAFE_INTEGER, "", "", false)[0].id, id);
+    assert.equal(store.turn(request)?.runId, 19);
+    assert.equal(store.sidebarTask(independent)?.title, "独立任务新标题");
+    store.editSidebarTask(independent, null);
+    assert.equal(store.sidebarTask(independent)?.hidden, true);
+    assert.throws(() => store.editSidebarTask(independent, "误恢复"), /已删除/);
+  } finally { store.close(); }
+});

@@ -9,7 +9,7 @@ import { configSnapshot, dataHome, digest, eventPrefix, loadRules, metadataFile,
   readProjectMetadata, replaceConfig, ruleName, rulesFile, validProject, withProjectLock } from "./router-rule-config.ts";
 import { routerTaskPrompt } from "./router-task-prompt.ts";
 import { RouterError } from "./router.ts";
-import { isPlanRule } from "./execution-plans.ts";
+import { bindNewProjectTiers, isPlanRule } from "./execution-plans.ts";
 import { isProjectProfile } from "./router-profiles.ts";
 
 type SourceHub = Hub & { source: NonNullable<Hub["source"]> };
@@ -166,6 +166,7 @@ export function projectManagement(deps: {
         when: { source: hub.source.name, types: [eventPrefix(id) + ".direct", eventPrefix(id) + ".plan"] },
         to: agentId, cwd, parallel: 1, resume: false, prompt,
       });
+      await bindNewProjectTiers(updated, id);
       const raw = enc(updated);
       const prepared = parseRouterRules(raw);
       await deps.validateProject(prepared, id, hub.source.name);

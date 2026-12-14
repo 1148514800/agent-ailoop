@@ -16,6 +16,8 @@ import {
   openInScope,
   pauseOf,
   routingOf,
+  routerEvent,
+  replayAuthorized,
   sourceOf,
   sameExecution,
   taskOrigin,
@@ -118,13 +120,65 @@ function add(draft: Draft, table: Table, fields: Row) {
 }
 
 const ruleNamed = (draft: Draft, name: string) => ruleOf(draft.rules, name);
+// Wake an already scheduled retry when the same assistant gets its missing provider.
+// Do not enqueue an event (that would change task ownership), clear its session or reset its budget.
+function providerRepaired(draft: Draft, run: Row, rule: Rule, next: Rules) {
+  if (
+    draft.type !== "rules" ||
+    !run.attempts ||
+    run.usage ||
+    run.resume ||
+    run.manual ||
+    Date.parse(run.not_before) <= draft.now ||
+    !/^[-.\w]+: no API key for provider route "[-.\w]+";/.test(run.error ?? "") ||
+    rule.execution ||
+    rule.to !== run.agent
+  )
+    return false;
+  const before = draft.rules.agents[run.agent];
+  const after = next.agents[run.agent];
+  return (
+    !!before &&
+    !before.providerRef &&
+    !!after.providerRef &&
+    !!after.model &&
+    !before.command &&
+    !after.command &&
+    after.use === before.use &&
+    after.worker === before.worker &&
+    after.program === before.program &&
+    after.access === before.access &&
+    (!before.model || before.model === after.model) &&
+    before.effort === after.effort &&
+    JSON.stringify(draft.rules.askFirst) === JSON.stringify(next.askFirst) &&
+    JSON.stringify(ruleOf(draft.rules, run.rule)) === JSON.stringify(rule)
+  );
+}
+
+// The original event key and lane identify Router work, including older standalone submissions.
+function rejectChangedTask(draft: Draft, run: Row) {
+  const origin = taskOrigin(draft.view, run);
+  // Legacy replays could have switched source or lost the lane before upgrade.
+  const unverified =
+    !origin &&
+    (!run.lane || run.lane.startsWith("task-")) &&
+    eventsOf(draft.view, run.id).some((event) => routerEvent(event) && routingOf(event).paused.includes(run.rule));
+  if (!unverified) {
+    if (!run.continuation && !origin) return false;
+    if (sameExecution(draft.view, run, origin) && (run.continuation !== "resume" || run.resume)) return false;
+  }
+  stopRun(draft, run, "执行配置已改变", reviewSession, "继续任务前请重新核对");
+  return true;
+}
+
 function assignQueued(draft: Draft, run: Row) {
-  if (run.continuation) return;
+  if (rejectChangedTask(draft, run) || run.continuation) return;
   const config = draft.view.get("config", "rules")!;
   const rule = ruleOf(config.value as Rules, run.rule);
   if (!rule) return;
   const session = rule.to === run.agent ? {} : nulls("session", "resume");
-  put(draft, "runs", run.id, { agent: rule.to, rules_version: config.version, ...session });
+  const wake = providerRepaired(draft, run, rule, config.value) ? { not_before: draft.at } : {};
+  put(draft, "runs", run.id, { agent: rule.to, rules_version: config.version, ...session, ...wake });
 }
 const threadOf = (run: Row) => ({ rule: run.rule, lane: run.lane, grp: run.grp });
 
@@ -260,7 +314,12 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false, mana
     paused,
     sent,
   );
-  if (managed !== undefined) put(draft, "events", id, { managed });
+  const pin = paused.length && routerEvent(draft.view.get("events", id)!);
+  if (managed !== undefined || pin)
+    put(draft, "events", id, {
+      ...(managed !== undefined && { managed }),
+      ...(pin && { rules_version: draft.view.get("config", "rules")!.version }),
+    });
   if (tooDeep) {
     const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
@@ -319,6 +378,10 @@ function sweep(draft: Draft) {
   }
 }
 
+function usesProvider(rules: Rules, rule?: Rule) {
+  return rule && (rule.execution ?? rules.agents[rule.to]).providerRef;
+}
+
 function claimNext(draft: Draft, worker: string, claim: string, providers = false, continuations = false) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
@@ -330,10 +393,7 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
     if (run.state !== "queued") return false;
     const continuation = run.continuation;
     if (continuation && !continuations) return false;
-    if (continuation && (!sameExecution(draft.view, run) || (continuation === "resume" && !run.resume))) {
-      stopRun(draft, run, "执行配置已改变", "需人工核对：原执行配置或会话已改变。", "继续任务前请重新核对");
-      return false;
-    }
+    if (rejectChangedTask(draft, run)) return false;
     if (
       continuation === "resume" &&
       rows(draft.view, "runs", { state: ["claimed", "unknown"] }).some(
@@ -347,7 +407,7 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
     if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
-    if (rule.execution?.providerRef && !providers) return false;
+    if (!providers && usesProvider(draft.rules, rule)) return false;
     const agentLimit = draft.rules.agents[rule.to].maxActive;
     return (
       Date.parse(run.not_before) <= draft.now &&
@@ -360,8 +420,10 @@ function claimNext(draft: Draft, worker: string, claim: string, providers = fals
   // The same claim again means the answer got lost: it gets back the run it already has.
   const held = claimed.find((run) => run.claim === claim && workerOf(draft.view, run) === worker);
   if (held?.continuation && !continuations) return null;
-  if (held && !providers && ruleOf(configuration(draft.view, held.rules_version), held.rule)?.execution?.providerRef)
-    return null;
+  if (held && !providers) {
+    const original = configuration(draft.view, held.rules_version);
+    if (usesProvider(original, ruleOf(original, held.rule))) return null;
+  }
   const found = held ?? runs.find(claimable);
   const run = found && draft.view.get("runs", found.id);
   if (!run) return null;
@@ -412,7 +474,8 @@ function controlRun(draft: Draft, root: number, input: Row) {
   }
   const original = draft.view.get("runs", root)!;
   const { rule: name, lane } = original;
-  if (taskOrigin(draft.view, original)) taskProjection(draft.view, root, anchor, anchorKey, false);
+  if (routerEvent(draft.view.get("events", anchor)!) || taskOrigin(draft.view, original))
+    taskProjection(draft.view, root, anchor, anchorKey, false);
   const {
     active: pending,
     latest: previous,
@@ -972,6 +1035,8 @@ const CONTROL = {
     for (const id of [...events].sort((a, b) => a - b)) {
       const event = draft.view.get("events", id);
       if (!event || !JSON.parse(event.paused ?? "[]").includes(name) || taken(id)) continue;
+      if (routerEvent(event) && !replayAuthorized(draft.view, event, rule))
+        throw new Conflict("无法核对暂停时的执行配置，请人工核对后重新提交任务");
       runs.add(enqueue(draft, rule, id, rule.parallel ? event.subject : ""));
       replayed.push(id);
     }
@@ -1010,7 +1075,8 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       const run = pinQueuedContinuation(draft, queued);
       if (run.state !== "queued") continue;
       if (ruleOf(rules, run.rule)) assignQueued(draft, run);
-      else if (run.continuation) stopRun(draft, run, "rule-gone", reviewSession, "继续任务前请重新核对");
+      else if (run.continuation || taskOrigin(draft.view, run))
+        stopRun(draft, run, "rule-gone", reviewSession, "继续任务前请重新核对");
       else stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
     }
     closeOpen(draft, (key) => key.startsWith("rules:"), "改好了");

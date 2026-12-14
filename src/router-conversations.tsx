@@ -1,28 +1,56 @@
-import { ArrowUp, Bot, Folder, SlidersHorizontal } from "lucide-react";
+import { ExecutionPicker, automaticLabel, tiers, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
+import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, ShieldCheck, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
-import type { RouterProject } from "../shared/router.ts";
+import type { ProjectPolicy } from "../shared/router-global.ts";
+import type { ModelProfile, RouterProject } from "../shared/router.ts";
 import type { RouterConversation, RouterConversationPage, RouterTaskMemory, RouterTurn } from "../shared/router-memory.ts";
-import { api, messageOf } from "./data.ts";
+import { api, ApiError, messageOf } from "./data.ts";
 import { taskLabels } from "../shared/router-progress.ts";
 import { TaskSubscriptions } from "./task-subscriptions.tsx";
 import { TaskMarkdown } from "./task-markdown.tsx";
 
 const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
-type Draft = { requestId: string; content: string; executionProfile?: string };
+type Draft = { requestId: string; content: string; targetProject?: string; executionProfile?: string; executionRevision?: string };
+
+async function postMessage(session: string, csrf: string, draft: Draft, signal: AbortSignal, preview: (value: string) => void): Promise<RouterTurn> {
+  const response = await fetch("/api" + path + "/" + session + "/messages", {
+    method: "POST", credentials: "same-origin", body: JSON.stringify(draft), signal,
+    headers: { "content-type": "application/json", "x-console-csrf": csrf, accept: localStorage.getItem("autoloop-stream") === "off" ? "application/json" : "application/x-ndjson" },
+  });
+  if (!response.ok) throw new ApiError(response.status, (await response.json()).error || "消息未发送。");
+  if (!response.headers.get("content-type")?.includes("application/x-ndjson")) return response.json();
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("连接中断，尚未确认最终回复。重试将核对原消息。");
+      const lines = (pending + value).split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) {
+        const frame = JSON.parse(line);
+        if (frame.turn?.requestId === draft.requestId) return frame.turn;
+        if (typeof frame.answer === "string") preview(frame.answer);
+      }
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+}
 
 export function useConversations(csrf: string, enabled: boolean) {
   const [items, setItems] = useState<RouterConversation[]>([]);
   const [search, setSearch] = useState("");
   const [archived, setArchived] = useState(false);
   const [before, setBefore] = useState<string | null>(null);
+  const generation = useRef(0);
   const list = useCallback(async (cursor: string | null, signal?: AbortSignal) => {
+    const request = ++generation.current;
     const query = new URLSearchParams({ search, archived: archived ? "1" : "0" });
     if (cursor) query.set("before", cursor);
     const result = await api<SessionList>(path + "?" + query, { csrf, signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || request !== generation.current) return;
     setItems((old) => {
       if (!cursor) return result.items;
       const seen = new Set(old.map(item => item.id));
@@ -37,32 +65,13 @@ export function useConversations(csrf: string, enabled: boolean) {
     return () => { stop.abort(); clearTimeout(timer); };
   }, [enabled, list, search]);
   return { items, search, setSearch, archived, setArchived, before,
+    async update(id: string, body: { title: string } | { remove: true } | { hidden: boolean }) {
+      const result = await api<RouterConversation>(path + "/" + id, { csrf, body });
+      generation.current++;
+      setItems(old => "remove" in body || "hidden" in body ? old.filter(item => item.id !== id) :
+        old.map(item => item.id === id ? { ...item, title: result.title } : item));
+    },
     loadMore: () => list(before).catch(() => {}), refresh: () => list(null).catch(() => {}) };
-}
-
-export function ConversationSidebar({ list, active, projects, open }: {
-  list: ReturnType<typeof useConversations>; active: string | null; projects: RouterProject[]; open(id: string): void;
-}) {
-  const groups = new Map<string, RouterConversation[]>();
-  const names = new Map(projects.map((p) => [p.id + ":" + p.scope, p.name]));
-  for (const item of list.items) {
-    const label = item.projectId ? names.get(item.projectId + ":" + item.projectScope) ??
-      item.projectId + "（原项目）" : "普通聊天";
-    const entries = groups.get(label);
-    if (entries) entries.push(item);
-    else groups.set(label, [item]);
-  }
-  return <section className="conversation-rail" aria-label="历史会话">
-    <div className="rail-section-label">历史会话</div>
-    <input type="search" aria-label="搜索会话" placeholder="搜索会话" value={list.search} onChange={(event) => list.setSearch(event.target.value)} />
-    <label><input type="checkbox" checked={list.archived} onChange={(event) => list.setArchived(event.target.checked)} /> 已归档</label>
-    {[...groups].map(([title, entries]) => <div key={title} className="conversation-group">
-      <small>{title}</small>
-      {entries.map((item) => <button key={item.id} type="button" className="rail-command" aria-current={active === item.id ? "page" : undefined}
-        title={item.title} onClick={() => open(item.id)}>{item.title}</button>)}
-    </div>)}
-    {list.before && <button type="button" onClick={list.loadMore}>更多会话</button>}
-  </section>;
 }
 
 const actionTitle: Record<TaskActionKind, string> = {
@@ -154,6 +163,7 @@ function TaskCard({ turn, project, root, csrf, revision, policy, related }: {
     <small>{[project, access?.assistant].filter(Boolean).join(" · ")}
       {task?.runId ? <a href={"#router/" + task.runId} aria-label="打开任务详情">Run #{task.runId}</a> : "任务事件 #" + turn.eventId}
       {access?.stage && access.stage !== task?.runId && " · 当前阶段 #" + access.stage}</small>
+    {task?.assignment && <small>{task.assignment.pickedUp ? "Worker 已领取" : "计划使用"} · {task.assignment.label}</small>}
     {task?.summary && <TaskMarkdown value={task.summary} />}
     {task?.approvals.length ? <a href="#approvals">查看待确认事项</a> : null}
     {task && <button type="button" onClick={() => {
@@ -167,7 +177,7 @@ function TaskCard({ turn, project, root, csrf, revision, policy, related }: {
     {detail && cursor && <button type="button" disabled={loadingHistory} onClick={() => void loadOlder()}>加载更早的结果</button>}
     {access?.executionChanged && <p>原执行配置已改变。请用当前项目的执行方案创建关联的新任务。
       {policy === "smart" && <button type="button" onClick={() => related(access.ref)}>准备关联新任务</button>}</p>}
-    {access && <TaskSubscriptions rootRun={task?.runId ?? null} currentStage={access.stage} currentStatus={task ? taskLabels[task.status] : undefined} route={root + "/tasks/" + access.id + "/subscriptions"} csrf={csrf} canSubscribe={access.canFollowUp} />}
+    {access && policy === "smart" && <TaskSubscriptions rootRun={task?.runId ?? null} currentStage={access.stage} currentStatus={task ? taskLabels[task.status] : undefined} route={root + "/tasks/" + access.id + "/subscriptions"} csrf={csrf} canSubscribe={access.canFollowUp} />}
     {access && policy === "smart" && !control && <div className="conversation-control-buttons">
       {taskActionKindsFor(access).map((kind) => <button type="button" key={kind} onClick={() => {
         setControl(kind); setInstruction(""); setRequest(crypto.randomUUID()); setError("");
@@ -200,15 +210,19 @@ function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): T
   return actions;
 }
 
-export function ConversationPanel({ csrf, id, task, projects, selected, revision, open, changed }: {
-  task?: string | null;
-  csrf: string; id: string | null; projects: RouterProject[]; selected: string; revision: number;
-  open(id: string): void; changed(): void;
+export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task, projects, policies, openPolicies, reloadProjects, revision, open, changed }: {
+  task?: string | null; initialProject?: string | null; policies: ProjectPolicy[]; openPolicies(focus?: string): void; reloadProjects(): void;
+  csrf: string; id: string | null; projects: RouterProject[]; revision: number;
+  sidebarTitle?: string; open(id: string): void; changed(): void;
 }) {
   const [page, setPage] = useState<RouterConversationPage | null>(null);
-  const [target, setTarget] = useState(projects.some(({ id, scope, error }) => id === selected && scope && !error) ? selected : "");
+  const [target, setTarget] = useState(() => initialProject ? projects.find(({ id, scope, error }) => id === initialProject && scope && !error) : undefined);
+  const [manualMode, setManualMode] = useState(() => !!initialProject);
+  const [globalTarget, setGlobalTarget] = useState("");
+  const [globalTier, setGlobalTier] = useState<"" | ModelProfile>("");
   const [message, setMessage] = useState("");
-  const [linkedPlan, setLinkedPlan] = useState("auto");
+  const [choice, setChoice] = useState<ManualChoice>();
+  const [picker, setPicker] = useState(false);
   const [policy, setPolicy] = useState<ExecutionPolicy>("chat");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -216,18 +230,45 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
   const [error, setError] = useState("");
   const [recheck, setRecheck] = useState(0);
   const root = path + "/" + id;
+  const policySignature = policies.map(({ projectId, visible, executionValid }) => `${projectId}:${visible}:${executionValid}`).join(",");
   useEffect(() => {
-    if (!id) return;
+    if (!id || draft) return;
     const stop = new AbortController();
     void api<RouterConversationPage>(root + (task ? "?focus=" + encodeURIComponent(task) : ""), { csrf, signal: stop.signal }).then(setPage, (failure) => {
       if (!stop.signal.aborted) setError(messageOf(failure));
     });
     return () => stop.abort();
-  }, [csrf, id, root, recheck, task]);
+  }, [csrf, id, root, recheck, task, draft, policySignature]);
   const conversation = page?.conversation;
+  const isGlobal = conversation ? !!conversation.global : !manualMode;
   const currentProject = conversation
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
-    : projects.find(({ id, scope, error }) => id === target && scope && !error);
+    : manualMode ? projects.find(({ id, scope, error }) => id === target?.id && scope === target.scope && !error) : undefined;
+  const staleTarget = !id && manualMode && !!target && !currentProject;
+
+  const validProjects = projects.filter(({ scope, error }) => !!scope && !error);
+  const visibleGlobalProjects = conversation?.global
+    ? validProjects.filter(({ id }) => conversation.global!.projects.includes(id))
+    : validProjects.filter(({ id }) => policies.find((entry) => entry.projectId === id)?.visible ?? true);
+  const executableGlobalIds = conversation?.global
+    ? conversation.global.execution
+    : visibleGlobalProjects.filter(({ id }) => policies.find((entry) => entry.projectId === id)?.executionValid).map(({ id }) => id);
+  const pinnedProject = isGlobal && globalTarget ? visibleGlobalProjects.find(({ id }) => id === globalTarget) : undefined;
+  const pinnedExecutable = !!pinnedProject && executableGlobalIds.includes(pinnedProject.id);
+
+  const mode = conversation?.policy ?? policy;
+  const smart = !isGlobal && mode === "smart";
+  const pickerProject = isGlobal ? (pinnedExecutable ? pinnedProject : undefined) : (smart ? currentProject : undefined);
+  const selectedChoice = pickerProject && projectChoices(pickerProject).find(item => item.id === choice?.executionProfile);
+  const revisionForChoice = choice && pickerProject?.executionRevisions?.[choice.executionProfile];
+  const staleChoice = !!pickerProject && !!choice && (!selectedChoice || !revisionForChoice ||
+    choice.executionRevision !== revisionForChoice);
+  const tier = choice?.tier && tiers[choice.tier];
+  const ChoiceIcon = tier ? tier.icon : choice ? Bot : Sparkles;
+  const modeLabel = tier ? tier.label : choice ? "自选" : "自动匹配";
+  const selectionLabel = choice ? staleChoice ? "请重新选择执行组合" : selectedChoice ? executionLabel(selectedChoice.config) : ""
+    : pickerProject ? automaticLabel(pickerProject) : "";
+  const summary = modeLabel + " · " + selectionLabel;
 
   async function action(work: () => Promise<void>) {
     setBusy(true);
@@ -237,23 +278,72 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
     finally { setBusy(false); }
   }
 
+  const [preview, setPreview] = useState("");
+  const created = useRef<RouterConversation | null>(null);
+  const mounted = useRef(true);
+  const composer = useRef<HTMLFormElement>(null);
+  const follow = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    function scroll() { follow.current = document.documentElement.scrollHeight - innerHeight - scrollY < 120; }
+    window.addEventListener("scroll", scroll);
+    return () => { mounted.current = false; window.removeEventListener("scroll", scroll); };
+  }, []);
+  useLayoutEffect(() => {
+    if (follow.current) composer.current?.scrollIntoView({ block: "nearest" });
+  }, [preview, draft, page]);
+
+  const sending = useRef<AbortController | null>(null);
   function send(again?: Draft) {
-    const next = again ?? draft ?? { requestId: crypto.randomUUID(), content: message.trim(),
-      ...(message.startsWith("请发起独立新任务，关联任务 ") && { executionProfile: linkedPlan }) };
-    if (!next.content) return;
+    if (!again && !draft && staleChoice) return;
+    const next = again ?? draft ?? {
+      requestId: crypto.randomUUID(),
+      content: message.trim(),
+      ...(isGlobal
+        ? {
+            ...(pinnedProject && { targetProject: pinnedProject.id }),
+            ...(pinnedExecutable && choice
+              ? { executionProfile: choice.executionProfile, executionRevision: choice.executionRevision }
+              : !pinnedProject && globalTier ? { executionProfile: globalTier } : {}),
+          }
+        : smart && choice ? { executionProfile: choice.executionProfile, executionRevision: choice.executionRevision } : {}),
+    };
+    if (busy || staleTarget || !next.content) return;
+    follow.current = true;
+    composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
+    const controller = new AbortController();
+    sending.current = controller;
     setDraft(next);
+    setPreview("");
+    if (!again && !draft) setMessage("");
     void action(async () => {
-      const record = id ? null : await api<RouterConversation>(path, { csrf, body: {
-        projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat",
-      } });
-      const sessionId = record?.id ?? id;
-      if (!sessionId) return;
-      try { await api(path + "/" + sessionId + "/messages", { csrf, body: next }); }
-      finally { if (record) open(record.id); }
-      setDraft(null);
-      setMessage("");
-      setRecheck((value) => value + 1);
-      changed();
+      try {
+        if (!id && !created.current) {
+          const record = await api<RouterConversation>(path, { csrf, body: isGlobal
+            ? { unified: true }
+            : { projectId: currentProject?.id ?? null, projectScope: currentProject?.scope ?? null, policy: currentProject ? policy : "chat" } });
+          created.current = record;
+          if (mounted.current) {
+            setPage({ conversation: record, turns: [], before: null });
+            open(record.id);
+          }
+        }
+        const sessionId = id ?? created.current!.id;
+        const turn = await postMessage(sessionId, csrf, next, controller.signal, setPreview);
+        changed();
+        if (!mounted.current) return;
+        setPage(old => old && { ...old, turns: [...old.turns.filter(t => t.requestId !== turn.requestId), turn] });
+        setDraft(null);
+        setPreview("");
+      } catch (failure) {
+        setPreview("");
+        if (failure instanceof ApiError && [400, 401, 403, 404].includes(failure.status)) {
+          setDraft(null);
+          if (!again && !failure.message.includes("凭据")) setMessage(old => old || next.content);
+        }
+        if (controller.signal.aborted) throw new Error("已取消等待，提交状态待核对。可重试原消息。");
+        throw failure;
+      } finally { sending.current = null; }
     });
   }
 
@@ -275,22 +365,30 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
     return () => clearInterval(timer);
   }, [pending, recovering, busy]);
 
-  const strategy = <label><SlidersHorizontal size={15} /> <select aria-label="执行策略" value={conversation?.policy ?? policy}
-        disabled={conversation?.archived != null || (!currentProject && (conversation?.policy ?? policy) === "chat")}
-        onChange={(event) => {
-          const next = event.target.value as ExecutionPolicy;
-          if (conversation) edit({ policy: next }); else setPolicy(next);
-        }}>
-        <option value="chat">仅聊天</option><option value="smart">智能执行</option>
-      </select></label>;
-  return <section className={"conversation-panel " + (id ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
-    <header>
+  const ModeIcon = mode === "smart" ? Sparkles : MessageCircle;
+  const strategy = <label className="compose-choice mode-choice" data-smart={mode === "smart"}
+    title={!currentProject ? "选择项目后可开启智能执行" : mode === "smart" ? "根据需要交给助手执行" : "仅聊天，不执行任务"}>
+    <ModeIcon size={15} aria-hidden="true" />
+    <span aria-hidden="true">{mode === "smart" ? "智能执行" : "仅聊天"}</span>
+    <ChevronDown size={13} aria-hidden="true" />
+    <select aria-label="执行策略" value={mode}
+      disabled={busy || !!draft || staleTarget || conversation?.archived != null || (!currentProject && mode === "chat")}
+      onChange={(event) => {
+        const next = event.target.value as ExecutionPolicy;
+        setChoice(undefined);
+        if (conversation) edit({ policy: next }); else setPolicy(next);
+      }}>
+      <option value="chat">仅聊天</option><option value="smart">智能执行</option>
+    </select>
+  </label>;
+  return <section className={"conversation-panel " + (id || draft ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
+    {(id || !draft) && <header>
       {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
-      <h1>{conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
-      {!id && <p className="muted">直接聊天，或选择项目后交给助手执行。</p>}
+      <h1>{sidebarTitle ?? conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
+      {!id && <p className="muted">{isGlobal ? "直接与统筹 AI 对话，自动匹配项目并分配执行助手。" : "当前为指定项目会话，可随时切回全局统筹模式。"}</p>}
       {conversation ? <>
-        <span>{currentProject?.name ?? (conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
-        {title === null ? <button type="button" onClick={() => setTitle(conversation.title)}>重命名</button> :
+        <span>{currentProject?.name ?? (conversation.global?.unified ? "全局统筹" : conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
+        {title === null ? <button type="button" onClick={() => setTitle(sidebarTitle ?? conversation.title)}>重命名</button> :
           <form onSubmit={(event) => { event.preventDefault(); edit({ title }); }}>
             <input aria-label="会话名称" maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)} />
             <button disabled={busy || !title.trim()}>保存名称</button>
@@ -298,10 +396,13 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
         <button type="button" disabled={busy} onClick={() => edit({ archived: conversation.archived === null })}>
           {conversation.archived === null ? "归档会话" : "恢复会话"}
         </button>
+        {conversation.global?.unified && conversation.archived === null && <button type="button" disabled={busy} onClick={() => openPolicies()}>
+          项目授权（{executableGlobalIds.length}/{visibleGlobalProjects.length}）
+        </button>}
       </> : null}
       {id && conversation && !conversation.global && strategy}
-    </header>
-    {conversation?.global && conversation.archived === null && <GlobalScopeFields projects={projects} value={conversation.global} busy={busy}
+    </header>}
+    {conversation?.global && !conversation.global.unified && conversation.archived === null && <GlobalScopeFields projects={projects} value={conversation.global} busy={busy}
       save={(scope) => void action(async () => {
         await api(root + "/scope", { csrf, body: scope });
         setRecheck((value) => value + 1);
@@ -313,7 +414,7 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
       setPage({ ...previous, turns: [...previous.turns, ...page.turns] });
     })}>更早的消息</button>}
     <div className="conversation-messages">
-      {page?.turns.map((turn) => <article key={turn.requestId} className="conversation-turn">
+      {page?.turns.filter(turn => turn.requestId !== draft?.requestId).map((turn) => <article key={turn.requestId} data-request-id={turn.requestId} className="conversation-turn">
         <div className="conversation-user"><p>{turn.content}</p></div>
         {turn.relatedRef && <small>关联原任务 {turn.relatedRef}</small>}
         {turn.answer && <div className="conversation-answer"><small><Bot size={16} />Autoloop</small><TaskMarkdown value={turn.answer} /></div>}
@@ -326,10 +427,20 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
               {" · "}{new Date(at).toLocaleString()}
             </li>)}</ul>
         </details>}
+        {(turn.autoTier || turn.requestedAgent) && <small className="tier-decision"><Sparkles size={14} />
+          自动匹配 · {turn.requestedAgent === "codex" ? "已指定 Codex" : turn.autoTier === "fast" ? "简单任务" : "复杂任务"}
+          {turn.autoTier && " · " + tiers[turn.autoTier].label}
+        </small>}
         {turn.eventId !== null && <TaskCard turn={turn} project={currentProject?.name ?? conversation?.projectId ?? undefined} root={root} csrf={csrf} revision={revision + recheck}
           policy={conversation?.archived === null ? conversation.policy : "chat"}
-          related={(ref) => { setLinkedPlan("auto"); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
+          related={(ref) => { setChoice(undefined); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
         {turn.operations && <GlobalOperations items={turn.operations} projects={projects} busy={busy} archived={conversation?.archived !== null} reconsider={setMessage}
+          renderTask={(op) => <TaskCard
+            turn={{ requestId: op.id, sequence: Number(op.taskRef!.slice(1)), content: op.objective, allowExecution: true, answer: null, status: "done", created: 0, eventId: 1, runId: null }}
+            project={projects.find(({ id }) => id === op.project)?.name ?? op.project}
+            root={path + "/" + op.conversation} csrf={csrf} revision={revision + recheck}
+            policy={conversation?.archived === null && conversation.global?.execution.includes(op.project) ? "smart" : "chat"}
+            related={(ref) => { setChoice(undefined); setGlobalTarget(op.project); setMessage("请发起独立新任务，关联任务 " + ref + "。新的执行目标："); }} />}
           submit={(selected) => void action(async () => {
             await api(root + "/coordinate/" + turn.requestId, { csrf, body: selected ? { selected } : {} });
             setRecheck((value) => value + 1);
@@ -340,6 +451,8 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
             await api(root + "/actions/" + turn.action!.requestId, { csrf, body: { approve } });
             setRecheck((value) => value + 1);
           })} />}
+        {turn.executionProfile && turn.executionRevision && ["ready", "cancelled", "blocked", "error"].includes(turn.status) &&
+          <p className="muted">{pinnedLabel(currentProject ?? projects.find(({ id }) => id === turn.targetProject), turn.executionProfile, turn.executionRevision)}</p>}
         {turn.status === "thinking" && <p role="status">正在处理消息</p>}
         {["ready", "checking", "unknown", "blocked", "cancelled"].includes(turn.status) && <button type="button" disabled={busy}
           onClick={() => void action(async () => {
@@ -347,26 +460,95 @@ export function ConversationPanel({ csrf, id, task, projects, selected, revision
             setRecheck((value) => value + 1);
           })}>{turn.status === "ready" ? (turn.answer ? "确认并派发" : "继续原请求") : turn.status === "blocked" || turn.status === "cancelled" ? "重试原派发" : "核对原任务"}</button>}
         {turn.status === "error" && turn === page.turns.at(-1) && conversation?.archived === null && <button type="button" disabled={busy || !!draft}
-          onClick={() => send({ requestId: turn.requestId, content: turn.content, executionProfile: turn.executionProfile })}>重试原消息</button>}
+          onClick={() => send({ requestId: turn.requestId, content: turn.content, targetProject: turn.targetProject, executionProfile: turn.executionProfile, executionRevision: turn.executionRevision })}>重试原消息</button>}
       </article>)}
+      {draft && <div className="conversation-turn" aria-busy={busy}>
+        <div className="conversation-user"><p>{draft.content}</p></div>
+        <div className="conversation-answer" role="status">
+          <small><Bot size={16} />Autoloop</small>
+          {busy ? <><p className="live-answer">{preview || "正在思考…"}</p>
+            <button type="button" onClick={() => sending.current?.abort()}>取消等待</button></> :
+            <p>发送未确认。可以用原请求重试。 <button type="button" onClick={() => {
+              setDraft(null);
+              setError("");
+              setRecheck(value => value + 1);
+            }}>返回会话核对</button></p>}
+        </div>
+      </div>}
     </div>
-    {(!id || conversation?.archived === null) && <form className="conversation-compose" onSubmit={(event) => { event.preventDefault(); send(); }}>
-      {message.startsWith("请发起独立新任务，关联任务 ") && <label>新任务执行方案
-        <select disabled={busy || !!draft} value={linkedPlan} onChange={(event) => setLinkedPlan(event.target.value)}>
-          <option value="auto">按新任务匹配</option>
-          <option value="default">项目当前默认</option>
-          {currentProject?.plans?.filter(({ enabled }) => enabled).map(({ id, name }) => <option key={id} value={"plan:" + id}>{name}</option>)}
-        </select>
-      </label>}
-      <textarea aria-label="会话消息" placeholder={id ? "继续对话…" : "描述你的任务，或提出一个问题…"} maxLength={4000} value={message} disabled={busy || !!draft}
-        onChange={(event) => setMessage(event.target.value)} />
+    {(!id || conversation?.archived === null) && <form className="conversation-compose" ref={composer} onSubmit={(event) => { event.preventDefault(); send(); }}>
+      {pickerProject && !draft && <button type="button" className="execution-summary"
+        data-stale={staleChoice} disabled={busy} title={summary} aria-label={"选择执行助手 · " + summary}
+        onClick={() => setPicker(true)}>
+        <ChoiceIcon size={16} /><strong>{modeLabel}</strong><span>{selectionLabel}</span><ChevronDown size={14} />
+      </button>}
+      <textarea aria-label="会话消息" placeholder={id ? (isGlobal ? "继续对话、提出跨项目任务或查询进度…" : "继续对话…") : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
+        onChange={(event) => setMessage(event.target.value)}
+        onKeyDown={event => {
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          event.preventDefault();
+          if (!pending && !draft && !event.repeat) send();
+        }} />
 
-      {!id && <div className="compose-options"><label><Folder size={15} /><select aria-label="会话项目" value={target} onChange={(event) => { setTarget(event.target.value); setPolicy("chat"); }}>
-        <option value="">普通聊天（不绑定项目）</option>
-        {projects.filter(({ scope, error }) => !!scope && !error).map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
-      </select></label>{strategy}</div>}
+      {staleTarget && <small role="alert" className="workspace-warning">项目工作区已变更或暂不可用，请重新选择项目。</small>}
+      {!draft && isGlobal && <div className="compose-options">
+        <label className="compose-choice workspace-choice" data-bound={!!pinnedProject} title={pinnedProject ? "本次指定项目：" + pinnedProject.name : "由统筹 AI 自动匹配项目"}>
+          {pinnedProject ? <Folder size={16} aria-hidden="true" /> : <Sparkles size={16} aria-hidden="true" />}
+          <span aria-hidden="true">{pinnedProject ? pinnedProject.name : "自动匹配项目"}</span>
+          <ChevronDown size={13} aria-hidden="true" />
+          <select aria-label="统筹目标项目" value={pinnedProject?.id ?? ""} disabled={busy} onChange={(event) => {
+            setChoice(undefined);
+            setGlobalTier("");
+            setGlobalTarget(event.target.value);
+          }}>
+            <option value="">自动匹配项目</option>
+            {visibleGlobalProjects.map(({ id, name }) => <option value={id} key={id}>
+              {name}{executableGlobalIds.includes(id) ? "" : "（仅可见）"}
+            </option>)}
+          </select>
+        </label>
+        {!pinnedProject && executableGlobalIds.length > 0 && <label className="compose-choice mode-choice" data-smart={!!globalTier} title="默认自动按复杂度匹配 Fast / Strong，也可手动指定档位">
+          <Sparkles size={15} aria-hidden="true" />
+          <span aria-hidden="true">{globalTier ? tiers[globalTier].label : "自动选档"}</span>
+          <ChevronDown size={13} aria-hidden="true" />
+          <select aria-label="统筹执行档位" value={globalTier} disabled={busy} onChange={(event) => setGlobalTier(event.target.value as "" | ModelProfile)}>
+            <option value="">自动选档（Fast / Strong）</option>
+            <option value="fast">Fast 快速</option>
+            <option value="strong">Strong 深度</option>
+          </select>
+        </label>}
+        {(!id || conversation?.global?.unified) && <button type="button" className="compose-choice policy-trigger"
+          data-attention={validProjects.length > 0 && executableGlobalIds.length === 0}
+          disabled={busy} onClick={() => openPolicies()}>
+          <ShieldCheck size={15} aria-hidden="true" />
+          <span>{executableGlobalIds.length > 0 ? `项目授权 (${executableGlobalIds.length})` : validProjects.length > 0 ? "开启项目执行授权" : "项目授权"}</span>
+        </button>}
+      </div>}
+      {!id && !draft && !isGlobal && <div className="compose-options">
+        <label className="compose-choice workspace-choice" data-bound={!!currentProject} title={currentProject?.name ?? "选择项目工作区"}>
+          <Folder size={16} aria-hidden="true" />
+          <span aria-hidden="true">{currentProject?.name ?? "普通聊天"}</span>
+          <ChevronDown size={13} aria-hidden="true" />
+          <select aria-label="会话项目" value={staleTarget ? "!" : currentProject?.id ?? ""} onChange={(event) => {
+            const value = event.target.value;
+            setChoice(undefined);
+            if (value === "__global__") { setManualMode(false); setTarget(undefined); setPolicy("chat"); return; }
+            setTarget(projects.find(project => project.id === value));
+            setPolicy("chat");
+          }}>
+            {staleTarget && <option value="!" disabled>请重新选择工作区</option>}
+            <option value="__global__">切换全局统筹模式</option>
+            <option value="">普通聊天（不绑定项目）</option>
+            {validProjects.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+          </select>
+        </label>
+        {strategy}
+      </div>}
       <button type="submit" aria-label={draft && !busy ? "重试发送" : "发送消息"}
-        disabled={busy || pending || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
+        disabled={busy || pending || staleTarget || (staleChoice && !draft) || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
     </form>}
+    {pickerProject && picker && <ExecutionPicker key={pickerProject.scope} project={pickerProject}
+      act={(path, body) => api(path, { csrf, body })} changed={reloadProjects} selected={choice}
+      choose={value => { setChoice(value); setPicker(false); }} close={() => setPicker(false)} />}
   </section>;
 }

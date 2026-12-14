@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { World, rules } from "../sim/world.ts";
-import { configuration, taskProjection } from "../kernel/query.ts";
+import { configuration, eventOutcome, taskOrigin, taskProjection } from "../kernel/query.ts";
 import { rulesRevision } from "../protocol/rules.ts";
 
 const uuid = (n: number) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
@@ -66,6 +66,7 @@ test("over 100 stages keep their current state and page only the anchored lane",
   const live = current();
   assert.equal(live.stage.id, last);
   assert.equal(live.stage.session, "native");
+  assert.equal(live.stage.pickedUp, true);
   assert.equal(live.stage.state, "done");
   assert.equal(live.history, undefined);
   assert.throws(() => taskProjection(w.view, foreign.run, anchor, anchorKey, true));
@@ -226,4 +227,240 @@ test("a scoped successful receipt preserves subscription requests across replay 
   assert.deepEqual(requests[0].requests, result.subscribe);
   assert.equal(current().stage.session, "native");
   assert.equal(current().active.length, 0);
+});
+
+test("queued task authority is frozen across reload, worker change and restart; held claims keep their job", () => {
+  for (const [from, field, value] of [
+    ["read", "access", "full"],
+    ["read", "access", "edit"],
+    ["edit", "access", "full"],
+    ["full", "access", "read"],
+    ["read", "worker", "w2"],
+    ["read", "use", "claude"],
+    ["read", "model", "different"],
+    ["read", "providerRef", "b".repeat(32)],
+    ["read", "cwd", "/elsewhere"],
+    ["read", "askFirst", []],
+  ] as const) {
+    const { w, first, ingest } = fixture();
+    const before = structuredClone(configuration(w.view));
+    Object.assign(before.agents.a, { access: from, use: "codex" });
+    before.askFirst = ["a"];
+    w.call("rules", before);
+    const event = ingest(2);
+    const after = structuredClone(before);
+    if (field === "cwd") after.rules[0].cwd = value;
+    else if (field === "askFirst") after.askFirst = [];
+    else Object.assign(after.agents.a, { [field]: value });
+    w.call("rules", after);
+    w.restart();
+    assert.deepEqual(w.call("claimNext", "w1", "root").agent, first.agent);
+    for (const worker of ["w1", "w2"]) assert.equal(w.call("claimNext", worker, "new", true, true), null, field);
+    const row = w.view.get("runs", 2)!;
+    assert.equal(row.state, "cancelled");
+    assert.equal(taskProjection(w.view, row.id, event, "router-" + uuid(2), false).stage.pickedUp, false);
+    assert.match(row.summary, /人工核对/);
+    assert.equal(taskProjection(w.view, row.id, event, "router-" + uuid(2), false).executionMatches, false);
+  }
+});
+
+function pausedTask(ordinary = false) {
+  const w = new World();
+  const config = structuredClone(rules);
+  config.rules[0].when = { source: "app", types: ["router.task.direct"] };
+  config.agents.a = { name: "Test", worker: "w1", use: "codex", access: "read" };
+  w.call("rules", config);
+  w.call("pauseRule", "one", "owner", {});
+  const key = ordinary ? "ordinary" : "router-" + uuid(6);
+  const input = { id: key, subject: "task-" + uuid(6), type: "router.task.direct" };
+  const { event } = w.call("ingest", "app", input, !ordinary);
+  w.call("resumeRule", "one");
+  const replay = () => w.call("replayRule", "one", [event, event]);
+  const claim = (token = "claim", worker = "w1") => w.call("claimNext", worker, token, true, true);
+  const project = () => taskProjection(w.view, 1, event, key, true);
+  return { w, config, event, key, replay, claim, project };
+}
+
+test("paused Router replay keeps its anchor, history, approvals and native continuation exactly once", () => {
+  const { w, config, event, key, replay, claim, project } = pausedTask();
+  w.restart();
+  assert.equal(claim(), null);
+  assert.equal(
+    taskOrigin(w.view, { rule: "one", lane: "task-" + uuid(6), rules_version: w.view.get("config", "rules")!.version }),
+    null,
+  );
+  const other = structuredClone(config);
+  other.agents.b.name = "unrelated";
+  w.call("rules", other);
+  assert.deepEqual(replay(), { events: [event], runs: [1] });
+  w.restart();
+  assert.deepEqual(replay(), { events: [], runs: [] });
+  const outcome = eventOutcome(w.view, "app", event)!;
+  assert.deepEqual(outcome.routed, []);
+  assert.deepEqual(outcome.paused, ["one"]);
+  assert.equal(outcome.runs.length, 1);
+  assert.equal(project().stage.state, "queued");
+  assert.throws(() => taskProjection(w.view, 1, event, "other", true));
+  const first = claim();
+  assert.equal(first.subscriptionRequests, true);
+  w.finish(first.run, {
+    outcome: "done",
+    session: "native",
+    summary: "initial",
+    ask: [{ title: "Approve", text: "Proceed?", options: ["yes", "no"] }],
+  });
+  w.call("answer", project().approvals[0].id, { choice: 0 });
+  const second = claim("answer");
+  assert.equal(second.continuation, "resume");
+  assert.equal(second.session, "native");
+  w.finish(second.run, { outcome: "done", session: "native", summary: "approved" });
+  w.call("controlRun", 1, {
+    anchor: event,
+    anchorKey: key,
+    key: "resume-6",
+    kind: "resume",
+    from: second.run,
+    session: "native",
+    instruction: "verify",
+    revision: rulesRevision(configuration(w.view)),
+  });
+  const third = claim("next");
+  assert.equal(third.session, "native");
+  w.finish(third.run, { outcome: "done", session: "native", summary: "verified" });
+  w.restart();
+  assert.deepEqual(
+    project().history!.map((row) => row.summary),
+    ["verified", "approved", "initial"],
+  );
+  assert.deepEqual(replay().runs, []);
+  assert.equal(claim("duplicate"), null);
+});
+
+const replayChanges = [
+  ["access", "edit"],
+  ["access", "full"],
+  ["worker", "w2"],
+  ["use", "claude"],
+  ["model", "other"],
+  ["effort", "high"],
+  ["providerRef", "b".repeat(32)],
+  ["to", "b"],
+  ["cwd", "/other"],
+  ["askFirst", ["a"]],
+] as const;
+
+for (const when of ["before", "after"]) {
+  test("Router authority changes " + when + " paused replay never authorize a new Job", () => {
+    for (const [field, value] of replayChanges) {
+      const { w, config, event, replay, claim, project } = pausedTask();
+      if (when === "after") replay();
+      const next = structuredClone(config);
+      if (field === "to" || field === "cwd") Object.assign(next.rules[0], { [field]: value });
+      else if (field === "askFirst") Object.assign(next, { askFirst: value });
+      else Object.assign(next.agents.a, { [field]: value });
+      w.call("rules", next);
+      w.restart();
+      if (when === "before") {
+        assert.throws(replay, /重新提交/, field);
+        assert.equal(eventOutcome(w.view, "app", event)!.runs.length, 0);
+      } else {
+        assert.equal(claim(), null, field);
+        assert.equal(claim("other", "w2"), null, field);
+        assert.equal(project().stage.state, "cancelled");
+        assert.match(project().stage.summary, /人工核对/);
+        assert.deepEqual(replay().runs, []);
+      }
+    }
+  });
+}
+
+test("a replayed claim retains its assignment while a retry cannot borrow new permissions", () => {
+  const { w, config, replay, claim, project } = pausedTask();
+  replay();
+  const held = claim();
+  const next = structuredClone(config);
+  next.agents.a.access = "full";
+  w.call("rules", next);
+  w.restart();
+  assert.deepEqual(claim().agent, held.agent);
+  w.finish(held.run, { outcome: "failed", error: "temporary" });
+  w.advance(86400000);
+  assert.equal(claim("retry"), null);
+  assert.match(project().stage.summary, /人工核对/);
+});
+
+test("paused replay without a receipt version needs review even when queued by an older Hub", () => {
+  for (const queued of [false, true]) {
+    const { w, replay, claim, event } = pausedTask();
+    if (queued) replay();
+    w.log = structuredClone(w.log);
+    for (const fact of w.log)
+      for (const change of fact.changes)
+        if (change.table === "events" && change.row?.id === event) delete change.row!.rules_version;
+    w.restart();
+    if (!queued) assert.throws(replay, /重新提交/);
+    assert.equal(claim(), null);
+  }
+});
+
+test("paused flags, wrong sources and fabricated replay links cannot establish task identity", () => {
+  for (const patch of [
+    { source: "other" },
+    { routed: "[]" },
+    { key: "wrong" },
+    { sent: 0 },
+    { type: "router.other" },
+    { subject: "task-" + uuid(7) },
+  ]) {
+    const { w, replay, project, event } = pausedTask();
+    replay();
+    w.log = structuredClone(w.log);
+    for (const fact of w.log)
+      for (const change of fact.changes)
+        if (change.table === "events" && change.row?.id === event) Object.assign(change.row!, patch);
+    w.restart();
+    assert.throws(project, /原始任务/);
+  }
+});
+
+test("a skipped Router event cannot borrow a different run or a manually started lane", () => {
+  for (const patch of [{ lane: "task-" + uuid(7) }, { manual: 1 }, { rule: "two" }]) {
+    const { w, replay, project } = pausedTask();
+    replay();
+    w.log = structuredClone(w.log);
+    for (const fact of w.log)
+      for (const change of fact.changes)
+        if (change.table === "runs" && change.row?.id === 1) Object.assign(change.row!, patch);
+    w.restart();
+    assert.throws(project, /原始任务/);
+  }
+});
+
+test("a paused replay waiting for retry remains pinned across a restart", () => {
+  const { w, replay, claim, config, project } = pausedTask();
+  replay();
+  const held = claim();
+  w.finish(held.run, { outcome: "failed", error: "temporary" });
+  assert.equal(project().stage.state, "queued");
+  w.restart();
+  const changed = structuredClone(config);
+  changed.agents.a.access = "edit";
+  w.call("rules", changed);
+  w.restart();
+  w.advance(86400000);
+  assert.equal(claim("retry"), null);
+  assert.match(project().stage.summary, /人工核对/);
+  assert.deepEqual(replay().runs, []);
+});
+
+test("ordinary replay keeps independent hot reload semantics", () => {
+  const { w, config, replay, claim } = pausedTask(true);
+  const next = structuredClone(config);
+  next.agents.a.access = "edit";
+  w.call("rules", next);
+  replay();
+  const latest = structuredClone(next);
+  latest.agents.a.access = "full";
+  w.call("rules", latest);
+  assert.equal(claim().agent.access, "full");
 });
