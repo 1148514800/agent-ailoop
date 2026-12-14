@@ -30,7 +30,7 @@ export async function streamDecision(response: Response, preview: (answer: strin
   if (!reader) throw invalid();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let pending = "", raw = "", size = 0, stopped = false;
-  function frame(block: string) {
+  async function frame(block: string) {
     const data = block.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
     if (!data) return false;
     if (data.trim() === "[DONE]") return true;
@@ -41,14 +41,20 @@ export async function streamDecision(response: Response, preview: (answer: strin
     // Some compatible servers omit the empty delta on the final stop frame.
     const delta = choice.delta ?? (choice.finish_reason === "stop" && !choice.message && !choice.tool_calls && !choice.function_call ? {} : null);
     if (typeof delta !== "object" || Array.isArray(delta)) throw invalid();
-    if (packet.choices.length !== 1 || !delta || delta.tool_calls?.length || delta.function_call ||
-        (choice.finish_reason != null && choice.finish_reason !== "stop")) throw invalid();
+    // Compatible gateways may serialize empty protobuf defaults on every frame.
+    const fn = delta?.function_call;
+    const emptyFunction = fn && typeof fn === "object" && !Array.isArray(fn) &&
+      Object.entries(fn).every(([key, value]) => (key === "name" || key === "arguments") && value === "");
+    if (packet.choices.length !== 1 || !delta ||
+        (delta.tool_calls != null && (!Array.isArray(delta.tool_calls) || delta.tool_calls.length)) ||
+        (fn != null && !emptyFunction) ||
+        (choice.finish_reason != null && choice.finish_reason !== "" && choice.finish_reason !== "stop")) throw invalid();
     if (delta.content != null) {
       if (stopped || typeof delta.content !== "string") throw invalid();
       raw += delta.content;
       if (raw.length > 32768) throw invalid();
       const answer = answerPrefix(raw);
-      if (answer) preview(answer);
+      if (answer) await preview(answer);
     }
     if (choice.finish_reason === "stop") stopped = true;
     return false;
@@ -62,7 +68,7 @@ export async function streamDecision(response: Response, preview: (answer: strin
       const blocks = pending.split(/\r?\n\r?\n/);
       pending = done ? "" : blocks.pop()!;
       for (const block of blocks) {
-        if (frame(block)) {
+        if (await frame(block)) {
           if (!stopped) throw invalid();
           return raw;
         }

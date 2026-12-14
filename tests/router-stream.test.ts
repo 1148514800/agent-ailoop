@@ -53,3 +53,38 @@ test("SSE metadata, comments and a stop-only terminal frame are supported", asyn
   assert.equal(await streamDecision(new Response(data + end), assert.fail), decision);
   await assert.rejects(streamDecision(new Response(data + end.replace('"stop"', '"length"')), assert.fail));
 });
+
+test("global chat streams only answers, rejects interruptions and cancellation, and accepts JSON fallback", async (t) => {
+  const { classifyGlobal } = await import("../server/router-global.ts");
+  const config = { endpoint: new URL("https://fixture.invalid/v1/chat/completions"), model: "test", key: "fake" };
+  const reply = '{"action":"reply","answer":"彩虹"}';
+  const stream = (text: string) => new Response(text, { headers: { "content-type": "text/event-stream" } });
+  const previews: string[] = [];
+  let response = stream(frame(reply.slice(0, -3)) + frame(reply.slice(-3), "stop"));
+  const mock = t.mock.method(globalThis, "fetch", async (_: URL, options: RequestInit) => {
+    assert.equal(JSON.parse(String(options.body)).stream, true);
+    return response;
+  });
+  const ask = (signal = new AbortController().signal) => classifyGlobal(config, "测试", "{}", [], [], signal, [],
+    async value => { previews.push(value); });
+  assert.deepEqual(await ask(), JSON.parse(reply));
+  assert.deepEqual(previews, ["彩", "彩虹"]);
+  response = stream(frame(reply.slice(0, -3)));
+  await assert.rejects(ask());
+  await assert.rejects(ask(AbortSignal.abort()), /取消/);
+  assert.equal(mock.mock.calls.length, 2);
+  response = Response.json({ choices: [{ message: { content: reply } }] });
+  assert.deepEqual(await ask(), JSON.parse(reply));
+  response = stream(frame('{"action":"query","scope":"all"}', "stop"));
+  previews.length = 0;
+  assert.equal((await ask()).action, "query");
+  assert.deepEqual(previews, []);
+});
+
+test("empty compatible gateway placeholders are inert but actual function calls never pass", async () => {
+  const data = (content: string, finish_reason: string, function_call?: object) =>
+    "data: " + JSON.stringify({ choices: [{ delta: { content, tool_calls: [], function_call }, finish_reason }] }) + "\n\n";
+  const run = (fn: object) => streamDecision(new Response(data(start, "") + data('ok"}', "stop", fn)), () => {});
+  assert.equal(await run({ name: "", arguments: "" }), start + 'ok"}');
+  for (const fn of [{ name: "run" }, { arguments: "{}" }, { other: "" }]) await assert.rejects(run(fn));
+});

@@ -21,7 +21,7 @@ export function useProjectPolicies(csrf: string, key: string) {
   return { policies, refresh };
 }
 
-type PolicyDraft = { projectId: string; visible: boolean; allowExecution: boolean; description: string };
+type PolicyDraft = { expected: number; action?: "grant" | "revoke"; projectId: string; visible: boolean; allowExecution: boolean; description: string };
 
 export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, changed }: {
   csrf: string; projects: RouterProject[]; policies: ProjectPolicy[]; focusProject?: string; changed(): void;
@@ -30,7 +30,7 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
   const items = focusProject ? valid.filter(({ id }) => id === focusProject) : valid;
   const initial = (list: RouterProject[]) => Object.fromEntries(list.map(({ id }) => {
     const saved = policies.find((entry) => entry.projectId === id);
-    return [id, { projectId: id, visible: saved ? saved.visible : true, allowExecution: saved ? saved.executionValid : false, description: saved?.description ?? "" }];
+    return [id, { projectId: id, expected: saved?.updated ?? 0, visible: saved ? saved.visible : true, allowExecution: saved ? saved.executionValid : false, description: saved?.description ?? "" }];
   }));
   const [drafts, setDrafts] = useState<Record<string, PolicyDraft>>(() => initial(items));
   const [busy, setBusy] = useState(false);
@@ -43,7 +43,7 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
     if (busy || !entries.length) return;
     setBusy(true); setError(""); setNotice("");
     try {
-      await api("/router/conversations/project-policies", { csrf, body: { items: entries } });
+      await api("/router/conversations/project-policies", { csrf, body: { items: entries.map(({ allowExecution: _, ...entry }) => entry) } });
       setNotice("项目授权已保存，所有全局统筹会话已即时生效。");
       changed();
     } catch (failure) { setError(messageOf(failure)); }
@@ -55,7 +55,7 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
     <p className="muted">统一管理项目对全局统筹 AI 的可见性、执行权限及项目描述。设置后所有全局统筹会话自动生效，无需逐个会话重复授权。</p>
     {items.map((project) => {
       const saved = policies.find((entry) => entry.projectId === project.id);
-      const draft = drafts[project.id] ?? { projectId: project.id, visible: true, allowExecution: false, description: "" };
+      const draft = drafts[project.id] ?? { projectId: project.id, expected: 0, visible: true, allowExecution: false, description: "" };
       const update = (patch: Partial<PolicyDraft>) => setDrafts((old) => ({ ...old, [project.id]: { ...draft, ...patch } }));
       const staleGrant = !!saved?.allowExecution && !saved.executionValid;
       return <div className="policy-card" key={project.id}>
@@ -67,10 +67,10 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
         <div className="policy-toggles">
           <label><input type="checkbox" disabled={busy} checked={draft.visible} onChange={(e) => {
             const visible = e.target.checked;
-            update({ visible, allowExecution: visible ? draft.allowExecution : false });
+            update({ visible, action: visible ? draft.action : "revoke", allowExecution: visible ? draft.allowExecution : false });
           }} />统筹可见</label>
           <label><input type="checkbox" disabled={busy || !draft.visible} checked={draft.allowExecution} onChange={(e) => {
-            update({ allowExecution: e.target.checked });
+            update({ action: e.target.checked ? "grant" : "revoke", allowExecution: e.target.checked });
           }} />允许统筹执行</label>
         </div>
         <label className="field">项目描述（可选，帮助 AI 自动匹配项目）
@@ -83,7 +83,10 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status" className="muted">{notice}</p>}
     <div className="dialog-actions">
-      <Button variant="primary" busy={busy} disabled={busy} onClick={() => void save(items.map(({ id }) => drafts[id]).filter(Boolean))}>
+      <Button variant="primary" busy={busy} disabled={busy} onClick={() => void save(items.map(({ id }) => drafts[id]).filter((item) => {
+        const saved = policies.find((entry) => entry.projectId === item?.projectId);
+        return item && (item.action || item.description !== (saved?.description ?? "") || item.visible !== (saved?.visible ?? true));
+      }))}>
         保存项目授权
       </Button>
     </div>

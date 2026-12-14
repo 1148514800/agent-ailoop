@@ -57,7 +57,7 @@ export function RouterProjectDialog({ act, close, added, simple, preferredAgent,
       try {
         const { projectId } = await act<{ projectId: string }>("/router/projects", { name, directory: dir, agentId });
         if (description || allowExecution) {
-          await act("/router/conversations/project-policies", { projectId, visible: true, allowExecution, description }).catch(() => {});
+          await act("/router/conversations/project-policies", { projectId, visible: true, expected: 0, action: allowExecution ? "grant" : undefined, description });
         }
         added(projectId);
       } catch (error) { setError(messageOf(error)); setSaving(false); }

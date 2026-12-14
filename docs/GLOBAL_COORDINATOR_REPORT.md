@@ -40,3 +40,35 @@
 | Worker 异常退出与恢复 | `npm run test:worker-runtime` | PASS |
 
 当前保持 **v1.0.0 RC2**，等待审核。
+
+## 2026-12-14 最终收口验收
+
+从 GitHub 功能分支 `fix/live-chat-agent-setup` 的 `d56be4a` 拉取。保持 v1.0.0 RC2。本节记录增量验证，原有未提交的 Antigravity 适配器修改未纳入。
+
+### 问题与修复
+
+1. 全局卡片引用派生项目会话。旧实现只撤回全局提案，派生会话仍可能处于智能执行。现在由 `server/router-global-store.ts`、`router-memory-store.ts` 和 `router-memory.ts` 统一处理撤权、旧数据核对、任务控制与事件订阅，保留独立项目授权及已提交的 Hub 事实。卡片在无权时隐藏订阅入口。
+2. 原表单整批回写权限，改描述也可能重绑目录。`src/router-global.tsx` 与 `router-project-dialog.tsx` 改用显式授权动作和版本比较。旧页面、过期写入和并发第二次提交无法恢复执行权。未新增表或数据库版本。
+3. 原关联查找限定当前会话，统筹模型没有使用流式回调。现在按可见项目与原 Hub 核对引用，为新任务单独选案并持久化关联。`server/router-global.ts`、`router-stream.ts`、`router-memory.ts` 和 `src/router-conversations.tsx` 实现预览、取消与同编号恢复。真实网关存在空结束标记和空函数占位，已兼容。非空调用和残缺决策仍拒绝。
+
+### 真实环境记录
+
+在 macOS 上用本机配置的 `deepseek-v4.1-flash`、真实 Console HTTP 接口、临时 Hub 和真实 Worker 完成同一统一会话验收。使用已登记项目的原路径与方案，在隔离副本将 Codex 收紧为只读，按现有助手更新逻辑重新生成测试副本的方案指纹，仅在副本中授予和撤销权限。没有改动正式配置、历史、项目授权或运行服务。以下编号仅属于临时中台。
+
+| 操作 | 观察结果 |
+| --- | --- |
+| 普通问答 | 彩虹成因直接回答。最终一轮收到 6 次预览和 111 字符终答，无 Run。 |
+| T3，agent-autoloop-console | 自动 Fast，Codex，gpt-6.1-terra，low。Run 1 实际读取 package.json，核对 node --test 入口，回传 134 字符正文。 |
+| T5，Autoloop测试 | 自动 Strong，Codex，gpt-6.2-astra，high。Run 2 先说明检查计划，读取 hello_world.py，使用 Python 只读分析，报告入口、异常和可测试性，回传 436 字符正文。 |
+| 查询及补充 | 查询包含 T3 与 T5。任务接口均返回 done。补充核对构建命令产生 Run 3，原生会话与 Run 1 相同并已完成。 |
+| 继续和停止 | T3 继续请求获接收，Run 4 在领取前停止，Hub 返回 cancelled。此次未以真实进程验证运行中强制停止。 |
+| 撤权 | 测试副本撤销 default 执行授权后，原派生会话变为 chat，原全局窗口继续 T3 产生 0 项操作。 |
+
+早期测试遇到连接重置及网关占位字段不兼容。核对原请求并修正解析后完成上述链路。外部网络仍可能中断。真实链路通过本机 HTTP 客户端操作，浏览器回归另用受控模型和回执。未调用远程 DSH，未对生产服务进行测试。临时 Hub 和 Worker 数据已清理。
+
+### 自动化与交付边界
+
+- Console 和 Hub 类型检查、Vite 生产构建通过。Console 全量 139 项，133 通过，6 跳过。Hub 全量 849 项，827 通过，22 跳过，包含随机故障与状态机测试。跳过项未计为通过。
+- `tests/router-global.test.ts`、`tests/router-stream.test.ts` 共 17 项通过。覆盖并发授权、旧页面拒绝、目录替换、未派发提案、排队控制和订阅撤销、重开数据库、独立会话、跨项目关联、重复请求与未知回执，以及上游流式兼容和失败处理。
+- Chromium 使用独立项目与临时数据，覆盖全局窗口、任务卡片、跨项目、取消、断流原编号重试、Hub 重启、审批以及 Watchdog 恢复。远端三平台验收以本次提交对应 GitHub Actions 的 check 运行记录为准。
+- 无 schema 迁移。升级时需同步更新网页与 Console。若退回旧代码，旧版本不具备本次授权保护，应暂停统筹执行。保留原始任务和回执，不自动重放。未合并、发布或部署公网。

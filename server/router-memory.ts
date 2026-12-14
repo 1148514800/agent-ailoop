@@ -4,7 +4,7 @@ import type { PauseEvidence } from "../shared/watchdog.ts";
 import { createProactive, proactivePlan } from "./router-proactive.ts";
 import { classifyGlobal, globalRecall, planData, recallRows, selectGlobalPlan, statusLine, taskPage, taskView, visibleOperation } from "./router-global.ts";
 import { memoryDates } from "./router-memory-search.ts";
-import { computeUnifiedScope, type Grant, type StoredProjectPolicy } from "./router-global-store.ts";
+import type { Grant, StoredProjectPolicy } from "./router-global-store.ts";
 import type { GlobalOperationInput, MemorySource, ProjectPolicy } from "../shared/router-global.ts";
 import { consumeRouterFacts } from "./router-facts.ts";
 import { createRouterEvents, parseEventRoutes } from "./router-events.ts";
@@ -207,7 +207,7 @@ export function createRouterMemory(options: {
     const isGlobal = !!database.global.scope(record.id);
     if (isGlobal && database.global.isUnified(record.id)) {
       const state = await unifiedState(signal);
-      if (database.global.syncUnified(record.id, state.unified.projects, state.unified.grants)) {
+      if (database.global.syncUnified(record.id, state.bindings)) {
         record = session(record.id);
       }
     }
@@ -225,8 +225,8 @@ export function createRouterMemory(options: {
     const content = cleanMemory(original, privateValues);
     if (content !== original) throw new RouterError(400, "消息包含可能的凭据，请移除后重试。");
     const related = /^请发起独立新任务，关联任务 (T[1-9]\d*)。新的执行目标：([\s\S]*)$/u.exec(content);
-    const originalTask = related && explicitTask(record, related[1], MAX);
-    if (related && (!originalTask?.runId || !related[2].trim())) {
+    const originalTask = related && !isGlobal ? explicitTask(record, related[1], MAX) : undefined;
+    if (related && ((!isGlobal && !originalTask?.runId) || !related[2].trim())) {
       throw new RouterError(400, "请核对本会话关联的原任务并填写新的执行目标。");
     }
     const profile = body.executionProfile ?? "auto";
@@ -282,7 +282,7 @@ export function createRouterMemory(options: {
       try {
         const global = database.global.scope(record.id);
         if (global) return await globalMessage(record, entry, global.projects, signal, privateValues,
-          { targetProject, profile: selectedProfile, revision });
+          { targetProject, profile: selectedProfile, revision, related: related ? Number(related[1].slice(1)) : undefined }, preview);
         const constraint = /^(?:保存工作约束[：:]\s*([\s\S]+)|清除工作约束)$/u.exec(content);
         if (constraint) {
           await project(record);
@@ -325,7 +325,6 @@ export function createRouterMemory(options: {
         const constraints = record.projectId && record.projectScope && record.directoryIdentity ?
           database.global.constraints([{ id: record.projectId, scope: record.projectScope, identity: record.directoryIdentity }]) : [];
         const context = buildRouterContext({ turns: previous, tasks, history, constraints, secrets: privateValues, model: config.model, allowExecution: allowed && !!record.projectId });
-        // Global recall requires a final scope check and bypasses this preview path.
         let sent = "", lastPreview = -Infinity;
         if (preview) context.preview = (answer) => {
           if (signal.aborted || performance.now() - lastPreview < 32) return;
@@ -421,7 +420,6 @@ export function createRouterMemory(options: {
     const bindings = await readBindings(catalog);
     const stored = db().global.projectPolicies();
     const policyMap = new Map(stored.map((item) => [item.projectId, item]));
-    const unified = computeUnifiedScope(bindings, policyMap);
     const policies: ProjectPolicy[] = catalog.map(({ id }) => {
       const policy = policyMap.get(id);
       const binding = bindings.find((b) => b.id === id);
@@ -430,11 +428,11 @@ export function createRouterMemory(options: {
       const executionValid = visible && allowExecution && !!binding && policy?.scope === binding.scope && policy?.identity === binding.identity;
       return { projectId: id, visible, allowExecution, executionValid, description: policy?.description ?? "", updated: policy?.updated ?? 0 };
     });
-    return { catalog, bindings, policyMap, unified, policies };
+    return { catalog, bindings, policyMap, policies };
   }
 
   async function globalMessage(record: MemorySession, row: StoredTurn, projects: string[], signal: AbortSignal, privateValues: string[],
-    manual?: { targetProject?: string; profile: string; revision?: string }) {
+    manual?: { targetProject?: string; profile: string; revision?: string; related?: number }, preview?: (text: string) => void) {
     const database = db();
     const identity = facts.current();
     const finish = (answer: string) => {
@@ -456,6 +454,10 @@ export function createRouterMemory(options: {
     checkScope();
     const bindings = await readBindings(catalog);
     checkScope();
+    const linked = manual?.related ? database.global.explicit(manual.related, projects, bindings) : undefined;
+    if (manual?.related !== undefined && (!linked?.run || linked.archived !== null || linked.identity !== await options.router.memoryTarget())) {
+      throw new RouterError(409, "原任务绑定或中台已变更，无法关联。");
+    }
     const registry = { projects: bindings.map(({ id }) => id), bindings, identity };
     const query = (filters: Partial<Parameters<typeof taskPage>[1]> = {}) =>
       taskPage(database, { ...registry, before: MAX, limit: 12, ...filters }, privateValues);
@@ -588,16 +590,6 @@ export function createRouterMemory(options: {
     checkScope();
     signal.throwIfAborted();
     const visibleIds = visible.map(({ id }) => id).filter((id) => cleanMemory(id, privateValues) === id);
-    const decision = await (options.globalModel ?? classifyGlobal)(config, row.content,
-      JSON.stringify(redactData(context, privateValues)),
-      offered.map(({ id }) => id).filter((id) => cleanMemory(id, privateValues) === id),
-      context.tasks.map(({ ref }) => ref), signal, visibleIds);
-    signal.throwIfAborted();
-    privateValues.push(...await secrets());
-    checkScope();
-    if (JSON.stringify(await readBindings(catalog)) !== bindingProof) throw new RouterError(409, "项目绑定已变更，请重新提交。");
-    checkScope();
-    signal.throwIfAborted();
     const availableSources: MemorySource[] = [
       ...context.tasks.map(({ ref, project, session, updated }) => ({ kind: "task" as const, ref, project, session, at: updated })),
       ...context.history.map(({ sequence, project, session, created }) => ({ kind: "message" as const, ref: "消息 " + sequence, project, session, at: created })),
@@ -605,6 +597,32 @@ export function createRouterMemory(options: {
       ...prior.filter((entry) => context.conversation.some(({ sequence }) => sequence === entry.sequence))
         .flatMap(({ sources }) => JSON.parse(sources) as MemorySource[]),
     ];
+    let sent = "", lastPreview = -Infinity;
+    const publish = preview && (async (answer: string) => {
+      if (signal.aborted || performance.now() - lastPreview < 50) return;
+      checkScope();
+      const safe = safePrefix(answer, [...privateValues, ...eventKeys()]);
+      if (safe.length <= sent.length || !safe.isWellFormed()) return;
+      if (JSON.stringify(await readBindings(catalog)) !== bindingProof ||
+          availableSources.some(({ session }) => database.session(session)?.archived !== null)) {
+        throw new RouterError(409, "项目或历史来源已变更，请重新提交。");
+      }
+      checkScope();
+      signal.throwIfAborted();
+      sent = safe;
+      lastPreview = performance.now();
+      preview(safe);
+    });
+    const decision = await (options.globalModel ?? classifyGlobal)(config, row.content,
+      JSON.stringify(redactData(context, privateValues)),
+      offered.map(({ id }) => id).filter((id) => cleanMemory(id, privateValues) === id),
+      context.tasks.map(({ ref }) => ref), signal, visibleIds, publish);
+    signal.throwIfAborted();
+    privateValues.push(...await secrets());
+    checkScope();
+    if (JSON.stringify(await readBindings(catalog)) !== bindingProof) throw new RouterError(409, "项目绑定已变更，请重新提交。");
+    checkScope();
+    signal.throwIfAborted();
     if (availableSources.some(({ session: source }) => database.session(source)?.archived !== null)) {
       throw new RouterError(409, "历史来源已归档，请重新提交。");
     }
@@ -613,6 +631,9 @@ export function createRouterMemory(options: {
     if ("answer" in decision) {
       remember(availableSources);
       return finish(cleanMemory(decision.answer, privateValues));
+    }
+    if (linked && (decision.action !== "coordinate" || decision.operations.length !== 1 || decision.operations[0].kind !== "execute")) {
+      throw new RouterError(409, "请明确关联新任务的执行目标。");
     }
     if (decision.action === "query") {
       if ("scope" in decision) return list();
@@ -652,8 +673,11 @@ export function createRouterMemory(options: {
     if (availableSources.some(({ session: source }) => database.session(source)?.archived !== null)) throw new RouterError(409, "历史来源已归档，请重新提交。");
     checkScope();
     signal.throwIfAborted();
+    if (linked && (linked.identity !== hubIdentity || database.session(linked.session)?.archived !== null)) {
+      throw new RouterError(409, "原任务已归档或中台已变更。");
+    }
     database.global.propose(record.id, row.requestId, row.lease, record.policyRevision, operations.map((op) => ({
-      ...op, hubIdentity: op.target ? database.turn(op.target)?.hubIdentity ?? undefined : hubIdentity,
+      ...op, ...(linked && { related: linked.id }), hubIdentity: op.target ? database.turn(op.target)?.hubIdentity ?? undefined : hubIdentity,
     })));
     const saved = database.turn(row.requestId)!;
     if (saved.status === "done") remember(availableSources);
@@ -783,16 +807,16 @@ export function createRouterMemory(options: {
         const privateValues = await secrets();
         const now = Date.now();
         const seen = new Set<string>();
-        const entries: StoredProjectPolicy[] = list.map((raw) => {
+        const entries: (StoredProjectPolicy & { expected: number })[] = list.map((raw) => {
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new RouterError(400, "项目授权参数无效。");
           const item = raw as Record<string, unknown>;
-          requireFields(item, "projectId", "visible", "allowExecution", "description");
+          requireFields(item, "projectId", "visible", "action", "expected", "description");
           if (!validProject(item.projectId) || seen.has(item.projectId) ||
-              typeof item.visible !== "boolean" || typeof item.allowExecution !== "boolean") {
+              typeof item.visible !== "boolean" || (item.action !== undefined && item.action !== "grant" && item.action !== "revoke")) {
             throw new RouterError(400, "项目授权参数无效。");
           }
           seen.add(item.projectId);
-          if (item.allowExecution && !item.visible) throw new RouterError(400, "启用执行授权的项目必须先设为可见。");
+          if (item.action === "grant" && !item.visible) throw new RouterError(400, "启用执行授权的项目必须先设为可见。");
           const existing = state.policyMap.get(item.projectId);
           const description = item.description === undefined ? (existing?.description ?? "") : (() => {
             if (typeof item.description !== "string" || !item.description.isWellFormed() ||
@@ -804,12 +828,17 @@ export function createRouterMemory(options: {
             return clean;
           })();
           const binding = state.bindings.find((b) => b.id === item.projectId);
-          if (item.allowExecution && !binding) throw new RouterError(409, "项目目录当前不可用，无法开启执行授权。");
+          const expected = existing?.updated ?? 0;
+          if (item.expected !== expected) throw new RouterError(409, "项目授权已变更，请刷新后重新确认。");
+          const grant = item.action === "grant";
+          const retain = item.visible && item.action === undefined && existing?.allowExecution === 1;
+          if (grant && !binding) throw new RouterError(409, "项目目录当前不可用，无法开启执行授权。");
           if (!binding && !state.catalog.some(({ id }) => id === item.projectId)) throw new RouterError(409, "找不到该项目，请刷新项目列表。");
           return {
-            projectId: item.projectId, visible: Number(item.visible), allowExecution: Number(item.allowExecution),
-            scope: item.allowExecution ? binding!.scope : null, identity: item.allowExecution ? binding!.identity : null,
-            description, updated: now,
+            projectId: item.projectId, visible: Number(item.visible), allowExecution: Number(grant || retain),
+            scope: grant ? binding!.scope : retain ? existing.scope : null,
+            identity: grant ? binding!.identity : retain ? existing.identity : null,
+            description, expected, updated: Math.max(now, expected + 1),
           };
         });
         db().global.saveProjectPolicies(entries, state.bindings);
@@ -861,7 +890,7 @@ export function createRouterMemory(options: {
       if (body.unified === true) {
         requireFields(body, "unified");
         const state = await unifiedState(signal);
-        return publicSession(db().createUnified(state.unified.projects, state.unified.grants));
+        return publicSession(db().createUnified(state.bindings));
       }
       if (Object.hasOwn(body, "globalProjects")) {
         requireFields(body, "globalProjects");
@@ -940,7 +969,7 @@ export function createRouterMemory(options: {
       let current = record;
       if (db().global.isUnified(current.id) && current.archived === null) {
         const state = await unifiedState(signal);
-        if (db().global.syncUnified(current.id, state.unified.projects, state.unified.grants)) {
+        if (db().global.syncUnified(current.id, state.bindings)) {
           current = session(current.id);
         }
       }
@@ -998,6 +1027,7 @@ export function createRouterMemory(options: {
       return control.review(record, id, body.approve, signal);
     }
     if (parts.length === 4 && parts[1] === "tasks" && parts[3] === "subscriptions") {
+      if (method === "POST" && !db().global.originPermitted(record.id)) throw new RouterError(403, "全局执行授权已撤回。");
       return events.manage(record, requestId(parts[2]), method === "POST" ? body : undefined, signal);
     }
     if (parts.length === 3 && parts[1] === "tasks") {

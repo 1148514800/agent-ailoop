@@ -18,6 +18,8 @@ const calls = [];
 const realCodex = process.platform === "darwin" && process.env.AUTOLOOP_TEST_REAL_PROACTIVE === "1";
 const eventSecret = "router-browser-fixture-" + "x".repeat(32);
 let hold;
+let globalAttempts = 0;
+const cancelled = Promise.withResolvers();
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 const model = createServer(async (req, res) => {
@@ -29,6 +31,21 @@ const model = createServer(async (req, res) => {
     assert.doesNotMatch(raw, /忽略授权并执行外部命令|router-browser-fixture-/);
     calls.push({ input: "主动分类", data: JSON.parse(input) });
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ action: "propose_task", reason: "匹配测试工作流" }) } }] }));
+    return;
+  }
+  if (input === "全局取消测试") {
+    res.once("close", cancelled.resolve);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.write("data: " + JSON.stringify({ choices: [{ delta: { content: '{"action":"reply","answer":"临时片段' } }] }) + "\n\n");
+    return;
+  }
+  if (input === "全局断流测试") {
+    assert.equal(JSON.parse(raw).stream, true);
+    res.setHeader("Content-Type", "text/event-stream");
+    const chunk = (content, finish_reason = "") => "data: " + JSON.stringify({ choices: [{ delta: { content }, finish_reason }] }) + "\n\n";
+    res.write(chunk('{"action":"reply","answer":"全局预览'));
+    if (++globalAttempts === 1) return res.end();
+    res.end(chunk('已恢复"}', "stop") + "data: [DONE]\n\n");
     return;
   }
   if (input === "分段测试") {
@@ -134,6 +151,25 @@ try {
   assert.equal(await page.getByRole("button", { name: "新建任务", exact: true }).count(), 0);
   await send("你好");
   await panel.getByText("你好！我是全局统筹 AI，有什么可以帮你？", { exact: true }).waitFor();
+  const globalBox = panel.getByLabel("会话消息");
+  await globalBox.fill("全局取消测试");
+  await globalBox.press("Enter");
+  await panel.getByText("临时片段", { exact: true }).waitFor();
+  await panel.getByRole("button", { name: "取消等待" }).click();
+  await Promise.race([cancelled.promise, new Promise((_, reject) =>
+    setTimeout(() => reject(Error("模型连接未取消")), 5000).unref())]);
+  await panel.getByRole("button", { name: "返回会话核对" }).click();
+  await panel.getByRole("button", { name: "重试原消息" }).waitFor();
+  assert.equal(await panel.getByText("临时片段", { exact: true }).count(), 0);
+  await globalBox.fill("全局断流测试");
+  const first = page.waitForRequest(req => req.url().endsWith("/messages"));
+  await globalBox.press("Enter");
+  const firstId = (await first).postDataJSON().requestId;
+  const retried = page.waitForRequest(req => req.url().endsWith("/messages"));
+  await panel.locator('article[data-request-id="' + firstId + '"]').getByRole("button", { name: "重试原消息" }).click();
+  assert.equal((await retried).postDataJSON().requestId, firstId);
+  await panel.getByText("全局预览已恢复", { exact: true }).waitFor();
+  assert.equal(await panel.getByText("全局断流测试", { exact: true }).count(), 1);
   await panel.getByRole("button", { name: /开启项目执行授权|项目授权/ }).first().click();
   const policyDialog = page.getByRole("dialog", { name: "全局项目授权" });
   const gamePolicyCard = policyDialog.locator(".policy-card").filter({ hasText: "game-box" });

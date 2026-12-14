@@ -15,9 +15,9 @@ const path = "/router/conversations";
 type SessionList = { items: RouterConversation[]; before: string | null };
 type Draft = { requestId: string; content: string; targetProject?: string; executionProfile?: string; executionRevision?: string };
 
-async function postMessage(session: string, csrf: string, draft: Draft, preview: (value: string) => void): Promise<RouterTurn> {
+async function postMessage(session: string, csrf: string, draft: Draft, signal: AbortSignal, preview: (value: string) => void): Promise<RouterTurn> {
   const response = await fetch("/api" + path + "/" + session + "/messages", {
-    method: "POST", credentials: "same-origin", body: JSON.stringify(draft),
+    method: "POST", credentials: "same-origin", body: JSON.stringify(draft), signal,
     headers: { "content-type": "application/json", "x-console-csrf": csrf, accept: localStorage.getItem("autoloop-stream") === "off" ? "application/json" : "application/x-ndjson" },
   });
   if (!response.ok) throw new ApiError(response.status, (await response.json()).error || "消息未发送。");
@@ -177,7 +177,7 @@ function TaskCard({ turn, project, root, csrf, revision, policy, related }: {
     {detail && cursor && <button type="button" disabled={loadingHistory} onClick={() => void loadOlder()}>加载更早的结果</button>}
     {access?.executionChanged && <p>原执行配置已改变。请用当前项目的执行方案创建关联的新任务。
       {policy === "smart" && <button type="button" onClick={() => related(access.ref)}>准备关联新任务</button>}</p>}
-    {access && <TaskSubscriptions rootRun={task?.runId ?? null} currentStage={access.stage} currentStatus={task ? taskLabels[task.status] : undefined} route={root + "/tasks/" + access.id + "/subscriptions"} csrf={csrf} canSubscribe={access.canFollowUp} />}
+    {access && policy === "smart" && <TaskSubscriptions rootRun={task?.runId ?? null} currentStage={access.stage} currentStatus={task ? taskLabels[task.status] : undefined} route={root + "/tasks/" + access.id + "/subscriptions"} csrf={csrf} canSubscribe={access.canFollowUp} />}
     {access && policy === "smart" && !control && <div className="conversation-control-buttons">
       {taskActionKindsFor(access).map((kind) => <button type="button" key={kind} onClick={() => {
         setControl(kind); setInstruction(""); setRequest(crypto.randomUUID()); setError("");
@@ -293,6 +293,7 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
     if (follow.current) composer.current?.scrollIntoView({ block: "nearest" });
   }, [preview, draft, page]);
 
+  const sending = useRef<AbortController | null>(null);
   function send(again?: Draft) {
     if (!again && !draft && staleChoice) return;
     const next = again ?? draft ?? {
@@ -310,6 +311,8 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
     if (busy || staleTarget || !next.content) return;
     follow.current = true;
     composer.current?.querySelector("textarea")?.focus({ preventScroll: true });
+    const controller = new AbortController();
+    sending.current = controller;
     setDraft(next);
     setPreview("");
     if (!again && !draft) setMessage("");
@@ -326,7 +329,7 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
           }
         }
         const sessionId = id ?? created.current!.id;
-        const turn = await postMessage(sessionId, csrf, next, setPreview);
+        const turn = await postMessage(sessionId, csrf, next, controller.signal, setPreview);
         changed();
         if (!mounted.current) return;
         setPage(old => old && { ...old, turns: [...old.turns.filter(t => t.requestId !== turn.requestId), turn] });
@@ -338,8 +341,9 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
           setDraft(null);
           if (!again && !failure.message.includes("凭据")) setMessage(old => old || next.content);
         }
+        if (controller.signal.aborted) throw new Error("已取消等待，提交状态待核对。可重试原消息。");
         throw failure;
-      }
+      } finally { sending.current = null; }
     });
   }
 
@@ -461,8 +465,13 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
         <div className="conversation-user"><p>{draft.content}</p></div>
         <div className="conversation-answer" role="status">
           <small><Bot size={16} />Autoloop</small>
-          {busy ? <p className="live-answer">{preview || "正在思考…"}</p> :
-            <p>发送未确认。可以用原请求重试。</p>}
+          {busy ? <><p className="live-answer">{preview || "正在思考…"}</p>
+            <button type="button" onClick={() => sending.current?.abort()}>取消等待</button></> :
+            <p>发送未确认。可以用原请求重试。 <button type="button" onClick={() => {
+              setDraft(null);
+              setError("");
+              setRecheck(value => value + 1);
+            }}>返回会话核对</button></p>}
         </div>
       </div>}
     </div>

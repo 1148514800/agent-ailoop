@@ -149,7 +149,7 @@ export function openRouterMemory(home: string) {
 
   const events = eventStore(db, transaction);
   const facts = factStore(db, transaction);
-  const global = globalStore(db, transaction);
+  const global = globalStore(db, transaction, discardSession);
   const proactive = proactiveStore(db, transaction);
   proactive.recover();
   const session = (id: string) => db.prepare("SELECT " + sessions + " FROM router_sessions WHERE id=?").get(id) as Session | undefined;
@@ -163,8 +163,10 @@ export function openRouterMemory(home: string) {
     const owner = session(id);
     return !!owner && owner.archived === null && owner.policy === "smart" && owner.policyRevision === revision;
   };
+  transaction(() => global.restrictOrigins());
   function discardSession(id: string) {
     global.revoke(id);
+    if (global.scope(id)) global.restrictOrigins(id);
     const targets = db.prepare("SELECT id FROM router_tasks WHERE session_id=?").all(id);
     for (const target of targets) events.revoke(String(target.id));
     db.prepare(`UPDATE router_task_actions SET status='discarded',message='会话权限已变更。'
@@ -371,13 +373,13 @@ export function openRouterMemory(home: string) {
         return session(id)!;
       });
     },
-    createUnified(projects: string[], grants: import("./router-global-store.ts").Grant[]) {
+    createUnified(bindings: import("./router-global-store.ts").Grant[]) {
       const id = randomUUID();
       const now = Date.now();
       return transaction(() => {
         db.prepare("INSERT INTO router_sessions(id,title,project_id,scope,identity,created,updated,archived) VALUES (?,?,NULL,NULL,NULL,?,?,NULL)")
           .run(id, "新会话", now, now);
-        global.createUnified(id, projects, grants);
+        global.createUnified(id, bindings);
         return session(id)!;
       });
     },
@@ -403,6 +405,7 @@ export function openRouterMemory(home: string) {
     },
     setPolicy(id: string, policy: ExecutionPolicy) {
       transaction(() => {
+        if (policy === "smart" && !global.originPermitted(id)) throw new RouterError(403, "原全局会话未授权此项目。");
         if (policy === "smart" && session(id)?.archived !== null) throw new RouterError(409, "请先恢复会话。");
         db.prepare("UPDATE router_sessions SET policy=?,policy_revision=policy_revision+1,events_after=? WHERE id=? AND policy<>?").run(policy, Date.now(), id, policy);
         if (policy === "chat") discardSession(id);

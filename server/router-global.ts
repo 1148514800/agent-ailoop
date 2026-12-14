@@ -1,3 +1,4 @@
+import { streamDecision } from "./router-stream.ts";
 import { memoryDates, memoryTerms, normalizedProject } from "./router-memory-search.ts";
 import { resolveExecution } from "./execution-plans.ts";
 import { taskLabels } from "../shared/router-progress.ts";
@@ -62,7 +63,7 @@ export function globalDecision(raw: string, projects: readonly string[], tasks: 
 }
 
 export async function classifyGlobal(config: RouterModelConfig, message: string, context: string,
-  projects: string[], tasks: string[], signal: AbortSignal, visibleProjects: string[] = projects): Promise<Decision> {
+  projects: string[], tasks: string[], signal: AbortSignal, visibleProjects: string[] = projects, preview?: (text: string) => Promise<void>): Promise<Decision> {
   const deadline = AbortSignal.timeout(60_000);
   const active = AbortSignal.any([signal, deadline]);
   try {
@@ -75,19 +76,25 @@ export async function classifyGlobal(config: RouterModelConfig, message: string,
         '用户明确要求执行或控制任务时用 {"action":"coordinate","operations":[...]}，最多五项，每项都将独立展示并等待确认。',
         '已有任务继续用 {"kind":"resume_task","task_ref":"T1","instruction":"..."}，补充用 follow_up，停止用 cancel_task（不带 instruction）。',
         '明确的新任务用 {"kind":"execute","project_ref":"项目引用","objective":"当前用户的独立目标","needs_plan":true,"requirements":{"type":"coding","complexity":"complex","tools":[]}}。',
+        "关联新任务时只生成一个新的 execute，关联编号仅供参考，不能对原任务发起控制操作。",
+        "project_ref 必须逐字复制 projects 对应条目的 id，不能使用 name、路径、序号或其他引用。字段名、操作种类和枚举值严格照例填写。仅输出 JSON 对象，不使用 Markdown。",
         "根据用户需求、项目名称、项目描述、pinnedProject（若有）与历史上下文匹配 project_ref。只对 execute=true 的项目发起 coordinate；若匹配的项目未开启执行授权（execute=false），用 reply 告知用户先在项目授权中开启。若多个项目都可能匹配，先 clarify。",
-        "type 可用 coding、research、operation、general；complexity 可用 simple（优先 Fast）或 complex（优先 Strong）；需实操浏览器或桌面时在 tools 填 browser_use 或 desktop_use。不要替 Harness 做技术分析、代码级规划或拆解同一目标。",
+        "type 可用 coding、research、operation、general；complexity 只允许 simple 或 complex，对应 Fast 和 Strong；需实操浏览器或桌面时在 tools 填 browser_use 或 desktop_use。不要替 Harness 做技术分析、代码级规划或拆解同一目标。",
         "只使用提供的项目与任务引用。项目内有多个相关历史任务时，若当前用户未明确区分就澄清。绝不提供路径、程序、参数、执行权限、会话 ID 或编造依赖结果。",
         "若用户要求先后依赖，说明需要逐项确认并在前项完成后再发起后项。不要生成平行操作。",
       ].join("\n") },
       { role: "user", content: "以下是来源标记的历史资料与合法候选：\n" + context },
       { role: "user", content: message },
-    ]);
+    ], fetch, !!preview);
     if (!response.ok) {
       await response.body?.cancel();
       throw new RouterModelError(502, "统筹模型未接受请求（HTTP " + response.status + "）。", "upstream", response.status);
     }
-    const raw = await modelText(response);
+    const raw = preview && /^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")
+      ? await streamDecision(response, preview).catch(error => {
+        if (error instanceof RouterError) throw error;
+        throw invalid();
+      }) : await modelText(response);
     active.throwIfAborted();
     try {
       return globalDecision(raw, projects, tasks, visibleProjects);

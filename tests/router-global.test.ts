@@ -436,12 +436,12 @@ test("unified project policies sync existing and new unified sessions, pass desc
 
     // 2. Unified project policy save rejects secrets and immediately syncs existing + new unified sessions.
     await assert.rejects(call("POST", "/project-policies", {
-      projectId: "alpha", visible: true, allowExecution: true, description: "含密钥 sk-1234567890abcdef",
+      projectId: "alpha", visible: true, action: "grant", expected: 0, description: "含密钥 sk-1234567890abcdef",
     }), /凭据/);
     const updated = await call("POST", "/project-policies", { items: [
-      { projectId: "alpha", visible: true, allowExecution: true, description: "像素游戏与计分系统" },
-      { projectId: "beta", visible: true, allowExecution: true, description: "订单与接口服务" },
-    ] }) as { policies: { projectId: string; executionValid: boolean; description: string }[] };
+      { projectId: "alpha", visible: true, action: "grant", expected: 0, description: "像素游戏与计分系统" },
+      { projectId: "beta", visible: true, action: "grant", expected: 0, description: "订单与接口服务" },
+    ] }) as { policies: { projectId: string; executionValid: boolean; updated: number; description: string }[] };
     assert.equal(updated.policies.find((p) => p.projectId === "alpha")?.executionValid, true);
     const synced = await call("GET", "/" + unified.id) as { conversation: { policy: string; global: { execution: string[] } } };
     assert.equal(synced.conversation.policy, "smart");
@@ -496,16 +496,57 @@ test("unified project policies sync existing and new unified sessions, pass desc
     }) as { answer: string };
     assert.match(modelQueryBeta.answer, /共 1 项 Task/);
 
+    // A new task may reference another project even when the old plan no longer exists.
+    const alpha = alphaConfirmed.operations[0] as unknown as { taskRef: string };
+    const beta = betaConfirmed.operations[0] as unknown as { conversation: string; id: string };
+    projectList[0].executionRevisions.default = "f".repeat(64);
+    const linked = { requestId: randomUUID(), targetProject: "beta",
+      content: "请发起独立新任务，关联任务 " + alpha.taskRef + "。新的执行目标：排查接口超时" };
+    const proposal = await call("POST", "/" + unified.id + "/messages", linked) as { operations: { id: string }[] };
+    const result = await call("POST", "/" + unified.id + "/coordinate/" + linked.requestId, {
+      selected: [proposal.operations[0].id],
+    }) as { operations: { conversation: string; status: string }[] };
+    assert.equal(result.operations[0].status, "accepted");
+    const linkedPage = await call("GET", "/" + result.operations[0].conversation) as { turns: { relatedRef: string }[] };
+    assert.equal(linkedPage.turns[0].relatedRef, alpha.taskRef);
+    await call("POST", "/" + unified.id + "/messages", linked);
+    assert.equal(submitted.length, 3);
+    assert.equal(submitted[2].projectId, "beta");
+
     // 6. Revoking execution in unified policies cancels pending proposals immediately, and directory change invalidates grant.
     const pendingReq = randomUUID();
     const pendingTurn = await call("POST", "/" + unified.id + "/messages", {
       requestId: pendingReq, content: "排查接口超时第二轮",
     }) as { operations: { id: string; status: string }[] };
     assert.equal(pendingTurn.operations[0].status, "proposed");
-    await call("POST", "/project-policies", { projectId: "beta", visible: true, allowExecution: false, description: "订单与接口服务" });
+    await call("POST", "/project-policies", { projectId: "beta", visible: true, action: "revoke", expected: updated.policies.find(p => p.projectId === "beta")!.updated, description: "订单与接口服务" });
     const afterRevoke = await call("GET", "/" + unified.id) as { conversation: { global: { execution: string[] } }; turns: { requestId: string; operations?: { status: string }[] }[] };
     assert.deepEqual(afterRevoke.conversation.global.execution, ["alpha"]);
     assert.equal(afterRevoke.turns.find((item) => item.requestId === pendingReq)?.operations?.[0].status, "cancelled");
+
+    const child = "/" + beta.conversation;
+    const old = await call("GET", child) as { conversation: { policy: string } };
+    assert.equal(old.conversation.policy, "chat");
+    await assert.rejects(call("POST", child, { policy: "smart" }), /授权/);
+    const card = child + "/tasks/" + beta.id;
+    for (const kind of ["resume_task", "follow_up", "cancel_task"]) {
+      await assert.rejects(call("POST", card + "/actions", {
+        kind, requestId: randomUUID(), ...(kind === "follow_up" && { instruction: "核对" }),
+      }), /智能执行|授权/);
+    }
+    await assert.rejects(call("POST", card + "/subscriptions", { stopWaiting: true }), /授权/);
+    await assert.rejects(call("POST", "/" + unified.id + "/scope", { projects: ["beta"], execution: ["beta"] }), /统一项目授权/);
+    const independent = await call("POST", "", { projectId: "beta", projectScope: scope, policy: "smart" }) as { policy: string };
+    assert.equal(independent.policy, "smart");
+    const stale = updated.policies.find(p => p.projectId === "beta")!.updated;
+    const edit = { projectId: "beta", visible: true, description: "后端", expected: stale };
+    await assert.rejects(call("POST", "/project-policies", { ...edit, action: "grant" }), /已变更/);
+    await assert.rejects(call("POST", "/project-policies", { ...edit, allowExecution: true }));
+    const latest = async () => ((await call("GET", "/project-policies")) as typeof updated).policies.find(p => p.projectId === "beta")!;
+    edit.expected = (await latest()).updated;
+    const race = await Promise.allSettled(["一", "二"].map(description => call("POST", "/project-policies", { ...edit, description })));
+    assert.equal(race.filter(item => item.status === "fulfilled").length, 1);
+    assert.equal((await latest()).executionValid, false);
 
     // Directory replacement invalidates alpha execution automatically.
     alphaIdentity = "alpha-dir-replaced";
@@ -516,5 +557,50 @@ test("unified project policies sync existing and new unified sessions, pass desc
     const syncedAfterMove = await call("GET", "/" + unified.id) as { conversation: { policy: string; global: { execution: string[] } } };
     assert.equal(syncedAfterMove.conversation.policy, "chat");
     assert.deepEqual(syncedAfterMove.conversation.global.execution, []);
+    await call("POST", "/project-policies", { projectId: "alpha", visible: true, description: "改描述",
+      expected: updated.policies.find(p => p.projectId === "alpha")!.updated });
+    const moved = (await call("GET", "/project-policies") as typeof updated).policies.find(p => p.projectId === "alpha")!;
+    assert.equal(moved.executionValid, false);
+    await call("POST", "/project-policies", { projectId: "alpha", visible: true, action: "grant", expected: moved.updated });
+    assert.equal((await call("GET", "/project-policies") as typeof updated).policies.find(p => p.projectId === "alpha")!.executionValid, true);
   } finally { await memory.close(); }
+});
+
+test("revocation discards queued card actions and subscriptions across reopen", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-revoke-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let db = openRouterMemory(dir);
+  try {
+    const binding = { id: "alpha", scope, identity: "alpha-dir" };
+    const policy = { projectId: "alpha", scope, identity: binding.identity, visible: 1, allowExecution: 1,
+      expected: 0, updated: 1, description: "" };
+    db.global.saveProjectPolicies([policy], [binding]);
+    const independent = db.create("alpha", scope, binding.identity);
+    db.setPolicy(independent.id, "smart");
+    const root = db.createUnified([binding]);
+    const row = newTurn(db, root.id, "inspect");
+    db.global.propose(root.id, row.requestId, row.lease, root.policyRevision, [{
+      input: { kind: "execute", project_ref: "alpha", objective: "inspect", needs_plan: false,
+        requirements: { type: "coding", complexity: "simple", tools: [] } },
+      objective: "inspect", project: "alpha", plan: "fast",
+    }]);
+    const [{ id }] = db.global.operations(row.requestId);
+    db.global.confirm(root.id, row.requestId, [id]);
+    const child = db.global.newOrigin(db.global.get(id)!, binding, "{}", proof)!;
+    db.complete(id, 1, 1, null);
+    const rev = db.session(child)!.policyRevision;
+    db.events.create(id, "test/repo", "a".repeat(40), Date.now() + 60000, rev);
+    const queued = db.saveAction(id, randomUUID(), "follow_up", "inspect again", false);
+    db.global.saveProjectPolicies([{ ...policy, expected: 1, updated: 2, allowExecution: 0, scope: null, identity: null }], [binding]);
+    db.close();
+    db = openRouterMemory(dir);
+    assert.equal(db.session(child)?.policy, "chat");
+    assert.equal(db.action(queued.requestId)?.status, "discarded");
+    assert.equal(db.startAction(queued.requestId), false);
+    assert.equal(db.events.list(id, "alpha").subscriptions[0].status, "revoked");
+    assert.throws(() => db.events.create(id, "test/repo", "b".repeat(40), Date.now() + 60000, rev), /授权/);
+    assert.equal(db.session(independent.id)?.policy, "smart");
+    db.global.saveProjectPolicies([{ ...policy, expected: 2, updated: 3 }], [binding]);
+    assert.equal(db.startAction(queued.requestId), false);
+  } finally { db.close(); }
 });
