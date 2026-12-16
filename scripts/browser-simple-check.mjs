@@ -151,6 +151,7 @@ export async function checkSimpleMode({ browser, address, hub, screenshots, sand
     await button("稍后继续").click();
     await page.reload();
     await page.getByRole("heading", { name: "设置", exact: true }).waitFor();
+    await button("常规").click();
     await page.getByRole("link", { name: "快速使用与常见问题" }).click();
     await page.getByText("如何查看详细执行过程？").waitFor();
     assert.equal(await page.getByRole("heading", { name: "高级概念" }).count(), 0);

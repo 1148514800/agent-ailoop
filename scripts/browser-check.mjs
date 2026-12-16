@@ -685,6 +685,7 @@ try {
   await rail.getByRole("button", { name: "加载更早任务", exact: true }).click();
   assert.ok((await (await sidebarPage).json()).runs.length > 0);
   await navigate("运行设置");
+  await page.getByRole("button", { name: "运行诊断", exact: true }).click();
   const feishuPanel = page.locator("section").filter({ has: page.getByRole("heading", { name: "飞书", exact: true }) });
   await feishuPanel.getByText("未启用", { exact: true }).waitFor();
   await feishuPanel.getByText(/^(在线|离线)$/).waitFor();

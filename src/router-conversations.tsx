@@ -385,7 +385,7 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
     {(id || !draft) && <header>
       {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
       <h1>{sidebarTitle ?? conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
-      {!id && <p className="muted">{isGlobal ? "直接与统筹 AI 对话，自动匹配项目并分配执行助手。" : "当前为指定项目会话，可随时切回全局统筹模式。"}</p>}
+      {!id && <p className="muted">{isGlobal ? "直接提问，或描述任务让 AI 匹配项目和助手。" : "已选定项目，可随时切回全局统筹。"}</p>}
       {conversation ? <>
         <span>{currentProject?.name ?? (conversation.global?.unified ? "全局统筹" : conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
         {title === null ? <button type="button" onClick={() => setTitle(sidebarTitle ?? conversation.title)}>重命名</button> :
@@ -493,7 +493,7 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
       {staleTarget && <small role="alert" className="workspace-warning">项目工作区已变更或暂不可用，请重新选择项目。</small>}
       {!draft && isGlobal && <div className="compose-options">
         <label className="compose-choice workspace-choice" data-bound={!!pinnedProject} title={pinnedProject ? "本次指定项目：" + pinnedProject.name : "由统筹 AI 自动匹配项目"}>
-          {pinnedProject ? <Folder size={16} aria-hidden="true" /> : <Sparkles size={16} aria-hidden="true" />}
+          <Folder size={16} aria-hidden="true" />
           <span aria-hidden="true">{pinnedProject ? pinnedProject.name : "自动匹配项目"}</span>
           <ChevronDown size={13} aria-hidden="true" />
           <select aria-label="统筹目标项目" value={pinnedProject?.id ?? ""} disabled={busy} onChange={(event) => {

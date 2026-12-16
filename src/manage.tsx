@@ -161,7 +161,6 @@ export function Settings({ live }: { live: Live }) {
   const approval = state?.channels.find((channel) => channel.id === "feishu");
   const tz = state?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   return <>
-    <Heading title="运行设置" description="查看本机连接、运行版本和配置摘要。" />
     <div className="settings-grid">
       <Panel title="连接诊断" icon={Server} className="settings-panel" extra={<Badge dot tone={online ? "green" : "neutral"}>{online ? "中台在线" : online === null ? "检测中" : "中台离线"}</Badge>}>
         <Details items={[

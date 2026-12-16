@@ -1,8 +1,7 @@
 import { AntigravityPending } from "./local-agents.tsx";
-import { ServiceSettingsPanel } from "./service-settings.tsx";
 import { WatchdogDashboard } from "./watchdog.tsx";
 import { ProactiveWork, RouterInbox } from "./router-proactive.tsx";
-import { GlobalWorkbench, ProjectPoliciesPanel, ProjectPolicyDialog, useProjectPolicies } from "./router-global.tsx";
+import { GlobalWorkbench, ProjectPolicyDialog, useProjectPolicies } from "./router-global.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
@@ -16,15 +15,13 @@ import { ProjectDialogs, ProjectSidebar, useRouterWorkspace } from "./router-wor
 import type { RouterProject, RouterResult } from "../shared/router.ts";
 import { api, ApiError, fmtDate, messageOf } from "./data.ts";
 import { useLive } from "./live.ts";
-import { EventSourceSettings } from "./event-source-settings.tsx";
-import { Agents, Rules, Settings } from "./manage.tsx";
+import { Agents, Rules } from "./manage.tsx";
 import { EventFeed, RunDetail, Runs } from "./runs.tsx";
 import type { Act } from "./runs.tsx";
 import { Badge, Button, Confirm, Empty, ErrorLine, Heading, Notice } from "./ui.tsx";
 import type { Action } from "./ui.tsx";
-import { AiConnection, useAiConnection } from "./ai-connection.tsx";
-import { Panel } from "./ui.tsx";
-import { AssistantSettings, Help, SetupGuide, SimpleSettings } from "./simple-settings.tsx";
+import { useAiConnection } from "./ai-connection.tsx";
+import { ConsoleSettings, Help, SetupGuide } from "./simple-settings.tsx";
 import "./styles.css";
 
 const navigation = [
@@ -215,7 +212,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     : work.projectId;
   return <AntigravityPending.Provider value={approvalNeeded}><div className={`layout ${rail ? "" : "rail-closed"} ${pid === "router" ? "router-layout" : ""}`}>
     {mobileNav && <button className="nav-scrim" type="button" aria-label="关闭导航" onClick={() => setMobileNav(false)} />}
-    <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`} aria-label="工作台侧栏">
+    <aside data-simple={simple} className={`sidebar ${mobileNav ? "sidebar-open" : ""}`} aria-label="工作台侧栏">
       <a className="brand-link" href="#router" aria-label="Autoloop 新建会话" onClick={(event) => { event.preventDefault(); freshConversation(); }}><Brand simple={simple} /></a>
       <div className="rail-primary">
         <button type="button" className="rail-command rail-new" onClick={freshConversation}>
@@ -282,13 +279,8 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
             close={() => navigate("#router/" + detailId)} choose={setAction} disabled={writeDisabled} />}
         {pid === "router" ? null : pid === "help" ? <Help simple={simple} /> :
-          pid === "settings" ? <>{simple ? <SimpleSettings csrf={csrf} work={work} policies={policies} refreshPolicies={policiesChanged} connection={aiConnection} live={live} act={write} theme={theme}
-            changeTheme={setTheme} advanced={toggleMode} guide={() => setGuide(true)} /> : <><Settings live={live} /><div className="settings-grid simple-settings"><div className="preferences-stack"><Panel title="AI 连接">
-              <AiConnection connection={aiConnection} saved={work.reloadProjects} />
-            </Panel><Panel icon={ShieldCheck} title="项目授权">
-              <ProjectPoliciesPanel csrf={csrf} projects={work.projects} policies={policies} changed={policiesChanged} />
-            </Panel></div><div className="preferences-stack"><AssistantSettings simple={false} work={work} live={live} act={write} /></div>
-            </div></>}<div className="settings-grid system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div></> : state ? <>
+          pid === "settings" ? <ConsoleSettings key={String(simple)} simple={simple} csrf={csrf} work={work} policies={policies} refreshPolicies={policiesChanged}
+            connection={aiConnection} live={live} act={write} theme={theme} changeTheme={setTheme} switchMode={toggleMode} guide={() => setGuide(true)} /> : state ? <>
           {pid === "overview" && <Dashboard state={state} newTask={freshTask} />}
           {pid === "runs" && <Runs key={live.generation} state={state} query={route.query} navigate={navigate} />}
           {pid === "rules" && <Rules state={state} name={route.detail} close={() => navigate("#rules")} act={write} choose={setAction}

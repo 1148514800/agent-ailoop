@@ -52,7 +52,7 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
 
   if (!items.length) return <p className="muted">添加可用项目后，可在此统一配置项目的可见性、执行权限和描述。</p>;
   return <div className="project-policies">
-    <p className="muted">统一管理项目对全局统筹 AI 的可见性、执行权限及项目描述。设置后所有全局统筹会话自动生效，无需逐个会话重复授权。</p>
+    <p className="muted">保存后，授权将应用于所有全局统筹会话。</p>
     {items.map((project) => {
       const saved = policies.find((entry) => entry.projectId === project.id);
       const draft = drafts[project.id] ?? { projectId: project.id, expected: 0, visible: true, allowExecution: false, description: "" };
@@ -73,9 +73,9 @@ export function ProjectPoliciesPanel({ csrf, projects, policies, focusProject, c
             update({ action: e.target.checked ? "grant" : "revoke", allowExecution: e.target.checked });
           }} />允许统筹执行</label>
         </div>
-        <label className="field">项目描述（可选，帮助 AI 自动匹配项目）
+        <label className="field">项目描述（可选）
           <input maxLength={300} disabled={busy} value={draft.description}
-            placeholder="例如：像素风小游戏前端，负责界面、关卡和得分系统"
+            placeholder="简述项目用途，帮助 AI 匹配任务"
             onChange={(e) => update({ description: e.target.value })} />
         </label>
       </div>;

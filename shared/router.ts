@@ -46,6 +46,8 @@ export type TaskType = typeof TASK_TYPES[number];
 export type ToolCapability = typeof TOOL_CAPABILITIES[number];
 export type TaskRequirements = { type: TaskType; tools: ToolCapability[]; complexity: "simple" | "complex" };
 export type PlanChoice = `plan:${string}`;
+// ":" cannot occur in a portable DSH profile name.
+export const DSH_NATIVE = ":builtin";
 export const DSH_APIS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] as const;
 export const DSH_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type DshProfileSource = { profile: string; id: string };
