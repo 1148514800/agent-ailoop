@@ -1,6 +1,7 @@
 import { Bot, CodeXml, Orbit, Terminal, Sparkles, ScanSearch } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type AntigravityCatalog, type ExecutionConfig, type DshCatalogEntry } from "../shared/router.ts";
+import { providerLabel, modelLabel, nativeHint } from "./dsh-options.ts";
+import { DSH_NATIVE, CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type AntigravityCatalog, type ExecutionConfig, type DshCatalogEntry } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
 import type { Agent } from "../shared/types.ts";
 import type { Act } from "./runs.tsx";
@@ -20,37 +21,53 @@ function LocalDshModel({ catalog, busy, editing, providerId }: {
 }) {
   const matches = catalog.filter(item => item.id === providerId && !item.reason &&
     item.models.some(m => m.id === editing?.model && !m.reason && (!editing.effort || m.efforts.some(e => e === editing.effort))));
-  const initial = matches.length === 1 ? String(catalog.indexOf(matches[0])) : editing?.model ? "keep" : editing || !catalog.length ? "default" : "";
+  const initial = matches.length === 1 ? String(catalog.indexOf(matches[0])) : editing?.model ? "snapshot" : editing || !catalog.length ? "default" : "";
   const [selection, choose] = useState(initial);
   const [model, selectModel] = useState(editing?.model ?? "");
   const route = catalog[Number.parseInt(selection, 10)];
   const current = route?.models.find(item => item.id === model);
+  const missing = catalog.filter(item => item.profile === DSH_NATIVE && item.reason);
+  if (selection === "snapshot" && editing) {
+    const saved = catalog.filter(item => item.id === providerId);
+    return <>
+      <input type="hidden" name="route" value="snapshot" />
+      <label className="field">DSH 供应商<input readOnly value={saved.length === 1 ? providerLabel(saved[0]) : providerId || "无法读取原供应商"} /></label>
+      <label className="field">模型 ID<input readOnly value={editing.model ?? ""} /></label>
+      <label className="field">思考强度<input readOnly value={editing.effort || "模型默认"} /></label>
+      <small>{saved.length === 1 && saved[0].reason || "本机目录无法唯一匹配已保存的配置。"} 修改权限不会改变以上设置。</small>
+      <button type="button" disabled={busy} onClick={() => { choose(""); selectModel(""); }}>更换供应商</button>
+    </>;
+  }
   return <>
     <label className="field">DSH 供应商
       <select required name="route" disabled={busy} value={selection} onChange={event => {
-        choose(event.target.value); selectModel("");
+        const value = event.target.value;
+        choose(value); selectModel(value === initial ? editing?.model ?? "" : "");
       }}>
         <option disabled value="">选择本机供应商</option>
-        {editing?.model && <option value="keep">保留当前配置 · {editing.model} · {editing.effort || "默认强度"}</option>}
         {catalog.map((item, index) => <option key={index} value={index} disabled={!!item.reason}>
-          {item.profile} · {item.id}{item.reason ? "（不兼容）" : ""}
+          {providerLabel(item)}
         </option>)}
-        <option value="default">使用 DSH 后台默认配置</option>
+        <option value="default">跟随 DSH 后台默认设置</option>
       </select>
     </label>
     {route ? <>
       <label className="field">模型 ID<select name="model" required disabled={busy} value={model}
         onChange={event => selectModel(event.target.value)}>
         <option value="">选择模型</option>
-        {route.models.map(item => <option key={item.id} disabled={!!item.reason}>{item.id}</option>)}
+        {route.models.map(item => <option key={item.id} value={item.id} disabled={!!item.reason}>{modelLabel(route, item.id)}</option>)}
       </select></label>
-      <label className="field">思考强度<select key={selection + model} defaultValue={selection === initial && model === editing?.model ? editing.effort ?? "" : ""} aria-label="思考强度" name="effort" disabled={busy || !current}>
+      <label className="field">思考强度<select key={selection + ":" + model} defaultValue={selection === initial && model === editing?.model ? editing.effort ?? "" : ""} aria-label="思考强度" name="effort" disabled={busy || !current}>
         <option value="">使用模型默认设置</option>
         {current?.efforts.map(level => <option key={level}>{level}</option>)}
       </select></label>
       <input type="hidden" name="initialRoute" value={initial} />
-      <small>更换供应商或模型时会在本机为助手保存一份供应商配置和密钥副本。桌面版配置不会被改动。</small>
-    </> : <small>使用第三方 API 时，请选择已配置的供应商。后台默认配置可能没有桌面版的登录凭据。</small>}
+
+    </> : selection === "default" && <small>模型和思考强度由 DSH 后台决定，可能与桌面版不同。选择具体供应商可手动设置。</small>}
+    {(route || missing.length > 0) && <details><summary>供应商与凭据说明</summary>
+      {route && <p>{route.profile === DSH_NATIVE ? nativeHint(route) : "更换供应商、模型或强度会在本机保存供应商配置和密钥副本。"}</p>}
+      {missing.map(item => <p key={item.id}>{item.reason}</p>)}
+    </details>}
   </>;
 }
 
@@ -123,7 +140,7 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
         event.preventDefault();
         const { route, initialRoute, ...body } = Object.fromEntries(new FormData(event.currentTarget));
         const provider = route && route !== "default" ? result.dshCatalog?.[Number(route)] : undefined;
-        const keep = route === "keep" || (editing?.model && route === initialRoute && body.model === editing.model &&
+        const keep = route === "snapshot" || (editing?.model && route === initialRoute && body.model === editing.model &&
           (body.effort ?? "") === (editing.effort ?? "") && selected === "dsh");
         if (keep) { delete body.model; delete body.effort; }
         const source = keep ? "keep" : provider && { profile: provider.profile, id: provider.id };
@@ -136,7 +153,7 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
           setSelected("");
           refresh(value => value + 1);
           if (editing) {
-            setNotice("已更新「" + editing.name + "」。");
+            setNotice("已更新「" + String(body.name).trim() + "」。");
             setEditing(undefined); setResult(null); return;
           }
           setNotice("已添加「" + body.name + "」。");
@@ -148,15 +165,13 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
         finally { setBusy(false); }
       }}>
         <strong>{editing ? "编辑 " + editing.name : "添加 " + candidates.find(a => a.kind === selected)?.name}</strong>
-        {editing && <small>新任务使用新配置。排队任务的执行配置变化时，Hub 会取消该轮并提示人工核对，已领取的任务保留原配置，原会话可能无法续办。</small>}
         <div className="router-controls">
-          {editing ? <>
-            <input type="hidden" name="name" value={editing.name} />
-            <input type="hidden" name="worker" value={editing.worker} />
-          </> : <>
-          <label className="field">{simple ? "助手名称" : "Agent 名称"}<input name="name" defaultValue={candidates.find(item => item.kind === selected && !item.registered.length)?.name} placeholder="例如 日常代码检查" maxLength={80} required /></label>
-          <label className="field">{simple ? "执行位置" : "本机 Worker"}<select name="worker">{result.workers.map((worker) => <option key={worker}>{worker}</option>)}</select></label>
-          </>}
+          <label className="field">{simple ? "助手名称" : "Agent 名称"}
+            <input name="name" defaultValue={editing?.name ?? candidates.find(item => item.kind === selected && !item.registered.length)?.name}
+              placeholder="例如 日常代码检查" maxLength={80} required autoComplete="off" />
+          </label>
+          {editing ? <input type="hidden" name="worker" value={editing.worker} /> :
+            <label className="field">{simple ? "执行位置" : "本机 Worker"}<select name="worker">{result.workers.map(worker => <option key={worker}>{worker}</option>)}</select></label>}
           <label className="field">执行权限<select name="access" value={permission} onChange={event => setPermission(event.target.value)} required>
             {selected === "antigravity" ? <option value="" disabled>请选择并确认权限</option> : <>
               <option value="read">只读</option><option value="edit">工作区可写</option>
@@ -171,18 +186,15 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
             <>
               <ModelPicker initial={editing?.model ?? ""} models={selected === "codex" ? result.codexModels ?? [] : ["sonnet", "opus", "haiku"]}
                 disabled={busy} defaultLabel={selected === "claude" ? "继承 Claude Code 默认" : undefined}
-                catalogLabel={selected === "claude" ? "Claude Code 模型别名，也可以填写模型 ID。" : undefined} />
+                catalogLabel="" />
               <label className="field">思考强度<select aria-label="思考强度" name="effort" defaultValue={editing?.effort ?? ""} disabled={busy}>
                 <option value="">使用工具默认设置</option>
                 {(selected === "codex" ? CODEX_EFFORTS : ["low", "medium", "high", "xhigh", "max"]).map(level => <option key={level}>{level}</option>)}
               </select></label>
             </>}
-          <small>项目单独指定的执行方案优先。</small>
         </fieldset>
-        {permission === "read" && <p>只读适合检查和解答问题。要修改工程文件，请选择「工作区可写」。</p>}
-        {permission === "edit" && <p>允许修改工作区文件。请先用测试项目确认效果。</p>}
-        {permission === "full" && <p role="alert">完全访问可能影响项目外的文件。请确认你信任此助手。</p>}
-        {selected === "antigravity" && <p>此权限允许 agy 按自己的设置访问本机，范围可能超过当前项目。命令启用 agy 的终端沙盒选项，原生审批仍有效。只读和工作区限写暂未验证。</p>}
+        {permission === "full" && <p role="alert">完全访问允许助手操作项目外的文件，请仅授权可信助手。</p>}
+        {editing && <p className="edit-impact">改名或修改配置可能取消排队任务、影响会话续办。已领取的任务沿用原配置。</p>}
         {error && <ErrorLine>{error}</ErrorLine>}
         <div className="router-actions"><Button onClick={() => { setSelected(""); if (editing) { setResult(null); setEditing(undefined); } }} disabled={busy}>取消</Button>
           <Button type="submit" variant="primary" busy={busy}>{editing ? "保存修改" : simple ? "保存助手" : "注册 Agent"}</Button></div>
@@ -195,11 +207,11 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
         const config = defaults[agent.id];
         const expanded = editing?.agent === agent.id;
         const Icon = agent.use === "codex" ? CodeXml : agent.use === "dsh" ? Terminal : agent.use === "antigravity" ? Orbit : Sparkles;
-        const subtitle = [agent.use, config?.model ?? "默认模型", config?.effort].filter(Boolean).join(" · ");
+        const subtitle = [config?.model || "默认模型", config?.effort].filter(Boolean).join(" · ");
         return <div key={agent.id} className="saved-agent" data-expanded={expanded}>
           <div className="assistant-row">
             <span className="assistant-avatar" data-kind={agent.use}><Icon size={18} /></span>
-            <div className="assistant-label"><strong>{agent.name}</strong><small title={subtitle}>{subtitle}</small></div>
+            <div className="assistant-label"><strong title={agent.name + " · " + agent.use}>{agent.name}</strong><small title={subtitle}>{subtitle}</small></div>
             {config?.access && <span className="assistant-permission">{accessLabel[config.access]}</span>}
             <span className="assistant-online" data-online={!!connected && agent.online}
               title={connected && agent.online ? "执行服务在线，登录状态以实际任务为准" : "执行服务未连接"}>
@@ -219,7 +231,7 @@ export function LocalAgents({ act, simple = false, agents, onSaved, connected, r
           <Button disabled={busy} onClick={() => void scan(true)}>配置权限</Button></div>}
     </div>}
     <details key={String(!!agents?.length)} className="agent-steps" open={!agents?.length}>
-      <summary>如何添加并使用助手</summary>
+      <summary>助手接入指南</summary>
       <ol>
         <li>安装助手的命令行工具，在终端打开并按提示登录。使用 Codex 时输入 <code>codex</code>，Antigravity 输入 <code>agy</code>。</li>
         <li>打开控制台时自动添加支持只读的工具。点「编辑」调整权限和模型。需要完全访问的 Antigravity 请点「配置权限」并手动授权。</li>

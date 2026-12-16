@@ -70,6 +70,13 @@ export type AiConnectionState = ReturnType<typeof useAiConnection>;
 
 const sourceLabel = { none: "未配置", file: "本机配置文件", environment: "进程环境变量", mixed: "本机配置文件和进程环境变量" };
 
+function HttpWarning({ address }: { address: string }) {
+  if (!URL.canParse(address)) return null;
+  const url = new URL(address);
+  if (url.protocol !== "http:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
+  return <Notice>HTTP 会明文传输 API Key 和对话内容。请仅在可信网络中使用，公网建议使用 HTTPS。</Notice>;
+}
+
 export function AiConnection({ connection, guided = false, saved }: { connection: AiConnectionState; guided?: boolean; saved(): void }) {
   const { snapshot, error } = connection;
   const [editing, setEditing] = useState(false);
@@ -83,13 +90,19 @@ export function AiConnection({ connection, guided = false, saved }: { connection
   return <div className="setup-copy ai-connection">
     {guided && <p>连接负责阅读任务、回答问题和选择执行方式的 AI。</p>}
     {error ? <><ErrorLine>{error}</ErrorLine><Button onClick={() => void connection.refresh()}>重新读取配置</Button></> : <>
-      <p className="ai-connection-state">{label}</p>
-      {!guided && <label><input type="checkbox" defaultChecked={localStorage.getItem("autoloop-stream") !== "off"}
-        onChange={event => localStorage.setItem("autoloop-stream", event.target.checked ? "on" : "off")} /> 流式回答（当前浏览器）</label>}
-      {!guided && <small>供应商不支持流式输出时可关闭，下次发送生效。</small>}
-      {settings?.valid && settings.model && <p>当前模型 <strong>{settings.model}</strong></p>}
+      <div className="connection-summary">
+        <div className="connection-model">
+          {settings?.valid && settings.model && <strong>{settings.model}</strong>}
+          <span className="ai-connection-state" data-status={settings?.enabled && settings.valid ? settings.connection : "unset"}>{label}</span>
+        </div>
+        {!guided && <label className="stream-toggle" title="仅对当前浏览器生效，供应商不支持流式输出时可关闭">
+          流式回答<input type="checkbox" defaultChecked={localStorage.getItem("autoloop-stream") !== "off"}
+            onChange={event => localStorage.setItem("autoloop-stream", event.target.checked ? "on" : "off")} />
+        </label>}
+        {settings && !showForm && <Button onClick={() => { setNotice(""); setEditing(true); }}>{settings.valid ? "更换模型" : "配置 AI"}</Button>}
+      </div>
       {settings?.source.overrides.length ? <Notice>启动环境已锁定以下字段：{settings.source.overrides.map((field) => fieldNames[field]).join("、")}。</Notice> : null}
-      {settings && !showForm && <Button onClick={() => { setNotice(""); setEditing(true); }}>{settings.valid ? "更换模型" : "配置 AI"}</Button>}
+      {settings && !showForm && <HttpWarning address={settings.baseUrl} />}
       {notice && <Notice>{notice}</Notice>}
       {snapshot && showForm && <AiForm key={editVersion} initial={snapshot} connection={connection} guided={guided} cancel={() => setEditing(false)}
         reload={() => setEditVersion((value) => value + 1)}
@@ -157,6 +170,7 @@ function AiForm({ initial, connection, guided, cancel, saved, reload }: {
         onChange={(event) => change(setEnabled, event.target.checked)} />启用 AI Router</label>
       <label className="field">API Base URL<input value={baseUrl} type="url" maxLength={2048} disabled={locked("baseUrl")}
         placeholder="https://api.example.com/v1" onChange={(event) => change(setBaseUrl, event.target.value)} /></label>
+      <HttpWarning address={baseUrl} />
       <label className="field">模型 ID<input value={model} maxLength={256} disabled={locked("model")} placeholder="服务提供的模型名称"
         onChange={(event) => change(setModel, event.target.value)} /></label>
       <label className="field">API Key<input type="password" value={apiKey} autoComplete="new-password" maxLength={8192} disabled={locked("apiKey")}

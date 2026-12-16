@@ -96,4 +96,5 @@ export function compatibilityError(error: unknown) {
 
 export type ImportedDshModel = {
   id: string; provider: RecordValue; model: RecordValue;
+  native?: import("../agent-autoloop/plugins/dsh/official.ts").NativeProvider;
 };

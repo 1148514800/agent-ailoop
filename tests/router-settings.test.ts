@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { createConsole } from "../server/proxy.ts";
-import { localRouterConfig } from "../server/router.ts";
+import { localRouterConfig, routerEndpoint } from "../server/router.ts";
 import { createRouterSettings } from "../server/router-settings.ts";
 
 const key = "settings-test-key#private";
@@ -23,6 +23,33 @@ async function setup(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   return { root, path: join(root, ".env.local") };
 }
+
+test("HTTP gateways can be tested and saved without forwarding a previously saved HTTPS credential", async (t) => {
+  const { root } = await setup(t);
+  const baseUrl = "http://192.168.1.20:8000/v1/";
+  const endpoint = baseUrl + "chat/completions";
+  const calls: string[] = [];
+  const service = createRouterSettings(root, { env: {}, request: async (url, init) => {
+    calls.push(String(url));
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-http-key");
+    return modelReply();
+  } });
+  const initial = await service.apply({ ...good, baseUrl: baseUrl.replace("http:", "https:") }, (await service.read()).revision, "save", signal);
+  await assert.rejects(service.apply({ ...good, baseUrl, apiKey: undefined }, initial.revision, "test", signal), /重新明确输入/);
+  assert.equal(calls.length, 0);
+  const draft = { ...good, baseUrl, apiKey: "fixture-http-key" };
+  await service.apply(draft, initial.revision, "test", signal);
+  const result = await service.apply(draft, initial.revision, "test-and-save", signal);
+  assert.equal(result.settings.connection, "verified");
+  assert.equal(result.settings.baseUrl, baseUrl);
+  assert.deepEqual(calls, [endpoint, endpoint]);
+  assert.equal((await localRouterConfig(root, {})).endpoint.href, endpoint);
+  assert.equal(routerEndpoint("http://model.example/v1/chat/completions").href, "http://model.example/v1/chat/completions");
+  for (const invalid of ["ftp://model.example", "http://user:password@model.example", "http://model.example/?key=value", "http://model.example/#fragment"]) {
+    assert.throws(() => routerEndpoint(invalid));
+  }
+});
 
 test("first configuration works through the local API without a Hub or project, and never returns the API Key", async (t) => {
   const { root, path } = await setup(t);

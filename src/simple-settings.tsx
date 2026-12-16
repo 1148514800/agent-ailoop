@@ -1,4 +1,7 @@
-import { CircleHelp, Cable, Layers, Plus, ShieldCheck, SlidersHorizontal, Radio } from "lucide-react";
+import { EventSourceSettings } from "./event-source-settings.tsx";
+import { ServiceSettingsPanel } from "./service-settings.tsx";
+import { Settings } from "./manage.tsx";
+import { CircleHelp, Cable, Layers, Plus, ShieldCheck, SlidersHorizontal, Radio, Sun, Moon, Bot, Plug, Activity } from "lucide-react";
 import { usePolling } from "./live.ts";
 import { useEffect, useRef, useState } from "react";
 import type { FeishuChatStatus } from "../shared/types.ts";
@@ -86,13 +89,11 @@ export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work
   return <>
     <LocalAgents act={act} simple agents={live.state?.agents} revision={live.state?.rulesRevision} connected={!!live.online && !live.error} />
     <Panel icon={Layers} title={simple ? "项目档位" : "执行组合"} className={simple ? "tier-settings" : "combination-settings"}
-      extra={!simple && <Button icon={Plus} disabled={!ready} onClick={() => edit({ project })}>新增组合</Button>}>
+      extra={simple ? <div className="tier-scope" role="group" aria-label="档位范围">
+        <button aria-pressed={global} onClick={() => setIndividual(false)}>全局默认</button>
+        <button aria-pressed={individual} onClick={() => setIndividual(true)}>项目单独设置</button>
+      </div> : <Button icon={Plus} disabled={!ready} onClick={() => edit({ project })}>新增组合</Button>}>
       <div className="agent-library">
-        {simple && <div className="tier-scope" role="group" aria-label="档位范围">
-          <button aria-pressed={global} onClick={() => setIndividual(false)}>全局默认</button>
-          <button aria-pressed={individual} onClick={() => setIndividual(true)}>项目单独设置</button>
-        </div>}
-        {global && <p className="muted">新任务优先使用项目档位，其次使用同一设备的全局档位。未匹配时使用适用方案或项目默认助手。</p>}
         {!global && project && <Select label="所属项目" choices={projects.map(item => [item.id, item.name])} value={project.id} onChange={select} />}
         {!ready ? <p className="muted">{work.projectError || (work.loading ? "正在读取项目…" : "添加项目后即可配置执行方式。")}</p> :
           simple ? <ProjectTiers key={global ? "" : project.id} defaults={work.globalTiers} project={global ? undefined : project} act={act} changed={work.reloadProjects} /> :
@@ -118,46 +119,66 @@ export function AssistantSettings({ work, live, act, simple }: Pick<Setup, "work
   </>;
 }
 
-export function SimpleSettings({ csrf, work, policies, refreshPolicies, connection, live, act, theme, changeTheme, advanced, guide }: Omit<Setup, "addProject"> & {
-  csrf: string; policies: ProjectPolicy[]; refreshPolicies(): void;
-  theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; advanced(): void; guide(): void;
+export function ConsoleSettings({ csrf, work, policies, refreshPolicies, connection, live, act, theme, changeTheme, switchMode, guide, simple }: Omit<Setup, "addProject"> & {
+  csrf: string; policies: ProjectPolicy[]; refreshPolicies(): void; simple: boolean;
+  theme: "dark" | "light"; changeTheme(theme: "dark" | "light"): void; switchMode(): void; guide(): void;
 }) {
   const { data: feishu } = usePolling<FeishuChatStatus>("/feishu/status", 5000);
   const feishuApproval = live.state?.channels.find((channel) => channel.id === "feishu");
+  const sections = [
+    ["models", "模型与助手", Bot], ["projects", "项目授权", ShieldCheck], ["services", "接入与服务", Plug],
+    ["general", "常规", SlidersHorizontal], ["diagnostics", "运行诊断", Activity],
+  ] as const;
+  const [section, select] = useState<typeof sections[number][0]>("models");
   return <>
-    <Heading title="设置" />
-    <div className="settings-grid simple-settings preferences">
-      <div className="preferences-stack">
-        <Panel icon={Cable} title="AI 连接"><AiConnection connection={connection} saved={work.reloadProjects} /></Panel>
-        <Panel icon={ShieldCheck} title="项目授权">
+    <Heading title={simple ? "设置" : "运行设置"}>
+      <Button variant="quiet" icon={CircleHelp} aria-label="打开首次使用引导" onClick={guide}>使用引导</Button>
+    </Heading>
+    <div className="settings-sections" role="group" aria-label="设置分类">
+      {sections.map(([id, title, Icon]) => (id !== "diagnostics" || !simple) &&
+        <button key={id} type="button" aria-pressed={section === id} onClick={() => select(id)}>
+          <Icon size={17} aria-hidden="true" />{title}
+        </button>)}
+    </div>
+    <div className="preferences simple-settings">
+      <div className="settings-section" hidden={section !== "models"}>
+        <Panel icon={Cable} title="AI 连接" className="connection-panel">
+          <AiConnection connection={connection} saved={work.reloadProjects} />
+        </Panel>
+        <AssistantSettings simple={simple} work={work} live={live} act={act} />
+      </div>
+      <div className="settings-section" hidden={section !== "projects"}>
+        <Panel icon={ShieldCheck} title="项目授权" className="policy-settings">
           <ProjectPoliciesPanel csrf={csrf} projects={work.projects} policies={policies} changed={refreshPolicies} />
         </Panel>
-        <Panel icon={Radio} title="远程控制">
+      </div>
+      <div className="settings-section" hidden={section !== "services"}>
+        <Panel icon={Radio} title="飞书" className="feishu-settings">
           <div className="setup-copy">
-            <p>飞书私聊 {feishu ? feishuLabels[feishu.entry] : "状态待检查"}。</p>
-            <p>飞书确认通知 {feishuApproval ? (feishuApproval.online ? "在线" : "离线") : live.state ? "未配置" : "状态待检查"}。</p>
+            <div className="preference-line"><span>私聊入口</span><span>{feishu ? feishuLabels[feishu.entry] : "检测中"}</span></div>
+            <div className="preference-line"><span>审批通知</span><span>{feishuApproval ? (feishuApproval.online ? "在线" : "离线") : live.state ? "未配置" : "检测中"}</span></div>
             {feishu?.error && <p role="alert">{feishu.error}</p>}
             {feishu?.entry === "listening" && <p>{feishu.receive === "verified" ? "已收到授权私聊。" : "私聊接收待验证。"}</p>}
-            <details><summary>配置飞书</summary><p>在本机安装并授权 lark-cli，按仓库内 <code>docs/feishu-chat.md</code> 配置允许使用的账户和项目。配置好后重启控制台。</p></details>
+            <details><summary>配置飞书</summary><p>安装并授权 lark-cli，按 <code>docs/feishu-chat.md</code> 配置账户和项目后重启控制台。</p></details>
           </div>
         </Panel>
+        <div className="system-settings"><EventSourceSettings csrf={csrf} projects={work.projects} /><ServiceSettingsPanel csrf={csrf} /></div>
+      </div>
+      <div className="settings-section" hidden={section !== "general"}>
         <Panel icon={SlidersHorizontal} title="常规">
           <div className="setup-copy">
-            <div className="segmented" aria-label="主题">
-              <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}>浅色</button>
-              <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}>深色</button>
+            <div className="preference-line"><span>外观</span>
+              <div className="segmented" aria-label="主题">
+                <button type="button" aria-pressed={theme === "light"} onClick={() => changeTheme("light")}><Sun size={16} /> 浅色</button>
+                <button type="button" aria-pressed={theme === "dark"} onClick={() => changeTheme("dark")}><Moon size={16} /> 深色</button>
+              </div>
             </div>
-            <Button onClick={advanced}>切换高级模式</Button>
+            <div className="preference-line"><span>界面模式</span><Button onClick={switchMode}>{simple ? "切换高级模式" : "切换简洁模式"}</Button></div>
+            <div className="preference-line"><span>帮助</span><TextLink to="#help">快速使用与常见问题</TextLink></div>
           </div>
         </Panel>
       </div>
-      <div className="preferences-stack">
-        <AssistantSettings simple work={work} live={live} act={act} />
-        <Panel icon={CircleHelp} title="帮助"><div className="setup-copy">
-          <TextLink to="#help">快速使用与常见问题</TextLink>
-          <Button onClick={guide}>打开首次使用引导</Button>
-        </div></Panel>
-      </div>
+      {!simple && section === "diagnostics" && <Settings live={live} />}
     </div>
   </>;
 }

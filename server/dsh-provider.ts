@@ -1,3 +1,4 @@
+import { nativeBaseURL, nativePatch } from "../agent-autoloop/plugins/dsh/official.ts";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -27,6 +28,16 @@ export function baseAddress(input: string) {
 export async function prepareDshProvider(
   value: unknown, model: string, effort: string, previous?: { provider: DshProvider; model: string; effort: string }, imported?: ImportedDshModel,
 ) {
+  if (imported?.native) {
+    const provider: DshProvider = { ref: randomUUID().replaceAll("-", ""), api: "anthropic-messages",
+      baseURL: nativeBaseURL, thinkingFormat: "default", effortValue: "" };
+    const prior = previous?.provider;
+    if (prior?.source?.id === imported.native && refPattern.test(prior.ref) &&
+        await readFile(join(store(), prior.ref, "route.yml"), "utf8").catch(() => "") === providerPatch(prior, model, effort, imported)) {
+      return { provider: prior, secret: "" };
+    }
+    return { provider, secret: "", imported, create: true as const };
+  }
   if (!value || typeof value !== "object" || Object.keys(value).length !== 5 || !model) {
     throw new RouterError(400, "请填写 DSH 自定义供应商和模型 ID。");
   }
@@ -63,6 +74,7 @@ export async function prepareDshProvider(
 }
 
 function providerPatch(provider: DshProvider, model: string, effort: string, imported?: ImportedDshModel) {
+  if (imported?.native) return json(nativePatch(imported.native, model, effort));
   // DSH requires at least one enabled level even when the selected level is off.
   const reasoningEfforts = effort === "off" ? { off: provider.effortValue || null, high: "high" }
     : effort ? { [effort]: provider.effortValue || effort } : undefined;
@@ -97,7 +109,7 @@ export async function writeDshProvider(provider: DshProvider, secret: string, mo
   await mkdir(directory, { mode: 0o700 });
   try {
     const credentials = join(directory, ".credentials.yaml");
-    await writeFile(credentials, json({ version: 1, refs: { [keyName]: secret } }), { flag: "wx", mode: 0o600 });
+    if (!imported?.native) await writeFile(credentials, json({ version: 1, refs: { [keyName]: secret } }), { flag: "wx", mode: 0o600 });
     await writeFile(join(directory, "route.yml"), providerPatch(provider, model, effort, imported), { flag: "wx", mode: 0o600 });
   } catch {
     await removeUnpublishedDshProvider(provider);

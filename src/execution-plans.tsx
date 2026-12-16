@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import { CODEX_EFFORTS, DSH_APIS, DSH_EFFORTS, TASK_TYPES, TOOL_CAPABILITIES } from "../shared/router.ts";
+import { providerLabel, modelLabel, nativeHint } from "./dsh-options.ts";
+import { DSH_NATIVE, CODEX_EFFORTS, DSH_APIS, DSH_EFFORTS, TASK_TYPES, TOOL_CAPABILITIES } from "../shared/router.ts";
 import type { AntigravityCatalog, DshCatalogEntry, ExecutionConfig, ModelProfile, ExecutionPlan, RouterProject, RouterResult, TaskRequirements, ToolCapability } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
 import type { Act } from "./runs.tsx";
@@ -36,8 +37,9 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
   const model = route?.models.find(({ id }) => id === modelId);
   const problem = route?.reason ?? model?.reason ?? (route && modelId && !model ? "原模型已从 DSH 配置中移除。" :
     sourceId && !route ? "原供应商配置已移除或无法读取。已保存的任务仍可使用原版本。" : undefined);
-  const [protocol, setProtocol] = useState(plan?.provider?.api ?? "openai-completions");
-  const [baseURL, setBaseURL] = useState(plan?.provider?.baseURL ?? "");
+  const gateway = plan?.provider?.source?.profile === DSH_NATIVE ? undefined : plan?.provider;
+  const [protocol, setProtocol] = useState(gateway?.api ?? "openai-completions");
+  const [baseURL, setBaseURL] = useState(gateway?.baseURL ?? "");
   const [effort, setEffort] = useState(plan?.effort ?? initial?.effort ?? "");
   const models = [...new Set(plans.flatMap((item) =>
     item.provider?.api === protocol && item.provider.baseURL === baseURL.trim().replace(/\/+$/, "") ? [item.model] : []))];
@@ -56,7 +58,8 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
           <option value="">选择供应商</option>
           {sourceId && !catalog.some(({ profile, id }) => profile + "/" + id === sourceId) && <option value={sourceId} disabled>原供应商配置已不可用</option>}
           {catalog.map(({ profile, id, api, reason }) => <option key={profile + "/" + id} value={profile + "/" + id}>
-            {profile} · {id} · {api ? apiLabels[api] : "未知协议"}{reason ? "（不兼容）" : ""}
+            {profile === DSH_NATIVE ? providerLabel({ profile, id, reason }) :
+              profile + " · " + id + " · " + (api ? apiLabels[api] : "未知协议") + (reason ? "（不兼容）" : "")}
           </option>)}
         </select>
       </label>
@@ -64,7 +67,7 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
         <select name="model" aria-label="模型 ID" value={modelId} onChange={(event) => { setModelId(event.target.value); setEffort(""); }} required disabled={busy || !route || !!route.reason}>
           <option value="">选择模型 ID</option>
           {modelId && !model && <option value={modelId} disabled>{modelId}（已失效）</option>}
-          {route?.models.map(({ id, reason }, index) => <option key={id + ":" + index} value={id}>{id}{reason ? "（不兼容）" : ""}</option>)}
+          {route?.models.map(({ id, reason }, index) => <option key={id + ":" + index} value={id}>{modelLabel(route, id)}{reason ? "（不兼容）" : ""}</option>)}
         </select>
       </label>
       <label className="field">思考强度
@@ -74,6 +77,7 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
           {model?.efforts.map((level) => <option key={level}>{level}</option>)}
         </select>
       </label>
+      {route?.profile === DSH_NATIVE && !problem && <small>{nativeHint(route)}</small>}
       {problem && <ErrorLine>{problem}</ErrorLine>}
     </>}
     {mode === "custom" && <>
@@ -88,7 +92,7 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
       </label>
       <label className="field">API Key
         <input type="password" name="dsh-key" autoComplete="new-password" maxLength={2048} disabled={busy}
-          required={!plan?.provider} placeholder={plan?.provider ? "留空保留已保存的密钥" : "输入供应商密钥"} />
+          required={!gateway} placeholder={gateway ? "留空保留已保存的密钥" : "输入供应商密钥"} />
       </label>
       <ModelPicker initial={plan?.model ?? ""} models={models} defaultLabel="选择模型 ID"
         catalogLabel="列表来自此供应商已保存的方案。" disabled={busy} />
@@ -130,7 +134,7 @@ export function AntigravityFields({ plan, catalog, busy }: {
       onChange={(event) => setEffort(event.target.value)}>
       <option value="">{fixed ? "由模型型号确定" : "继承 CLI 默认"}</option>
       {["low", "medium", "high", "xhigh", "max"].map((level) => <option key={level}>{level}</option>)}
-    </select><small>保存时核对 CLI 支持的强度。型号已含强度时，沿用其设定。</small></label>
+    </select></label>
   </>;
 }
 

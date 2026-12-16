@@ -6,6 +6,7 @@
 // left waiting. It has no desktop session to open.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isNativePatch } from "./official.ts";
 import { HOME } from "../../host/home.ts";
 import { execFileSync } from "node:child_process";
 import { commandLine } from "../../host/command.ts";
@@ -64,10 +65,10 @@ export default {
   ],
   environment(turn) {
     if (!turn.providerRef) return {};
-    providerKey(turn.providerRef);
     const home = providerHome(turn.providerRef);
     try {
       const patch = JSON.parse(readFileSync(join(home, "route.yml"), "utf8"));
+      if (!isNativePatch(patch)) providerKey(turn.providerRef);
       const selection = patch.find((entry: { id: string }) => entry.id === "agent-default-model")?.config;
       if (selection?.model !== turn.model || selection?.reasoningEffort !== turn.effort) throw new Error();
     } catch {
@@ -76,7 +77,9 @@ export default {
     return { DSH_HOME: home };
   },
   read(stdout, code, stderr, providerRef) {
-    if (providerRef) {
+    const native =
+      providerRef && isNativePatch(JSON.parse(readFileSync(join(providerHome(providerRef), "route.yml"), "utf8")));
+    if (providerRef && !native) {
       const key = providerKey(providerRef);
       stdout = stdout.replaceAll(JSON.stringify(key).slice(1, -1), "[已隐藏]");
       stderr = stderr.replaceAll(key, "[已隐藏]");
@@ -116,6 +119,14 @@ export default {
       const why = failed || tail(stderr);
       if (code !== 0) reading.error = `退出码 ${code}：${why || "没留下原因"}`;
       else reading.error = why || NO_RESULT;
+    }
+    if (native && reading.error) {
+      if (/ACCOUNT_QUOTA|quota|insufficient balance|余额不足/i.test(stdout))
+        reading.error = "DeepSeek 官方额度不足，请检查对应账号的用量和余额。";
+      else if (/SIGN_IN_REQUIRED|sign in|unauthorized|invalid api key/i.test(stdout))
+        reading.error = "请在本机 DSH 中核对 DeepSeek 登录或 API Key。";
+      else if (failed || final?.reason?.kind === "error" || !final)
+        reading.error = "DeepSeek 官方请求未完成，请检查本机 DSH 的登录、网络和模型可用性。";
     }
     return reading;
   },

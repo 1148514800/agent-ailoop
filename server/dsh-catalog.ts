@@ -3,7 +3,8 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { parse } from "yaml";
-import { DSH_APIS, DSH_EFFORTS, type DshCatalogEntry } from "../shared/router.ts";
+import { nativeProviders, nativeModels, nativeEfforts } from "../agent-autoloop/plugins/dsh/official.ts";
+import { DSH_NATIVE, DSH_APIS, DSH_EFFORTS, type DshCatalogEntry } from "../shared/router.ts";
 import { compatibilityError, modelOptions, object, providerOptions } from "./dsh-import-schema.ts";
 import { baseAddress } from "./dsh-provider.ts";
 import { RouterError } from "./router.ts";
@@ -97,17 +98,47 @@ async function portableRoutes(home: string) {
   return (await Promise.all((await directoryProfiles(home)).map((profile) => profileRoutes(home, profile)))).flat();
 }
 
+async function officialRoutes(home: string) {
+  const pkg = object(await readYaml(join(home, "profiles", "headless", "package.json")));
+  const bundles = object(object(pkg.dsh).profile).bundles;
+  if (!Array.isArray(bundles) || !bundles.includes("@deepseek-ai/dsh-headless")) return [];
+  const file = join(home, ".credentials.yaml");
+  const info = await lstat(file).catch(() => undefined);
+  const credentials = object(info && (process.platform === "win32" || !(info.mode & 0o077)) ? await readYaml(file) : undefined);
+  const grant = object(object(credentials.records)["deepseek-account-platform/default"]);
+  const payload = object(grant.payload);
+  const account = credentials.version === 1 && grant.kind === "grant" && payload.version === 1 &&
+    payload.issuer === "https://platform.deepseek.com" && typeof payload.token === "string" && payload.token.trim() && !payload.token.startsWith("dsh_mock_");
+  const key = (credentials.version === 1 && object(credentials.refs).DEEPSEEK_API_KEY) || process.env.DEEPSEEK_API_KEY;
+  // The bundled catalog is advisory. Scanning must never send a request or obtain an inference token.
+  return nativeProviders.map(id => ({
+    profile: DSH_NATIVE, id,
+    reason: id === "deepseek-account"
+      ? (!account ? "请先在本机 DeepSeek Harness 中登录官方账号，然后重新扫描。" : undefined)
+      : (typeof key !== "string" || !key.trim() ? "未检测到 DEEPSEEK_API_KEY。请在本机 DSH 配置官方 API Key 后重新扫描。" : undefined),
+    models: nativeModels.map(id => ({ id, efforts: [...nativeEfforts] })),
+  }));
+}
+
 export async function dshCatalog(): Promise<DshCatalogEntry[]> {
   const home = await dshHome();
   if (!home) return [];
-  return (await portableRoutes(home)).map(({ profile, id, api, models, reason }) => ({
+  return [...await officialRoutes(home), ...(await portableRoutes(home)).map(({ profile, id, api, models, reason }) => ({
     profile, id, api, reason, models: models.map(({ id, efforts, reason }) => ({ id, efforts, reason })),
-  }));
+  }))];
 }
 
 export async function configuredDshRoute(input: unknown, modelId: string, effort: string) {
   const { profile, id } = object(input);
   const home = await dshHome();
+  if (home && profile === DSH_NATIVE) {
+    const route = (await officialRoutes(home)).find(item => item.id === id);
+    if (!route || route.reason) throw new RouterError(409, route?.reason ?? "未检测到 DSH 官方供应商。");
+    if (!route.models.some(m => m.id === modelId && (!effort || m.efforts.some(e => e === effort)))) {
+      throw new RouterError(400, "请选择 DSH 官方支持的模型和思考强度。");
+    }
+    return { settings: {}, source: { profile, id: route.id }, imported: { native: route.id, id: route.id, provider: {}, model: {} } };
+  }
   if (!home || !profileName(profile) || typeof id !== "string" || !providerId.test(id)) {
     throw new RouterError(400, "DSH Profile 或供应商标识无效。");
   }

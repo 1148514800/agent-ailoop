@@ -115,9 +115,9 @@ export async function scanAgents(rules: Rules, workerName: string | undefined, s
 
 const nameKey = (value: string) => value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 
-export function agentNameTaken(rules: Rules, name: string) {
+export function agentNameTaken(rules: Rules, name: string, exceptId?: string) {
   const key = nameKey(name);
-  return Object.values(rules.agents).some(agent => nameKey(agent.name) === key);
+  return Object.entries(rules.agents).some(([id, agent]) => id !== exceptId && nameKey(agent.name) === key);
 }
 
 export function editableAgent(rules: Rules, id: string, worker?: string) {
@@ -151,8 +151,9 @@ export async function localAgent(
   }
   if (editId !== undefined) {
     const current = editableAgent(rules, editId, workerName);
-    if (!current || current.use !== adapter || current.name !== name) throw new RouterError(409, "助手身份已变化，请刷新列表。");
-    return { agentId: editId, agent: { ...current, access } };
+    if (!current || current.use !== adapter) throw new RouterError(409, "助手身份已变化，请刷新列表。");
+    if (current.name !== name.trim() && agentNameTaken(rules, name, editId)) throw new RouterError(409, "已添加同名助手，请换一个名称。");
+    return { agentId: editId, agent: { ...current, name: name.trim(), access } };
   }
   if (agentNameTaken(rules, name)) throw new RouterError(409, "已添加同名助手。请直接编辑已有助手，或为其他配置使用不同的名称。");
   const scan = await inspect(adapter, signal);

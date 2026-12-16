@@ -674,10 +674,11 @@ export function createRouter(options: {
         if (!model || !source) throw new RouterError(400, "请选择 DSH 本机供应商和模型。");
         const imported = await configuredDshRoute(source, model, effort);
         route = await prepareDshProvider(imported.settings, model, effort, undefined, imported.imported);
-        if ([agent.name, model].some(value => value.includes(route!.secret))) throw new RouterError(400, "助手设置包含凭据。");
+        if (route.secret && [agent.name, model].some(value => value.includes(route!.secret))) throw new RouterError(400, "助手设置包含凭据。");
       }
       const rawRules = JSON.parse(before.raw);
       const saved = previous ? rawRules.agents[agentId] : agent;
+      saved.name = agent.name;
       saved.access = agent.access;
       if (!keep) {
         if (model) saved.model = model; else delete saved.model;

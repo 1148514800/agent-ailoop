@@ -52,14 +52,13 @@ export function routerConfig(env: NodeJS.ProcessEnv): RouterModelConfig {
 export function routerEndpoint(base: string) {
   try {
     const url = new URL(base);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) throw new Error();
+    if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error();
     if (url.username || url.password || url.search || url.hash) throw new Error();
     const prefix = url.pathname.replace(/\/+$/, "");
     url.pathname = prefix + (prefix.endsWith("/chat/completions") ? "" : "/chat/completions");
     return url;
   } catch {
-    throw new RouterError(503, "AUTOLOOP_ROUTER_BASE_URL 必须使用 HTTPS，回环地址可使用 HTTP。");
+    throw new RouterError(503, "API Base URL 仅支持 HTTP 或 HTTPS，请勿包含账号、密码、查询参数或片段。");
   }
 }
 

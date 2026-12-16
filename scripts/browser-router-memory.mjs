@@ -603,6 +603,7 @@ try {
   headers = { origin: base, "x-console-csrf": (await (await page.request.get(base + "/api/session")).json()).csrf };
   const sourcePath = base + "/api/router/event-sources";
   await page.goto(base + "/#settings");
+  await page.getByRole("button", { name: "接入与服务", exact: true }).click();
   const eventSettings = page.getByRole("region", { name: "GitHub 事件来源" });
   await eventSettings.getByLabel("仓库", { exact: true }).fill("fixture/project");
   await eventSettings.getByLabel("关联项目").selectOption("game-box");
