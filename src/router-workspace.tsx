@@ -143,7 +143,7 @@ export function ProjectSidebar({ work, active, targetProject, select, managePoli
     setAction({
       title: deleting ? "删除" + label + "？" : "重命名" + label,
       description: deleting ? "将从历史列表删除「" + title + "」。" +
-        (chat ? "含任务的会话请使用「隐藏会话」。" : "") + "已派发的任务不会停止，项目文件与执行记录会保留。" : "设置侧栏中显示的名称。",
+        (chat ? "关联任务结束后可删除。如仍有待处理事项，请使用「隐藏会话」。" : "") + "已派发的任务不会停止，项目文件与执行记录会保留。" : "设置侧栏中显示的名称。",
       fields: deleting ? undefined : [{ label: "名称", name: "title", value: title, max: 100, required: true }],
       confirm: deleting ? "删除" : "保存", danger: deleting,
       async run(values) {
@@ -235,7 +235,7 @@ export function ProjectSidebar({ work, active, targetProject, select, managePoli
                   run: () => managePolicy(project) },
                 { name: "创建会话", icon: SquarePen, disabled: pending || work.loading || !!project.error || !project.scope,
                   run: () => chooseProject(true) },
-                ...(project.directory ? [{ name: "移除项目", icon: FolderMinus, danger: true, run: () => remove(project) }] : []),
+                ...(project.directory || (project.id === "default" && project.scope) ? [{ name: "移除项目", icon: FolderMinus, danger: true, run: () => remove(project) }] : []),
               ]} />
             </div>
             {expanded && [...sessions.map(item => ({ at: item.updated, row: chatLink(item) })),
@@ -269,10 +269,10 @@ export function ProjectDialogs({ preferredAgent, work, act, adding, removing, cl
       close(); work.reloadProjects(); work.setNotice(message);
     }} action={{
       title: "移除项目",
-      description: `将「${removing.name}」（${removing.directory}）从任务工作台移除。工程文件、规则和历史记录会保留。`,
+      description: `将「${removing.name}」（${removing.directory ?? "默认项目"}）从任务工作台移除。工程文件、规则和历史记录会保留。`,
       confirm: "确认移除", danger: true,
       async run() {
-        await act("/router/projects/remove", { projectId: removing.id });
+        await act("/router/projects/remove", { projectId: removing.id, ...(removing.id === "default" && { scope: removing.scope }) });
         return simple ? "项目已从工作台移除。" : "项目已从 AI Router 移除。";
       },
     }} />}

@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { rulesRevision } from "../agent-autoloop/protocol/rules.ts";
 import type { State } from "../shared/types.ts";
 import type { Hub } from "./hub.ts";
-import { configSnapshot, dataHome, digest, eventPrefix, loadRules, metadataFile, parseRouterRules, PROJECT_PREFIX,
+import { configSnapshot, dataHome, digest, eventPrefix, loadRules, metadataFile, parseRouterRules, projectScopeOf, PROJECT_PREFIX,
   readProjectMetadata, replaceConfig, ruleName, rulesFile, validProject, withProjectLock } from "./router-rule-config.ts";
 import { routerTaskPrompt } from "./router-task-prompt.ts";
 import { RouterError } from "./router.ts";
@@ -82,7 +82,7 @@ export function projectManagement(deps: {
   }
 
   async function changeProject(operation: "create" | "remove", body: Record<string, unknown>, signal: AbortSignal) {
-    const fields = operation === "create" ? ["name", "directory", "agentId"] : ["projectId"];
+    const fields = operation === "create" ? ["name", "directory", "agentId"] : body.projectId === "default" ? ["projectId", "scope"] : ["projectId"];
     if (Object.keys(body).length !== fields.length || fields.some((field) => typeof body[field] !== "string")) {
       throw new RouterError(400, "项目字段不正确。");
     }
@@ -106,9 +106,14 @@ export function projectManagement(deps: {
 
       if (operation === "remove") {
         const id = body.projectId;
-        if (!validProject(id) || id === "default") throw new RouterError(400, "默认项目不能移除，其他项目需要有效的项目编号。");
+        if (!validProject(id)) throw new RouterError(400, "需要有效的项目编号。");
         const rule = rules.rules.find((item) => item.name === ruleName(id));
-        const entry = metadata.get(id);
+        if (id === "default" && (!rule || body.scope !== projectScopeOf(id, rule.cwd))) {
+          throw new RouterError(409, "默认项目目录已变更，请刷新后重试。");
+        }
+        const entry = metadata.get(id) ?? (id === "default" && rule
+          ? { name: basename(rule.cwd) || rule.name, fingerprint: digest(JSON.stringify(rule)), removed: undefined }
+          : undefined);
         if (!rule || !entry || entry.fingerprint !== digest(JSON.stringify(rule))) {
           throw new RouterError(409, "只能移除由网页添加且仍由网页管理的项目。");
         }
@@ -157,7 +162,7 @@ export function projectManagement(deps: {
         const projectId = rule.name === "ai-router" ? "default" : rule.name.slice(PROJECT_PREFIX.length);
         if (rule.name !== "ai-router" && !rule.name.startsWith(PROJECT_PREFIX)) return false;
         const entry = metadata.get(projectId);
-        return nameKey(entry?.name ?? basename(rule.cwd)) === nameKey(name);
+        return !entry?.removed && nameKey(entry?.name ?? basename(rule.cwd)) === nameKey(name);
       })) throw new RouterError(409, "该项目名称已存在，请换一个名称。");
 
       const updated = JSON.parse(before.raw);

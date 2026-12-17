@@ -386,14 +386,39 @@ export function openRouterMemory(home: string) {
     rename(id: string, title: string) {
       db.prepare("UPDATE router_sessions SET title=? WHERE id=?").run(title, id);
     },
-    archive(id: string, archived: boolean, remove = false) {
+    // Approved operations persist after dispatch. Inspect their receipts and the sessions
+    // created by the coordinator, without treating independent target sessions as children.
+    removalTasks(id: string) {
+      const scope = "SELECT ? UNION SELECT origin_session FROM router_global_operations WHERE session=? AND origin_session IS NOT NULL";
+      if (db.prepare(`SELECT 1 FROM router_messages WHERE session_id IN (${scope})
+          AND status IN ('thinking','checking','unknown','ready') LIMIT 1`).get(id, id)) {
+        throw new RouterError(409, "请先核对尚未完成的消息，或使用「隐藏会话」。");
+      }
+      if (db.prepare(`SELECT 1 FROM router_global_operations o WHERE o.session=? AND (
+          o.status='proposed' OR (o.status='approved'
+            AND NOT EXISTS (SELECT 1 FROM router_messages m WHERE m.request_id=o.id AND m.status IN ('done','blocked','cancelled','error'))
+            AND NOT EXISTS (SELECT 1 FROM router_task_actions a WHERE a.request_id=o.id AND a.status IN ('accepted','blocked','discarded'))))
+          LIMIT 1`).get(id)) {
+        throw new RouterError(409, "还有待确认或待核对的协调操作，请先处理或使用「隐藏会话」。");
+      }
+      const tasks = db.prepare(`SELECT t.id, t.session_id AS sessionId, t.origin,
+        (SELECT max(sequence) FROM router_task_actions WHERE task_id=t.id) AS lastAction,
+        EXISTS (SELECT 1 FROM router_task_actions WHERE task_id=t.id AND status IN ('confirm','queued','posting','unknown'))
+        OR EXISTS (SELECT 1 FROM router_subscriptions WHERE task=t.id AND status='active' AND expires>?)
+        OR EXISTS (SELECT 1 FROM router_subscription_proposals WHERE task=t.id AND status='pending')
+        OR EXISTS (SELECT 1 FROM router_events WHERE task=t.id AND status='waiting') AS pending
+        FROM router_tasks t WHERE t.session_id IN (${scope}) ORDER BY t.id`).all(Date.now(), id, id) as unknown as
+          (StoredTask & { lastAction: number | null; pending: number })[];
+      if (tasks.some(t => t.pending)) throw new RouterError(409, "还有任务操作或事件订阅待处理，请先处理或使用「隐藏会话」。");
+      return tasks;
+    },
+    archive(id: string, archived: boolean, remove = false, verified?: string) {
       transaction(() => {
         if (remove) {
-          if (!archived || db.prepare("SELECT 1 FROM router_messages WHERE session_id=? AND status IN ('thinking','checking','unknown')").get(id))
-            throw new RouterError(409, "请先核对尚未完成的消息。");
-          if (this.hasTasks(id) || db.prepare("SELECT 1 FROM router_global_operations WHERE session=? AND status IN ('proposed','approved')").get(id))
-            throw new RouterError(409, "此会话关联任务或协调操作，请使用「隐藏会话」保留管理入口。");
-          db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,1)").run("chat:" + id);
+          const tasks = this.removalTasks(id);
+          if (!archived || ((tasks.length || verified) && JSON.stringify(tasks) !== verified))
+            throw new RouterError(409, "关联任务尚未核对或已变化，请重试或使用「隐藏会话」。");
+          db.prepare("INSERT INTO router_sidebar(item,deleted) VALUES(?,1) ON CONFLICT(item) DO UPDATE SET deleted=1").run("chat:" + id);
         }
         db.prepare("UPDATE router_sessions SET archived=?,policy_revision=policy_revision+1 WHERE id=?").run(archived ? Date.now() : null, id);
         if (archived) discardSession(id);
