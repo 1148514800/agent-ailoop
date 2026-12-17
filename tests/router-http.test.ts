@@ -768,10 +768,23 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   await writeFile(join(home, "config.json"), JSON.stringify({ url: hubUrl, owner, source: { name: "workstation", key: source },
     worker: { name: "plans-worker", key: workerKey } }));
   const custom = { ...research, name: "DSH 网关", model: "partner/model", effort: "high", tasks: ["general"],
-    provider: { api: "openai-completions", baseURL: "https://gateway.invalid/v1", key: "test-provider-secret",
+    provider: { api: "openai-completions", baseURL: "http://192.168.1.20:8000/v1", key: "test-provider-secret",
       thinkingFormat: "deepseek", effortValue: "max" } };
+  for (const [baseURL, reason] of [
+    ["ftp://gateway.invalid", /HTTP/], ["http://user:private-value@gateway.invalid", /凭据/],
+    ["http://gateway.invalid?key=private-value", /查询参数/], ["https://gateway.invalid/#private-value", /锚点/],
+    ["http://", /地址/], ["http:///path", /地址/],
+  ] as const) {
+    const invalid = await send("plans", { ...custom, provider: { ...custom.provider, baseURL } });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.result.error, reason);
+    assert.ok(!invalid.result.error.includes("private-value"));
+  }
   const configured = await send("plans", custom);
   assert.equal(configured.status, 200, configured.result.error);
+  assert.equal((await send("plans", { ...custom, id: configured.result.id, provider: {
+    ...custom.provider, key: "", baseURL: custom.provider.baseURL.replace("http:", "https:"),
+  } })).status, 400);
   const plans = await fetch(base + "/api/router/plans", { headers }).then((res) => res.text());
   assert.ok(!plans.includes(custom.provider.key));
   assert.ok(!(await readFile(disk, "utf8")).includes(custom.provider.key));
@@ -820,6 +833,7 @@ test("named plans bind each Run to the selected agent revision and reject unveri
   assert.notEqual(customWorkerJob.agent.providerRef, config.agents["fixture-dsh"].providerRef);
   assert.equal(customWorkerJob.agent.effort, "high");
   const providerFolder = join(home, "dsh-routes", customWorkerJob.agent.providerRef!);
+  assert.ok((await readFile(join(providerFolder, "route.yml"), "utf8")).includes(custom.provider.baseURL));
   assert.ok((await readFile(join(providerFolder, "route.yml"), "utf8")).includes('"reasoningEffort": "high"'));
   assert.ok(!(await readFile(join(providerFolder, "route.yml"), "utf8")).includes(custom.provider.key));
   if (process.platform !== "win32") {
@@ -905,7 +919,9 @@ test("reused DSH providers isolate selected models, gateway credentials and queu
     ] },
     blocked: { api: "openai-completions", baseURL: "https://blocked.invalid", apiKeyEnv: "FIXTURE_A",
       headers: { Authorization: "private-fixture-header" }, models: [{ id: "model-one" }] },
-    beta: { api: "openai-completions", baseURL: "https://beta.invalid", apiKeyEnv: "FIXTURE_B",
+    unsafe: { api: "openai-completions", baseURL: "http://internal.invalid/v1?key=private-query", apiKeyEnv: "FIXTURE_B",
+      models: [{ id: "model-two" }] },
+    beta: { api: "openai-completions", baseURL: "http://beta.invalid:8000/v1", apiKeyEnv: "FIXTURE_B",
       models: [{ id: "model-two", reasoningEfforts: { high: "max" } }] },
   } } }]);
   const patchFile = join(folder, "cordis.patch.yml");
@@ -937,9 +953,15 @@ test("reused DSH providers isolate selected models, gateway credentials and queu
     const catalog = result.dshCatalog;
     assert.deepEqual([...new Set(catalog.map((entry: { profile: string }) => entry.profile))], ["research_2026", "web"]);
     const alfa = catalog.find((entry: { profile: string; id: string }) => entry.profile === "web" && entry.id === "alfa");
+    const beta = catalog.find((entry: { id: string }) => entry.id === "beta");
+    const unsafe = catalog.find((entry: { id: string }) => entry.id === "unsafe");
+    assert.match(unsafe.reason, /查询参数/);
+    assert.equal(beta.reason, undefined);
+    assert.equal(beta.plainHttp, true);
+    assert.ok(!alfa.plainHttp);
     assert.deepEqual(alfa.models, [{ id: "model-one", efforts: ["off", "low", "high"] }, { id: "model-two", efforts: [] }]);
     assert.ok(JSON.stringify(catalog).includes("custom-model"));
-    for (const privateValue of ["alfa.invalid", "FIXTURE_A", "private-fixture-header", "Authorization", "max_completion_tokens"]) {
+    for (const privateValue of ["private-query", "internal.invalid", "beta.invalid", "alfa.invalid", "FIXTURE_A", "private-fixture-header", "Authorization", "max_completion_tokens"]) {
       assert.ok(!JSON.stringify(catalog).includes(privateValue));
     }
     const make = { id: "", name: "本机第一模型", agentId: "fixture-dsh", model: "model-one", effort: "low",
@@ -983,7 +1005,7 @@ test("reused DSH providers isolate selected models, gateway credentials and queu
       refs.add(job.agent.providerRef);
       const directory = join(home, "dsh-routes", job.agent.providerRef);
       const imported = JSON.parse(await readFile(join(directory, "route.yml"), "utf8"))[1].config.providers[gateway];
-      assert.equal(imported.baseURL, "https://" + gateway + ".invalid");
+      assert.equal(imported.baseURL, gateway === "beta" ? "http://beta.invalid:8000/v1" : "https://alfa.invalid");
       assert.equal(imported.defaultContextWindow, capacity);
       assert.equal(imported.models[0].reasoningEfforts?.[effort!], mapped);
       if (model === "model-one") {

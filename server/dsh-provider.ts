@@ -14,15 +14,17 @@ const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 const keyPattern = /^[\x21-\x7e]{1,2048}$/;
 
 export function baseAddress(input: string) {
-  try {
-    const url = new URL(input);
-    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.protocol !== "https:" && !(local && url.protocol === "http:")) throw new Error();
-    if (url.username || url.password || url.search || url.hash) throw new Error();
-    return url.href.replace(/\/+$/, "");
-  } catch {
-    throw new RouterError(400, "Base URL 必须是 HTTPS 地址。本机回环地址也可使用 HTTP。请勿附带凭据、查询参数或锚点。");
+  if (!/^https?:\/\/[^/]/i.test(input) || /[\s\\]/.test(input) || !URL.canParse(input)) {
+    throw new RouterError(400, "Base URL 地址无效，请填写完整的 HTTP 或 HTTPS 地址，例如 http://gateway.example:8000/v1。");
   }
+  const url = new URL(input);
+  if (url.username || url.password || /^https?:\/\/[^/?#]*@/i.test(input)) {
+    throw new RouterError(400, "Base URL 不能包含账号或密码等凭据。请单独配置 API Key。");
+  }
+  if (input.includes("?") || input.includes("#")) {
+    throw new RouterError(400, "Base URL 不能包含查询参数（?）或锚点（#）。请只填写服务地址和路径。");
+  }
+  return url.href.replace(/\/+$/, "");
 }
 
 export async function prepareDshProvider(

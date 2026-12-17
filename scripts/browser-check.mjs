@@ -27,7 +27,7 @@ const dshHome = join(sandbox, "dsh");
 const dshProfile = join(dshHome, "profiles", "research_web");
 await mkdir(dshProfile, { recursive: true });
 await writeFile(join(dshProfile, "cordis.patch.yml"), JSON.stringify([{ id: "llm-pi-ai", config: { providers: {
-  demo: { api: "openai-completions", baseURL: "https://example.invalid", apiKeyEnv: "DSH_DEMO_KEY", models: [
+  demo: { api: "openai-completions", baseURL: "http://gateway.invalid:8000/v1", apiKeyEnv: "DSH_DEMO_KEY", models: [
     { id: "demo-research", reasoningEfforts: { high: "max" } }, { id: "demo-fast" },
   ] },
   restricted: { api: "openai-completions", baseURL: "https://example.invalid", apiKeyEnv: "DSH_DEMO_KEY",
@@ -643,6 +643,7 @@ try {
   assert.equal(await plans.getByLabel("模型 ID", { exact: true }).isDisabled(), true);
   assert.equal(await plans.getByText("browser-private-fixture").count(), 0);
   await supplier.selectOption("research_web/demo");
+  await plans.getByText(/HTTP 会明文传输/).waitFor();
   await plans.getByLabel("模型 ID", { exact: true }).selectOption("demo-fast");
   assert.equal(await plans.getByLabel("思考强度").locator("option").count(), 1);
   await plans.getByLabel("模型 ID", { exact: true }).selectOption("demo-research");

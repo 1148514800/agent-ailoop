@@ -6,6 +6,7 @@ import { parse } from "yaml";
 import { nativeProviders, nativeModels, nativeEfforts } from "../agent-autoloop/plugins/dsh/official.ts";
 import { DSH_NATIVE, DSH_APIS, DSH_EFFORTS, type DshCatalogEntry } from "../shared/router.ts";
 import { compatibilityError, modelOptions, object, providerOptions } from "./dsh-import-schema.ts";
+import { isPlainHttp } from "../shared/router-settings.ts";
 import { baseAddress } from "./dsh-provider.ts";
 import { RouterError } from "./router.ts";
 
@@ -70,7 +71,7 @@ async function profileRoutes(home: string, profile: string) {
         if (!credential) reason = "缺少受支持的 API Key 引用。";
         else options = providerOptions(route, api);
       } catch (error) {
-        reason = error instanceof RouterError ? "供应商地址无效或附带了凭据、查询参数或锚点。" : compatibilityError(error);
+        reason = error instanceof RouterError ? error.message : compatibilityError(error);
       }
     }
 
@@ -123,7 +124,8 @@ async function officialRoutes(home: string) {
 export async function dshCatalog(): Promise<DshCatalogEntry[]> {
   const home = await dshHome();
   if (!home) return [];
-  return [...await officialRoutes(home), ...(await portableRoutes(home)).map(({ profile, id, api, models, reason }) => ({
+  return [...await officialRoutes(home), ...(await portableRoutes(home)).map(({ profile, id, api, models, reason, baseURL }) => ({
+    ...(!reason && isPlainHttp(baseURL) && { plainHttp: true }),
     profile, id, api, reason, models: models.map(({ id, efforts, reason }) => ({ id, efforts, reason })),
   }))];
 }

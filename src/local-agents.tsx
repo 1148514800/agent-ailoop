@@ -5,7 +5,7 @@ import { DSH_NATIVE, CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type An
 import { api, messageOf } from "./data.ts";
 import type { Agent } from "../shared/types.ts";
 import type { Act } from "./runs.tsx";
-import { Badge, Button, ErrorLine, Notice, Panel } from "./ui.tsx";
+import { Badge, Button, ErrorLine, HttpWarning, Notice, Panel } from "./ui.tsx";
 
 import { ModelPicker } from "./router-models.tsx";
 import { AntigravityFields } from "./execution-plans.tsx";
@@ -51,6 +51,7 @@ function LocalDshModel({ catalog, busy, editing, providerId }: {
         <option value="default">跟随 DSH 后台默认设置</option>
       </select>
     </label>
+    {route?.plainHttp && <HttpWarning />}
     {route ? <>
       <label className="field">模型 ID<select name="model" required disabled={busy} value={model}
         onChange={event => selectModel(event.target.value)}>
