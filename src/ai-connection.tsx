@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { RouterField, RouterSettings, RouterSettingsDraft } from "../shared/router-settings.ts";
 import { api, ApiError, messageOf } from "./data.ts";
-import { Button, ErrorLine, Notice } from "./ui.tsx";
+import { Button, ErrorLine, HttpWarning, Notice } from "./ui.tsx";
 
 type Snapshot = { settings: RouterSettings; revision: string };
 type Operation = "test" | "save" | "test-and-save";
@@ -69,13 +69,6 @@ export function useAiConnection(csrf: string, expired: () => void) {
 export type AiConnectionState = ReturnType<typeof useAiConnection>;
 
 const sourceLabel = { none: "未配置", file: "本机配置文件", environment: "进程环境变量", mixed: "本机配置文件和进程环境变量" };
-
-function HttpWarning({ address }: { address: string }) {
-  if (!URL.canParse(address)) return null;
-  const url = new URL(address);
-  if (url.protocol !== "http:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
-  return <Notice>HTTP 会明文传输 API Key 和对话内容。请仅在可信网络中使用，公网建议使用 HTTPS。</Notice>;
-}
 
 export function AiConnection({ connection, guided = false, saved }: { connection: AiConnectionState; guided?: boolean; saved(): void }) {
   const { snapshot, error } = connection;

@@ -35,7 +35,7 @@ try {
   const profile = join(process.env.DSH_HOME, "profiles", "desktop");
   await mkdir(profile, { recursive: true });
   await writeFile(join(profile, "cordis.patch.yml"), JSON.stringify([{ id: "llm-pi-ai", config: { providers: {
-    demo: { api: "openai-completions", baseURL: "https://example.invalid", apiKeyEnv: "DEMO_KEY",
+    demo: { api: "openai-completions", baseURL: "http://gateway.invalid:8000/v1", apiKeyEnv: "DEMO_KEY",
       models: [{ id: "demo-model", reasoningEfforts: { low: "low", high: "high" } }] }
   } } }]));
   const headless = join(process.env.DSH_HOME, "profiles", "headless");
@@ -313,6 +313,7 @@ try {
   await button(page, "编辑 DeepSeek Harness").click();
   const form = page.locator(".agent-setup form");
   await form.getByLabel("DSH 供应商").selectOption({ label: "desktop · demo" });
+  await form.getByText(/HTTP 会明文传输/).waitFor();
   await form.getByLabel("模型 ID").selectOption("demo-model");
   assert.deepEqual(await form.getByLabel("思考强度", { exact: true }).locator("option").allTextContents(), ["使用模型默认设置", "low", "high"]);
   await form.getByLabel("思考强度", { exact: true }).selectOption("low");
@@ -336,6 +337,7 @@ try {
   assert.equal(after["dsh-local"].providerRef, assistant.providerRef);
   assert.equal(after["dsh-local"].access, "edit");
   assert.equal(after["dsh-local"].name, "DSH 自用");
+  const desktopProfile = await readFile(join(profile, "cordis.patch.yml"));
   await rm(join(profile, "cordis.patch.yml"));
   await button(page, "编辑 DSH 自用").click();
   assert.equal(await form.getByLabel("DSH 供应商").inputValue(), "demo");
@@ -423,6 +425,39 @@ try {
   assert.equal(latest.usage.input, 12);
   await shot(page, "agy-result", "v0.4.9");
   console.log("通过。Chromium 验证 Antigravity 注册、方案选型和 Worker 回执。");
+
+  // Saving tiers changes automatic routing. Exercise them after the standalone plan above.
+  await writeFile(join(profile, "cordis.patch.yml"), desktopProfile);
+  await button(page, "切换简洁模式").click();
+  await page.goto(address + "#settings");
+  const tiers = page.locator(".tier-settings");
+  for (const [scope, tier, mode, model] of [
+    ["项目单独设置", "Fast", "existing", "demo-model"],
+    ["全局默认", "Strong", "custom", "custom-model"],
+  ]) {
+    await button(tiers, scope).click();
+    await button(tiers, "设置 " + tier).click();
+    const dialog = page.getByRole("dialog", { name: new RegExp("设置 " + tier) });
+    await dialog.getByLabel("绑定 Agent").selectOption("dsh-local");
+    await dialog.getByLabel("DSH 供应商").selectOption(mode);
+    if (mode === "existing") {
+      await dialog.getByLabel("本机供应商").selectOption("desktop/demo");
+      await dialog.getByLabel("模型 ID", { exact: true }).selectOption(model);
+    } else {
+      await dialog.getByLabel("Base URL").fill("http://192.168.1.20:8000/v1");
+      await dialog.getByLabel("API Key").fill(fixtureKey);
+      await dialog.getByLabel("模型 ID", { exact: true }).selectOption("!custom");
+      await dialog.getByLabel("自定义模型 ID").fill(model);
+    }
+    await dialog.getByText(/HTTP 会明文传输/).waitFor();
+    const savedTier = page.waitForResponse(r => r.url().endsWith("/router/plans") && r.request().method() === "POST");
+    await button(dialog, "保存档位").click();
+    const response = await savedTier;
+    assert.equal(response.status(), 200);
+    assert.ok(!(await response.text()).includes(fixtureKey));
+    await tiers.getByText(new RegExp(model)).waitFor();
+  }
+  console.log("通过。项目 Fast 复用本机 HTTP 供应商，全局 Strong 保存自定义 HTTP 地址。");
 
 } finally {
   await browser?.close();

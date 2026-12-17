@@ -1,3 +1,4 @@
+import { isPlainHttp } from "../shared/router-settings.ts";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { AlertCircle, ArrowUpRight, ChevronDown, CircleCheck, Inbox, LoaderCircle, X } from "lucide-react";
@@ -33,6 +34,11 @@ export function Empty({ title, children, icon: Icon = Inbox }: { title: string; 
 
 export function ErrorLine({ children }: { children: ReactNode }) {
   return <div className="notice error" role="alert"><AlertCircle size={17} /> <span>{children}</span></div>;
+}
+
+export function HttpWarning({ address }: { address?: string }) {
+  if (address !== undefined && !isPlainHttp(address)) return null;
+  return <Notice>HTTP 会明文传输 API Key 和对话内容。请仅在可信网络中使用，公网建议使用 HTTPS。</Notice>;
 }
 
 export function Notice({ children }: { children: ReactNode }) {

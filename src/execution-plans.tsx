@@ -6,7 +6,7 @@ import type { AntigravityCatalog, DshCatalogEntry, ExecutionConfig, ModelProfile
 import { api, messageOf } from "./data.ts";
 import type { Act } from "./runs.tsx";
 import { ModelPicker } from "./router-models.tsx";
-import { Button, ErrorLine, Notice } from "./ui.tsx";
+import { Button, ErrorLine, HttpWarning, Notice } from "./ui.tsx";
 
 export const taskLabels = { coding: "编程", research: "研究", operation: "操作", general: "通用" };
 const toolLabels = { browser_use: "浏览器操作", desktop_use: "桌面操作" };
@@ -41,6 +41,7 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
   const [protocol, setProtocol] = useState(gateway?.api ?? "openai-completions");
   const [baseURL, setBaseURL] = useState(gateway?.baseURL ?? "");
   const [effort, setEffort] = useState(plan?.effort ?? initial?.effort ?? "");
+  const sameGateway = gateway?.api === protocol && gateway.baseURL === baseURL.trim().replace(/\/+$/, "");
   const models = [...new Set(plans.flatMap((item) =>
     item.provider?.api === protocol && item.provider.baseURL === baseURL.trim().replace(/\/+$/, "") ? [item.model] : []))];
   return <>
@@ -77,6 +78,7 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
           {model?.efforts.map((level) => <option key={level}>{level}</option>)}
         </select>
       </label>
+      {route?.plainHttp && <HttpWarning />}
       {route?.profile === DSH_NATIVE && !problem && <small>{nativeHint(route)}</small>}
       {problem && <ErrorLine>{problem}</ErrorLine>}
     </>}
@@ -90,9 +92,10 @@ function DshFields({ plan, plans, catalog, busy, initial, providerId }: {
         <input type="url" name="dsh-base-url" value={baseURL} onChange={(event) => setBaseURL(event.target.value)}
           placeholder="https://gateway.example/v1" required disabled={busy} />
       </label>
+      <HttpWarning address={baseURL} />
       <label className="field">API Key
         <input type="password" name="dsh-key" autoComplete="new-password" maxLength={2048} disabled={busy}
-          required={!gateway} placeholder={gateway ? "留空保留已保存的密钥" : "输入供应商密钥"} />
+          required={!sameGateway} placeholder={sameGateway ? "留空保留已保存的密钥" : "输入供应商密钥"} />
       </label>
       <ModelPicker initial={plan?.model ?? ""} models={models} defaultLabel="选择模型 ID"
         catalogLabel="列表来自此供应商已保存的方案。" disabled={busy} />
