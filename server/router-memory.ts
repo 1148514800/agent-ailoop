@@ -998,7 +998,16 @@ export function createRouterMemory(options: {
         return publicSession(record);
       }
       if (body.remove === true) {
-        db().archive(record.id, true, true);
+        const database = db();
+        const tasks = database.removalTasks(record.id);
+        for (const target of tasks) {
+          const { snapshot } = await control.state(session(target.sessionId), target, signal, false);
+          if (!snapshot?.proof?.complete || !["done", "nothing", "failed", "cancelled"].includes(snapshot.status)) {
+            throw new RouterError(409, "关联任务仍在处理或暂时无法核对，请稍后重试或使用「隐藏会话」。");
+          }
+        }
+        signal.throwIfAborted();
+        database.archive(record.id, true, true, JSON.stringify(tasks));
         return { removed: true };
       }
       if (typeof body.title === "string" && body.archived === undefined && body.title.trim() && body.title.length <= 100 && body.title.isWellFormed()) {

@@ -543,14 +543,12 @@ export function createRouter(options: {
             }
             return store.confirm(accepted.event);
           };
-          const rules = await loadRules();
-          const entry = projectId === "default" ? undefined
-            : readProjectMetadata(await configSnapshot(metadataFile(file))).get(projectId);
-          eventId = entry || isModelProfile(profile) || isPlanChoice(profile) || choice === "auto" ? await withProjectLock(file, signal, async () => {
+          // Serialize new submissions with removal, including direct tasks on the built-in project.
+          eventId = await withProjectLock(file, signal, async () => {
             const metadata = readProjectMetadata(await configSnapshot(metadataFile(file)));
             if (metadata.get(projectId)?.removed) throw new RouterError(409, "该项目已从 AI Router 移除。任务未提交。");
             return dispatch(await loadRules());
-          }) : await dispatch(rules);
+          });
         }
 
         const result = await hubRequest<EventOutcome>(hub, "/v1/events/" + eventId, hub.source.key, signal);

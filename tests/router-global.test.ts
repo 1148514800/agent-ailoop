@@ -259,6 +259,7 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
   t.after(() => rm(dir, { recursive: true, force: true }));
   const counters: string[] = [];
   let gammaReceipt = false;
+  let lifecycle: "done" | "claimed" | "approval" = "claimed";
   const projectList = projects.map((id) => ({ id, name: id, scope, rule: id, executionRevisions: { default: "d".repeat(64) }, execution: {
     agent: "codex", name: "Codex", use: "codex", worker: "local", model: null, effort: null, tier: null,
   } }));
@@ -275,7 +276,7 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
       if (body.projectId === "gamma") throw new DispatchUnknown();
       return { action: "execute", eventId: 1, run: { id: 1 } };
     },
-    memoryTask: async () => gammaReceipt ? snapshot(3) : null,
+    memoryTask: async () => gammaReceipt ? { ...snapshot(3, lifecycle), proof: { complete: true } } : null,
   } as unknown as RouterHandler;
   const memory = createRouterMemory({ home: dir, router,
     config: async () => ({ endpoint: new URL("http://127.0.0.1:1"), key: "isolated-key", model: "fixture" }),
@@ -294,12 +295,14 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
     const plan = await call(path + "/messages", { requestId: id, content: "分别读取三个项目的 README" }) as
       { operations: { id: string; status: string }[] };
     assert.equal(plan.operations.length, 3);
+    await assert.rejects(call(path, { remove: true }), /协调操作/);
     assert.equal(counters.length, 0);
     // Public fields are unchanged. A hidden permission change invalidates the old proposal before submit.
     projectList.find(item => item.id === "beta")!.executionRevisions.default = "e".repeat(64);
     const coordination = path + "/coordinate/" + id;
     const confirmed = await call(coordination, { selected: plan.operations.map(({ id }) => id) }) as typeof plan;
     assert.deepEqual(confirmed.operations.map(({ status }) => status), ["accepted", "blocked", "unknown"]);
+    await assert.rejects(call(path, { remove: true }), /尚未完成/);
     await call(path + "/scope", { projects, execution: [] });
     assert.deepEqual(counters, ["alpha", "gamma"]);
     // After posting, a different revision cannot trigger resubmission or prevent receipt lookup.
@@ -313,6 +316,12 @@ test("group confirmation isolates failure and looks up an unknown receipt instea
     const fresh = await call(path + "/messages", { requestId: next, content: "再次分别读取三个项目的 README" }) as typeof plan;
     const refused = await call(path + "/coordinate/" + next, { selected: [fresh.operations[1].id] }) as typeof plan;
     assert.equal(refused.operations[1].status, "blocked");
+    assert.deepEqual(counters, ["alpha", "gamma", "beta"]);
+    await assert.rejects(call(path, { remove: true }), /关联任务/);
+    lifecycle = "approval";
+    await assert.rejects(call(path, { remove: true }), /关联任务/);
+    lifecycle = "done";
+    assert.deepEqual(await call(path, { remove: true }), { removed: true });
     assert.deepEqual(counters, ["alpha", "gamma", "beta"]);
   } finally { await memory.close(); }
 });

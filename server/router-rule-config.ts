@@ -136,7 +136,7 @@ export function readProjectMetadata(snapshot: ConfigSnapshot) {
     const value: unknown = JSON.parse(snapshot.raw);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
     return new Map(Object.entries(value).map(([id, entry]: [string, ProjectEntry]) => {
-      if (!validProject(id) || id === "default" || !entry || typeof entry.name !== "string" ||
+      if (!validProject(id) || !entry || (id === "default" && entry.removed !== true) || typeof entry.name !== "string" ||
           !entry.name.trim() || !/^[a-f0-9]{64}$/.test(entry.fingerprint) ||
           (entry.removed !== undefined && entry.removed !== true)) throw new Error();
       return [id, entry];

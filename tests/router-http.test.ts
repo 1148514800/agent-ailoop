@@ -106,6 +106,29 @@ test("missing session, invalid CSRF and foreign origins never reach the model", 
     { entry: "disabled", receive: "unverified", error: null });
 });
 
+test("retiring the built-in workspace requires its current scope and prevents direct dispatch", async () => {
+  const headers = { cookie, origin: base, "content-type": "application/json", "x-console-csrf": csrf };
+  const list = async () => (await (await fetch(base + "/api/router/projects", { headers })).json()).projects;
+  const send = (path: string, body: object) => fetch(base + "/api/router/" + path, {
+    method: "POST", headers, body: JSON.stringify(body),
+  });
+  const file = process.env.AGENT_AUTOLOOP_RULES!;
+  const original = await readFile(file, "utf8");
+  const { scope } = (await list()).find((p: { id: string }) => p.id === "default");
+  const retire = (scope: string) => send("projects/remove", { projectId: "default", scope });
+  try {
+    assert.equal((await retire("stale")).status, 409);
+    assert.equal((await retire(scope)).status, 200);
+    assert.equal((await retire(scope)).status, 200);
+    assert.ok(!(await list()).some((p: { id: string }) => p.id === "default"));
+    const result = await send("task", { requestId: randomUUID(), projectId: "default", needsPlan: false, message: "已移除" });
+    assert.equal(result.status, 409);
+    assert.match((await result.json()).error, /移除/);
+    assert.equal(await readFile(file, "utf8"), original);
+    assert.equal(routerRuns().length, 0);
+  } finally { await rm(file + ".router-projects.json", { force: true }); }
+});
+
 test("model options expose only distinct visible model IDs from the local Codex cache", async () => {
   const endpoint = base + "/api/router/model-options";
   const fetchOptions = () => fetch(endpoint, { headers: { cookie } });
