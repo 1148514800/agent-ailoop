@@ -1,5 +1,5 @@
 import { Bot, CodeXml, Orbit, Terminal, Sparkles, ScanSearch } from "lucide-react";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { providerLabel, modelLabel, nativeHint } from "./dsh-options.ts";
 import { DSH_NATIVE, CODEX_EFFORTS, type AgentScan, type LocalAgentKind, type AntigravityCatalog, type ExecutionConfig, type DshCatalogEntry } from "../shared/router.ts";
 import { api, messageOf } from "./data.ts";
@@ -10,7 +10,7 @@ import { Badge, Button, ErrorLine, HttpWarning, Notice, Panel } from "./ui.tsx";
 import { ModelPicker } from "./router-models.tsx";
 import { AntigravityFields } from "./execution-plans.tsx";
 
-export const AntigravityPending = createContext(false);
+import { AntigravityPending } from "./agent-context.ts";
 
 type Defaults = ExecutionConfig & { access?: "read" | "edit" | "full"; revision?: string };
 type Options = AgentScan & { providerId?: string; currentCatalog?: AntigravityCatalog };

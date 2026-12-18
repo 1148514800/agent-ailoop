@@ -355,13 +355,18 @@ export function openRouterMemory(home: string) {
     },
     list(before: number, beforeId: string, search: string, archived: boolean) {
       const run = Number(/^(?:run\s*)?#?([1-9]\d*)$/i.exec(search.trim())?.[1]);
-      return db.prepare(`SELECT ${sessions} FROM router_sessions
-        WHERE ${archived ? "" : "NOT"} (archived IS NOT NULL OR EXISTS (
-          SELECT 1 FROM router_sidebar WHERE item='hidden:'||router_sessions.id AND deleted=1))
-        AND NOT EXISTS (SELECT 1 FROM router_sidebar WHERE item='chat:'||router_sessions.id AND deleted=1)
-        AND (updated<? OR (updated=? AND id>?)) AND (instr(lower(title),lower(?))>0 OR (? > 0 AND EXISTS (
+      // Keep archived IS NULL visible to SQLite so the default feed uses router_sessions_recent
+      // in display order and stops at the page boundary, even with a deep cursor.
+      const hidden = "EXISTS (SELECT 1 FROM router_sidebar WHERE item='hidden:'||router_sessions.id AND deleted=1)";
+      const visibility = archived ? "(archived IS NOT NULL OR " + hidden + ")" : "archived IS NULL AND NOT " + hidden;
+      const match = search ? `AND (instr(lower(title),lower(?))>0 OR (? > 0 AND EXISTS (
           SELECT 1 FROM router_messages WHERE session_id=router_sessions.id AND run_id=?
-        ))) ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, search, run || 0, run || 0) as unknown as Session[];
+        )))` : "";
+      return db.prepare(`SELECT ${sessions} FROM router_sessions
+        WHERE ${visibility}
+        AND NOT EXISTS (SELECT 1 FROM router_sidebar WHERE item='chat:'||router_sessions.id AND deleted=1)
+        AND updated<=? AND (updated<? OR id>?) ${match}
+        ORDER BY updated DESC,id LIMIT 41`).all(before, before, beforeId, ...(search ? [search, run || 0, run || 0] : [])) as unknown as Session[];
     },
     create(projectId: string | null, scope: string | null, identity: string | null, projects?: string[]) {
       const id = randomUUID();

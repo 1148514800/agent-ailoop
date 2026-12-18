@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ChevronDown, Clock3, FileText, History, Square, Workflow } from "lucide-react";
 import type { Fact, FactRow, Run, State } from "../shared/types.ts";
 import { active, agentName, amount, api, cost, fmtDate, labelOf, messageOf, runLabels, runStatus } from "./data.ts";
@@ -22,7 +22,7 @@ export function Runs({ state, query, navigate }: { state: State; query: URLSearc
   const agent = query.get("agent") ?? "";
   const rule = query.get("rule") ?? "";
   const status = query.get("status") ?? "";
-  const all = mergeRuns(state.runs, older);
+  const all = useMemo(() => mergeRuns(state.runs, older), [state.runs, older]);
   const rows = all.filter((run) => {
     if ((section === "active" && !active(run)) || (section === "past" && active(run))) return false;
     return (!agent || run.agent === agent) && (!rule || run.rule === rule) && (!status || runStatus(run) === status);

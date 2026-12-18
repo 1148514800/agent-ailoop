@@ -1,28 +1,41 @@
-import { AntigravityPending } from "./local-agents.tsx";
-import { WatchdogDashboard } from "./watchdog.tsx";
-import { ProactiveWork, RouterInbox } from "./router-proactive.tsx";
+import { AntigravityPending } from "./agent-context.ts";
 import { GlobalWorkbench, ProjectPolicyDialog, useProjectPolicies } from "./router-global.tsx";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
+import { Activity, CircleHelp, Bot, ClipboardCheck, Inbox, ShieldCheck, Zap, Plus, LayoutDashboard, ListTodo, LoaderCircle, Menu, Moon, PanelLeft, RefreshCw, Server, Settings2, SquarePen, Sun, Workflow, X } from "lucide-react";
 import type { Pause } from "../shared/types.ts";
-import { Approvals } from "./approvals.tsx";
-import { Dashboard } from "./dashboard.tsx";
 import { ConversationPanel, useConversations } from "./router-conversations.tsx";
-import { RouterPanel } from "./router.tsx";
 import type { SendRouterMessage } from "./router.tsx";
 import { ProjectDialogs, ProjectSidebar, useRouterWorkspace } from "./router-workspace.tsx";
 import type { RouterProject, RouterResult } from "../shared/router.ts";
 import { api, ApiError, fmtDate, messageOf } from "./data.ts";
 import { useLive } from "./live.ts";
-import { Agents, Rules } from "./manage.tsx";
-import { EventFeed, RunDetail, Runs } from "./runs.tsx";
 import type { Act } from "./runs.tsx";
 import { Badge, Button, Confirm, Empty, ErrorLine, Heading, Notice } from "./ui.tsx";
 import type { Action } from "./ui.tsx";
 import { useAiConnection } from "./ai-connection.tsx";
-import { ConsoleSettings, Help, SetupGuide } from "./simple-settings.tsx";
 import "./styles.css";
+
+// An older tab may still refer to bundles removed by a console upgrade.
+function loadFailure() {
+  return { default: () => <div className="notice" role="alert">页面资源加载失败，请保存草稿后刷新。
+    <Button onClick={() => location.reload()}>重新加载</Button></div> };
+}
+const WatchdogDashboard = lazy(() => import("./watchdog.tsx").then(m => ({ default: m.WatchdogDashboard }), loadFailure));
+const ProactiveWork = lazy(() => import("./router-proactive.tsx").then(m => ({ default: m.ProactiveWork }), loadFailure));
+const RouterInbox = lazy(() => import("./router-proactive.tsx").then(m => ({ default: m.RouterInbox }), loadFailure));
+const Approvals = lazy(() => import("./approvals.tsx").then(m => ({ default: m.Approvals }), loadFailure));
+const Dashboard = lazy(() => import("./dashboard.tsx").then(m => ({ default: m.Dashboard }), loadFailure));
+const RouterPanel = lazy(() => import("./router.tsx").then(m => ({ default: m.RouterPanel }), loadFailure));
+const Agents = lazy(() => import("./manage.tsx").then(m => ({ default: m.Agents }), loadFailure));
+const Rules = lazy(() => import("./manage.tsx").then(m => ({ default: m.Rules }), loadFailure));
+const EventFeed = lazy(() => import("./runs.tsx").then(m => ({ default: m.EventFeed }), loadFailure));
+const RunDetail = lazy(() => import("./runs.tsx").then(m => ({ default: m.RunDetail }), loadFailure));
+const Runs = lazy(() => import("./runs.tsx").then(m => ({ default: m.Runs }), loadFailure));
+const ConsoleSettings = lazy(() => import("./simple-settings.tsx").then(m => ({ default: m.ConsoleSettings }), loadFailure));
+const Help = lazy(() => import("./simple-settings.tsx").then(m => ({ default: m.Help }), loadFailure));
+const SetupGuide = lazy(() => import("./simple-settings.tsx").then(m => ({ default: m.SetupGuide }), loadFailure));
+const loadingPage = <p className="loading-line" role="status"><LoaderCircle className="spin" size={17} /> 正在打开页面…</p>;
 
 const navigation = [
   { id: "overview", name: "运行总览", icon: LayoutDashboard },
@@ -180,6 +193,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
   const upToDate = state && !live.error;
   const activeTask = pid === "router" ? detailId : null;
   const independent = !!detailId || route.query.get("independent") === "1";
+  // Retain a visited task editor when switching pages so drafts and pending requests survive.
+  const showTaskEditor = pid === "router" && independent;
+  const [editorOpened, setEditorOpened] = useState(showTaskEditor);
+  useEffect(() => { if (showTaskEditor) setEditorOpened(true); }, [showTaskEditor]);
   const conversationId = independent ? null : route.query.get("conversation");
   const conversations = useConversations(csrf, true);
   const freshConversation = () => { setFreshProject(null); setConversationReset((value) => value + 1); navigate("#router"); };
@@ -205,6 +222,10 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
     if (!guideDismissed && simple && pid === "router" && !detailId && !adding && online === true &&
         (ai || aiConnection.error) && !work.loading && needsSetup) setGuide(true);
   }, [guideDismissed, simple, pid, detailId, adding, online, ai, aiConnection.error, work.loading, needsSetup]);
+  const selectedChat = conversations.items.find(item => item.id === conversationId);
+  const routerTitle = detailId ? "任务详情" : independent ? "新建任务" : globalTasks ? "全局任务"
+    : proactive ? "主动工作" : watchdog ? "系统监督" : inbox ? "待处理事项"
+    : initialProject || selectedChat?.projectId ? "项目会话" : "全局统筹";
   const pageName = simple && pid === "approvals" ? "待确认" : simple && pid === "settings" ? "设置" : route.page.name;
   const drawerId = route.query.get("details") === "1" ? detailId : positiveId(route.query.get("details"));
   const targetProject = activeTask
@@ -238,7 +259,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
         {visibleNavigation.map(({ id, name, icon: Icon }) =>
           <a key={id} href={"#" + id} aria-current={pid === id ? "page" : undefined} onClick={() => setMobileNav(false)}>
             <Icon size={16} /><span>{simple && id === "approvals" ? "待确认" : simple && id === "settings" ? "设置" : name}</span>{id === "approvals" && pendingConfirmations > 0 && <small className="nav-count">{pendingConfirmations}</small>}</a>)}
-        {!simple && <a href="#help" aria-current={pid === "help" ? "page" : undefined}><span>帮助</span></a>}
+        <a href="#help" onClick={() => setMobileNav(false)} aria-current={pid === "help" ? "page" : undefined}><CircleHelp size={16} /><span>帮助</span></a>
       </nav>
       <div className="rail-mode"><button type="button" className="rail-command" onClick={toggleMode}>
         <Settings2 size={16} /><span>{simple ? "切换高级模式" : "切换简洁模式"}</span>
@@ -248,7 +269,7 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       <header className="topbar">
         <div className="breadcrumb"><Button className="icon-button mobile-menu" icon={Menu} aria-label="打开导航" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)} />
           <Button className="icon-button desktop-menu" icon={PanelLeft} aria-label={rail ? "折叠侧栏" : "展开侧栏"} aria-expanded={rail} onClick={() => setRail(!rail)} />
-          <strong>{pid === "router" ? (detailId ? "任务详情" : independent ? "新建任务" : globalTasks ? "全局任务" : proactive ? "主动工作" : watchdog ? "系统监督" : inbox ? "待处理事项" : "全局统筹") : pageName}</strong></div>
+          <strong>{pid === "router" ? routerTitle : pageName}</strong></div>
         <div className="top-actions">
           {simple ? <a href="#settings" className="connection-status-link" title={availability.tip}><Badge tone={availability.tone} dot>{availability.label}</Badge></a>
             : <Badge tone={online ? "green" : online === false ? "red" : "neutral"} dot>{online ? "中台在线" : online === false ? "中台离线" : "检测中"}</Badge>}
@@ -262,18 +283,19 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
       </header>
       <main className={pid === "router" ? "content router-content" : pid === "settings" ? "content settings-content" : "content"} id="main-content">
         {live.error && <ErrorLine>{live.error}{state && ` 当前显示 ${fmtDate(state.now, state.timezone, "full")} 的快照。`}</ErrorLine>}
+        <Suspense fallback={loadingPage}>
         {pid === "router" && globalTasks && <GlobalWorkbench key={route.query.get("scope") ?? "all"} projects={work.projects} revision={state?.seq ?? 0}
           scope={route.query.get("scope") ?? undefined}
           open={openConversation} create={() => void newGlobalConversation()} />}
         {pid === "router" && proactive && <ProactiveWork csrf={csrf} projects={work.projects} open={openConversation} />}
         {pid === "router" && watchdog && <WatchdogDashboard csrf={csrf} />}
         {pid === "router" && inbox && <RouterInbox cards={state?.cards ?? []} />}
-        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel sidebarTitle={conversations.items.find(item => item.id === conversationId)?.title} key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
+        {pid === "router" && !independent && !globalTasks && !proactive && !inbox && !watchdog && <ConversationPanel sidebarTitle={selectedChat?.title} key={conversationId && conversationId !== startedHere ? conversationId : "fresh:" + conversationReset}
           task={route.query.get("task") ?? route.query.get("ref")} initialProject={initialProject} csrf={csrf} id={conversationId} projects={work.projects} policies={policies} openPolicies={openPolicies} reloadProjects={work.reloadProjects} revision={state?.seq ?? 0}
           open={id => { setStartedHere(id); openConversation(id); }} changed={() => { void conversations.refresh(); void aiConnection.refresh(); }} />}
         <div className="router-host" hidden={pid !== "router" || !independent}>
-          <RouterPanel simple={simple} visible={pid === "router" && independent} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
-            work={work} send={sendRouter} act={write} add={addProject} navigate={navigate} setPending={setRouterPending} online={online && !live.error} />
+          {(editorOpened || showTaskEditor) && <RouterPanel simple={simple} visible={showTaskEditor} reset={reset} id={activeTask} state={state} epoch={live.epoch} visit={route.visit} setTaskTarget={setTaskTarget}
+            work={work} send={sendRouter} act={write} add={addProject} navigate={navigate} setPending={setRouterPending} online={online && !live.error} />}
         </div>
         {pid === "router" && detailId && (route.query.get("details") === "1" || drawerId) && state &&
           <RunDetail key={live.generation + ":" + (drawerId ?? detailId)} id={drawerId ?? detailId} state={state} facts={live.facts} act={write}
@@ -296,11 +318,12 @@ function Shell({ csrf, expired, theme, setTheme }: { csrf: string; expired(): vo
           <div className="panel">{live.error ? <Empty title="暂时无法读取中台" icon={Server}><Button icon={RefreshCw} onClick={() => void live.refresh()} busy={live.refreshing}>重新连接</Button></Empty>
             : <Empty title="正在加载中台状态" icon={LoaderCircle}>正在读取当前快照…</Empty>}</div>
         </>}
+        </Suspense>
         {!simple && upToDate && pid !== "router" && <footer className="content-foot"><span>Agent Autoloop</span><span>快照 <code>#{state.seq}</code> <span className="foot-dot">·</span> {state.timezone}</span></footer>}
       </main>
     </div>
-    {guide && <SetupGuide work={work} connection={aiConnection} live={live} act={write} addProject={addForAgent} close={closeGuide}
-      complete={() => { closeGuide(); if (!simple) toggleMode(); navigate("#router"); }} />}
+    {guide && <Suspense fallback={loadingPage}><SetupGuide work={work} connection={aiConnection} live={live} act={write} addProject={addForAgent} close={closeGuide}
+      complete={() => { closeGuide(); if (!simple) toggleMode(); navigate("#router"); }} /></Suspense>}
     <ProjectDialogs preferredAgent={preferredAgent} work={work} simple={simple} configure={() => { if (guide) closeGuide(); navigate("#settings"); }} act={write} adding={adding} removing={removing} close={() => { setAdding(false); setRemoving(null); }}
       added={(id) => { work.setProjectId(id); refreshPolicies(); if (independent) freshTask(); }} />
     {policyDialog && <ProjectPolicyDialog csrf={csrf} projects={work.projects} policies={policies}

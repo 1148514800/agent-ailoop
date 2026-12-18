@@ -138,14 +138,22 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
     </div>
     {error && <p role="alert">{error}</p>}
     {page && !page.connected && <p role="status">中台状态待同步，已保存的结果仅供参考。</p>}
-    {page && <p className="task-stats" aria-label="任务统计">
+    {!page && !error && <p className="muted" role="status">正在读取任务…</p>}
+    {page && <section className="task-stats" aria-label="任务统计">
       <strong>可见项目 {scope ? page.stats.visibleProjects : projects.length} 个 · 匹配 {page.stats.total} 项任务 · 本页 {page.items.length} 项</strong>
-      {page.next && " · 还有更多记录"}<br />
-      {page.connected && <>执行中 {page.stats.running} · 排队或待执行 {page.stats.queued} · 待审批 {page.stats.approval}
-        {" · 需人工核对 "}{page.stats.review}{" · 已完成 "}{page.stats.completed}{" · "}</>}
-      状态待核对 {page.stats.unverified}<br />
-      等待事件 {page.stats.event} 项任务，可与执行状态重叠 · 待确认事项 {page.stats.confirmationItems} 项
-    </p>}
+      {page.next && " · 还有更多记录"}
+      <dl>
+        {page.connected && <>
+          <div><dt>执行中</dt><dd>{page.stats.running}</dd></div>
+          <div><dt>排队或待执行</dt><dd>{page.stats.queued}</dd></div>
+          <div><dt>待审批</dt><dd>{page.stats.approval}</dd></div>
+          <div><dt>需人工核对</dt><dd>{page.stats.review}</dd></div>
+          <div><dt>已完成</dt><dd>{page.stats.completed}</dd></div>
+        </>}
+        <div><dt>状态待核对</dt><dd>{page.stats.unverified}</dd></div>
+      </dl>
+      <small>待确认事项 {page.stats.confirmationItems} 项 · 等待事件 {page.stats.event} 项任务，可能同时处于其他状态</small>
+    </section>}
     <div className="global-task-list">
       {page?.items.map((task) => <article className="conversation-task" key={task.id}>
         <div className="task-line"><button className="project-name" onClick={() => open(task.session, task.id)}>{task.ref} · {task.historicalBinding && "历史绑定 · "}{projects.find(({ id }) => id === task.project)?.name ?? task.project}</button>
@@ -156,7 +164,12 @@ export function GlobalWorkbench({ projects, revision, scope, open, create }: {
           task.proposals > 0 && "待确认订阅 " + task.proposals, task.assistant, task.plan].filter(Boolean).join(" · ")}</small>
         {task.summary && <p>{task.stale && "上次核对摘要："}{task.summary}</p>}
       </article>)}
-      {page && !page.items.length && <p>没有匹配的任务。</p>}
+      {page && !page.items.length && <div className="empty-list">
+        <strong>没有匹配的任务。</strong>
+        {project || state || search || history ? <button onClick={() => {
+          setProject(""); setState(""); setSearch(""); setHistory(false); setBefore(null);
+        }}>清除筛选</button> : <p>在会话中交给助手的任务会显示在这里。</p>}
+      </div>}
     </div>
     {(page?.next || before) && <div className="global-filters">
       {before && <button onClick={() => setBefore(null)}>回到最新</button>}

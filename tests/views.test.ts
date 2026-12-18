@@ -1,6 +1,7 @@
 // Older active runs appear on both the first snapshot and their historical page.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { fmtDate } from "../src/data.ts";
 import { mergeRuns, streamPosition } from "../src/model.ts";
 import type { Run } from "../shared/types.ts";
 
@@ -14,4 +15,12 @@ test("a reconnect skips previously displayed facts and refuses to cross a cursor
   assert.equal(streamPosition(71, 71), "duplicate");
   assert.equal(streamPosition(71, 73), "gap");
   assert.equal(streamPosition(71, 72), "next");
+});
+
+test("dates retain format and Hub timezone across switches", () => {
+  assert.equal(fmtDate(0, "UTC", "time"), "00:00:00");
+  assert.equal(fmtDate(0, "Asia/Shanghai", "time"), "08:00:00");
+  assert.match(fmtDate(0, "UTC", "full"), /1970.*00:00:00/);
+  assert.equal(fmtDate(0, "UTC", "time"), "00:00:00");
+  assert.equal(fmtDate("invalid", "UTC"), "—");
 });

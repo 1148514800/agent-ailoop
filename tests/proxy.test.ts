@@ -5,7 +5,7 @@ import { createServer, get } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProjectFolderPicker } from "../server/project-folder-picker.ts";
 import { createConsole } from "../server/proxy.ts";
@@ -85,7 +85,7 @@ test("a browser opens a local session without credentials and writes with CSRF, 
 });
 
 test("folder browsing requires local authorization, validates the selection and opens one window at a time", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "router-folder-picker-"));
+  const root = await mkdtemp(join(process.platform === "win32" ? homedir() : tmpdir(), "router-folder-picker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const folder = join(root, "中文 工程 ' & $");
   await mkdir(folder);

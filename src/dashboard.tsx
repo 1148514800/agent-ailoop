@@ -1,7 +1,7 @@
 import { Activity, ArrowDownRight, Bot, CalendarClock, Check, CircleHelp, Clock3, Layers3, ListTodo, Radio, RotateCcw, SquarePen, Timer, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { Run, Spending, State } from "../shared/types.ts";
-import { agentName, amount, cost, fmtDate, runLabels, runStatus } from "./data.ts";
+import { amount, cost, fmtDate, runLabels, runStatus } from "./data.ts";
 import { Badge, Button, Empty, Heading, Panel, TextLink } from "./ui.tsx";
 
 export function RunBadge({ run }: { run: Run }) {
@@ -11,11 +11,12 @@ export function RunBadge({ run }: { run: Run }) {
 
 export function RunTable({ runs, state, compact, query = "" }: { runs: Run[]; state: State; compact?: boolean; query?: string }) {
   if (!runs.length) return <Empty title="没有符合条件的轮次" icon={ListTodo}>新的执行记录会显示在这里。</Empty>;
+  const names = new Map(state.agents.map(agent => [agent.id, agent.name]));
   return <div className="table-scroll"><table className="run-table">
     <thead><tr><th>轮次 / 规则</th><th>Agent</th><th>状态</th><th>{compact ? "最近更新" : "开始时间"}</th>{!compact && <><th>完成时间</th><th>结果</th></>}<th aria-label="查看详情" /></tr></thead>
     <tbody>{runs.map((run) => <tr key={run.id}>
       <td><a href={`#runs/${run.id}${query ? "?" + query : ""}`} className="run-name"><span>{run.rule}</span><small className="mono">#{run.id}{run.manual ? " · 手动" : ""}</small></a></td>
-      <td><span className="agent-ref"><Bot size={14} />{agentName(state, run.agent)}</span></td><td><RunBadge run={run} /></td>
+      <td><span className="agent-ref"><Bot size={14} />{names.get(run.agent) ?? run.agent}</span></td><td><RunBadge run={run} /></td>
       <td className="table-date">{fmtDate(compact ? run.finishedAt ?? run.claimedAt ?? run.createdAt : run.claimedAt, state.timezone)}</td>
       {!compact && <><td className="table-date">{fmtDate(run.finishedAt, state.timezone)}</td><td className="table-result" title={run.error || run.summary}>{run.error || run.summary || "—"}</td></>}
       <td><a className="row-link" href={`#runs/${run.id}${query ? "?" + query : ""}`} aria-label={`查看第 ${run.id} 轮详情`}><ArrowDownRight size={16} /></a></td>
@@ -56,8 +57,8 @@ export function Dashboard({ state, newTask }: { state: State; newTask(): void })
       <span className="date-chip"><CalendarClock size={16} />{new Intl.DateTimeFormat("zh-CN", { timeZone: state.timezone, dateStyle: "long" }).format(new Date(state.now))}</span>
     </Heading>
     <div className="metrics">
-      <Metric icon={Activity} label="正在执行" tone="blue" value={t.running} note={t.unknown ? `${t.unknown} 轮状态未知` : "Worker 已领取"} to="#runs?status=claimed" />
-      <Metric icon={Layers3} label="排队中" tone="violet" value={Math.max(0, t.queued - t.retrying)} note="等待 Worker 领取" to="#runs?status=queued" />
+      <Metric icon={Activity} label="正在执行" tone="blue" value={t.running} note={t.unknown ? `${t.unknown} 轮状态未知` : "助手已接单"} to="#runs?status=claimed" />
+      <Metric icon={Layers3} label="排队中" tone="violet" value={Math.max(0, t.queued - t.retrying)} note="等待助手接单" to="#runs?status=queued" />
       <Metric icon={RotateCcw} label="等待重试" tone="amber" value={t.retrying} note="等待下次尝试" to="#runs?status=retry" />
       <Metric icon={Check} label="已完成" tone="green" value={t.done} note={`今天完成 ${amount.format(t.doneToday)} 轮`} to="#runs?status=done" />
       <Metric icon={CircleHelp} label="待处理卡片" tone="orange" value={state.cards.length} note={`${state.cards.filter((card) => card.kind === "ask").length} 张需要回复`} to="#approvals" />

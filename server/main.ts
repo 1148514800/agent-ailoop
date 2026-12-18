@@ -43,7 +43,13 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
     return;
   }
   const file = join(files, name);
-  if (!(await stat(file).catch(() => null))?.isFile()) { res.writeHead(404).end(); return; }
+  const info = await stat(file).catch(() => null);
+  if (!info?.isFile()) { res.writeHead(404).end(); return; }
+  // Vite fingerprints JS/CSS. HTML, the logo and all API responses remain no-store.
+  if (!dev && /^assets\/[\w-]+-[\w-]{8}\.(js|css)$/.test(name)) {
+    res.setHeader("cache-control", "private, max-age=31536000, immutable");
+  }
+  res.setHeader("content-length", info.size);
   res.setHeader("content-type", media[name.split(".").at(-1)!]);
   if (req.method === "HEAD") res.end();
   else createReadStream(file).on("error", () => res.destroy()).pipe(res);

@@ -149,6 +149,13 @@ try {
   await panel.getByLabel("统筹目标项目").locator("option[value=game-box]").waitFor({ state: "attached" });
   assert.equal(await panel.getByLabel("统筹目标项目").inputValue(), "");
   assert.equal(await page.getByRole("button", { name: "新建任务", exact: true }).count(), 0);
+  const prompt = panel.getByLabel("会话消息");
+  await prompt.fill("保留我的草稿");
+  await panel.getByRole("button", { name: /拆解需求/ }).click();
+  assert.match(await prompt.inputValue(), /^保留我的草稿\n.*验收标准/);
+  assert.equal(await prompt.evaluate(element => document.activeElement === element), true);
+  assert.equal(calls.length, 0);
+  assert.equal(await panel.getByLabel("统筹目标项目").inputValue(), "");
   await send("你好");
   await panel.getByText("你好！我是全局统筹 AI，有什么可以帮你？", { exact: true }).waitFor();
   const globalBox = panel.getByLabel("会话消息");

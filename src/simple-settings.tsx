@@ -199,7 +199,8 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
     return () => element?.close();
   }, []);
   return <dialog ref={dialog} className="dialog setup-guide" aria-labelledby="setup-title" onCancel={(event) => { event.preventDefault(); close(); }}>
-    <div className="dialog-head"><h2 id="setup-title">首次使用引导</h2></div>
+    <div className="dialog-head"><h2 id="setup-title">首次使用引导</h2><small>{ready.filter(Boolean).length} / 3 已配置</small></div>
+    <p>先连接 AI 就能聊天。需要助手操作文件时，再添加助手和项目。</p>
     <ol className="setup-steps">{titles.map((title, index) => <li key={title}>
       <Button aria-current={step === index ? "step" : undefined} onClick={() => setSelectedStep(index)}>
         {index + 1} {title}{ready[index] ? " ✓" : ""}
@@ -230,12 +231,13 @@ export function SetupGuide({ work, connection, live, act, addProject, close, com
 
 export function Help({ simple }: { simple: boolean }) {
   return <>
-    <Heading title="帮助" />
+    <Heading title="帮助" description="从一次对话开始，了解怎样让助手处理项目任务。" />
     <div className="settings-grid simple-settings help-grid">
       <Panel title="快速开始"><ol>
+        <li>打开「新建会话」，直接提问或点一个示例，补充内容后再发送。</li>
         <li>从侧栏添加项目，填写名称、目录、执行助手和可选的项目描述。</li>
         <li>在「设置 → 项目授权」或聊天栏「项目授权」中统一开启项目的可见性与执行权限。</li>
-        <li>直接在新会话窗口聊天或描述任务，统筹 AI 会自动匹配项目并分配 Fast / Strong 助手。</li>
+        <li>描述任务后，AI 会自动匹配项目。Fast 适合快速处理，Strong 适合深入分析。</li>
         <li>在同一个聊天窗口中可以连续处理不同项目的任务、查询进度，或继续、补充、停止已有任务。</li>
         <li>需要手动指定时，可在输入框下方选择目标项目和执行档位，或从项目菜单创建单项目会话。</li>
       </ol></Panel>

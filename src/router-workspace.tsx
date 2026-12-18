@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FolderOpen, Folder, History, Plus, Search, ShieldCheck, SquarePen, FolderMinus, X } from "lucide-react";
 import { routerProjectOf } from "../shared/router.ts";
 import type { GlobalTier, RouterHistory, RouterProject } from "../shared/router.ts";
@@ -64,9 +64,9 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
   }, [projectsPending, project]);
   useEffect(() => { setCache({ epoch, pages: [], entries: {} }); setHistoryError(""); }, [epoch]);
 
-  const runs = mergeRuns(state?.runs ?? [], pages.flatMap((page) => page.runs))
-    .filter((run) => !run.manual && routerProjectOf(run.rule, run.events));
-  const candidateIds = runs.map((run) => run.id).join(",");
+  const runs = useMemo(() => mergeRuns(state?.runs ?? [], pages.flatMap((page) => page.runs))
+    .filter((run) => !run.manual && routerProjectOf(run.rule, run.events)), [state?.runs, pages]);
+  const candidateIds = useMemo(() => runs.map((run) => run.id).join(","), [runs]);
   useEffect(() => {
     if (!candidateIds) return;
     const controller = new AbortController();
@@ -111,11 +111,11 @@ export function useRouterWorkspace(state: State | null, epoch: AbortSignal, offl
           { ...prev, entries: { ...prev.entries, [id]: { ...record, sidebar } } };
       });
     },
-    history: runs.flatMap((run) => {
+    history: useMemo(() => runs.flatMap((run) => {
       const entry = entries[run.id];
       if (!entry || entry.sidebar?.hidden) return [];
       return [{ ...entry, run, title: entry.sidebar?.title ?? taskTitle(entry.message, "任务 #" + run.id) }];
-    }),
+    }), [runs, entries]),
     cursor, paging, historyError, loadOlder,
     retryHistory: () => { setHistoryError(""); setRetry((value) => value + 1); },
     notice, setNotice,
@@ -174,6 +174,16 @@ export function ProjectSidebar({ work, active, targetProject, select, managePoli
   }
   const chats = list.items;
   const scopeOf = (item: typeof chats[number]) => item.projectId + ":" + item.projectScope;
+  const byScope = useMemo(() => {
+    const groups = new Map<string, typeof chats>();
+    for (const chat of chats) {
+      const key = scopeOf(chat);
+      const group = groups.get(key);
+      if (group) group.push(chat);
+      else groups.set(key, [chat]);
+    }
+    return groups;
+  }, [chats]);
   const recent = chats.filter(item => !activeScopes.has(scopeOf(item)));
   const chatLink = (item: typeof chats[number]) => <div className="history-row" key={item.id}>
     <button className="rail-command" type="button" title={item.title} aria-current={conversation === item.id ? "page" : undefined}
@@ -213,7 +223,7 @@ export function ProjectSidebar({ work, active, targetProject, select, managePoli
       <div className="project-scroll">
         {work.projects.map((project) => {
           const children = project.scope ? grouped.get(project.id + ":" + project.scope) ?? [] : [];
-          const sessions = chats.filter(item => scopeOf(item) === project.id + ":" + project.scope);
+          const sessions = byScope.get(project.id + ":" + project.scope) ?? [];
           if ((filter || list.archived) && !children.length && !sessions.length) return null;
           const expanded = !!filter || list.archived || !(collapsed[project.id] ??
             (project.id !== targetProject && !sessions.some(item => item.id === conversation)));

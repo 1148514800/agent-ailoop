@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from
 import { createServer, request as httpRequest } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { loadHub } from "../server/hub.ts";
@@ -455,7 +455,7 @@ test("project discovery, dispatch and restart recovery preserve project and plan
 });
 
 test("web projects load into the Hub, execute through registered agents and retire without removing records", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "router-managed-projects-"));
+  const workspace = await mkdtemp(join(process.platform === "win32" ? homedir() : tmpdir(), "router-managed-projects-"));
   const directory = join(workspace, "existing");
   await mkdir(directory);
   const marker = join(directory, "keep.txt");

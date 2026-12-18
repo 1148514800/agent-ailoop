@@ -1,7 +1,7 @@
 import { ExecutionPicker, automaticLabel, tiers, executionLabel, pinnedLabel, projectChoices, type ManualChoice } from "./conversation-execution.tsx";
-import { ArrowUp, Bot, ChevronDown, Folder, MessageCircle, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowUp, ArrowUpRight, ListChecks, ScanSearch, Lightbulb, Bot, ChevronDown, Folder, MessageCircle, ShieldCheck, Sparkles } from "lucide-react";
 import { GlobalOperations, GlobalScopeFields } from "./router-global.tsx";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ExecutionPolicy, RouterTaskAction, TaskActionKind } from "../shared/router-controls.ts";
 import type { ProjectPolicy } from "../shared/router-global.ts";
 import type { ModelProfile, RouterProject } from "../shared/router.ts";
@@ -210,13 +210,44 @@ function taskActionKindsFor(access: NonNullable<RouterTaskMemory["control"]>): T
   return actions;
 }
 
+const welcomeArt = <div className="welcome-art" aria-hidden="true">
+  <svg viewBox="0 0 720 100" fill="none">
+    <defs>
+      <linearGradient id="wave-ink">
+        <stop stopColor="var(--blue)" stopOpacity="0" />
+        <stop offset=".31" stopColor="var(--accent)" />
+        <stop offset=".64" stopColor="var(--violet)" />
+        <stop offset="1" stopColor="var(--blue)" stopOpacity="0" />
+      </linearGradient>
+    </defs>
+    {Array.from({ length: 11 }, (_, i) => <path key={i} stroke="url(#wave-ink)" strokeOpacity={0.12 + i * 0.032}
+      d={`M0 50 C110 ${18+i*9} 135 ${113-i*10} 218 49 S316 ${30+i*6} 360 50 S430 ${104-i*8} 510 48 S615 ${6+i*10} 720 50`} />)}
+    <circle cx="218" cy="49" r="3" fill="var(--accent)" /><circle cx="510" cy="48" r="3" fill="var(--violet)" />
+  </svg>
+  <img src="/mark.svg" alt="" width="64" height="64" />
+</div>;
+
+const starters = [
+  { icon: ListChecks, title: "拆解需求", note: "把想法变成可执行的步骤", prompt: "帮我把下面的需求拆成具体步骤，列出优先级和验收标准。先给我方案。我的需求是：" },
+  { icon: ScanSearch, title: "排查问题", note: "分析报错，定位原因", prompt: "分析下面的报错，按可能性列出原因和验证方法。如果信息不够，请先问我。报错内容是：" },
+  { icon: Lightbulb, title: "比较方案", note: "权衡成本、收益和风险", prompt: "请为下面的目标提出两种方案，比较工作量、预期收益和风险，并给出建议。我的目标是：" },
+];
+
 export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task, projects, policies, openPolicies, reloadProjects, revision, open, changed }: {
   task?: string | null; initialProject?: string | null; policies: ProjectPolicy[]; openPolicies(focus?: string): void; reloadProjects(): void;
   csrf: string; id: string | null; projects: RouterProject[]; revision: number;
   sidebarTitle?: string; open(id: string): void; changed(): void;
 }) {
   const [page, setPage] = useState<RouterConversationPage | null>(null);
-  const [target, setTarget] = useState(() => initialProject ? projects.find(({ id, scope, error }) => id === initialProject && scope && !error) : undefined);
+  // A URL can select a project before the catalog arrives. Bind its scope once.
+  // null records an explicit choice to chat without a project.
+  const [target, setTarget] = useState<RouterProject | null | undefined>(() => initialProject
+    ? projects.find(({ id, scope, error }) => id === initialProject && scope && !error) : undefined);
+  useEffect(() => {
+    if (!initialProject || target !== undefined) return;
+    const match = projects.find(({ id, scope, error }) => id === initialProject && scope && !error);
+    if (match) setTarget(match);
+  }, [initialProject, projects, target]);
   const [manualMode, setManualMode] = useState(() => !!initialProject);
   const [globalTarget, setGlobalTarget] = useState("");
   const [globalTier, setGlobalTier] = useState<"" | ModelProfile>("");
@@ -244,16 +275,21 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
   const currentProject = conversation
     ? projects.find(({ id, scope, error }) => id === conversation.projectId && scope === conversation.projectScope && !error)
     : manualMode ? projects.find(({ id, scope, error }) => id === target?.id && scope === target.scope && !error) : undefined;
-  const staleTarget = !id && manualMode && !!target && !currentProject;
+  const unresolved = !id && manualMode && target === undefined && !!initialProject;
 
-  const validProjects = projects.filter(({ scope, error }) => !!scope && !error);
-  const visibleGlobalProjects = conversation?.global
-    ? validProjects.filter(({ id }) => conversation.global!.projects.includes(id))
-    : validProjects.filter(({ id }) => policies.find((entry) => entry.projectId === id)?.visible ?? true);
-  const executableGlobalIds = conversation?.global
-    ? conversation.global.execution
-    : visibleGlobalProjects.filter(({ id }) => policies.find((entry) => entry.projectId === id)?.executionValid).map(({ id }) => id);
+  const { validProjects, visibleGlobalProjects, executableGlobalIds } = useMemo(() => {
+    const validProjects = projects.filter(({ scope, error }) => !!scope && !error);
+    const grants = new Map(policies.map(item => [item.projectId, item]));
+    const scope = conversation?.global;
+    const allowed = scope && new Set(scope.projects);
+    const visibleGlobalProjects = validProjects.filter(({ id }) => allowed ? allowed.has(id) : grants.get(id)?.visible ?? true);
+    const executableGlobalIds = scope?.execution ?? visibleGlobalProjects
+      .filter(({ id }) => grants.get(id)?.executionValid).map(({ id }) => id);
+    return { validProjects, visibleGlobalProjects, executableGlobalIds };
+  }, [projects, policies, conversation?.global]);
   const pinnedProject = isGlobal && globalTarget ? visibleGlobalProjects.find(({ id }) => id === globalTarget) : undefined;
+  const missingPin = isGlobal && !!globalTarget && !pinnedProject;
+  const staleTarget = unresolved || (!id && manualMode && !!target && !currentProject) || missingPin;
   const pinnedExecutable = !!pinnedProject && executableGlobalIds.includes(pinnedProject.id);
 
   const mode = conversation?.policy ?? policy;
@@ -383,9 +419,16 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
   </label>;
   return <section className={"conversation-panel " + (id || draft ? "chat-thread" : "chat-start")} aria-label="持续会话工作台">
     {(id || !draft) && <header>
-      {!id && <img src="/mark.svg" alt="" width="44" height="44" />}
+      {!id && welcomeArt}
       <h1>{sidebarTitle ?? conversation?.title ?? (id ? "正在读取会话…" : "今天想做什么？")}</h1>
-      {!id && <p className="muted">{isGlobal ? "直接提问，或描述任务让 AI 匹配项目和助手。" : "已选定项目，可随时切回全局统筹。"}</p>}
+      {!id && <p className="muted">{isGlobal
+        ? pinnedProject ? `已指定「${pinnedProject.name}」${pinnedExecutable ? "，可以交给助手执行。" : "，当前仅可查看。"}`
+          : executableGlobalIds.length ? "说说你的目标，AI 会自动匹配已授权的项目和助手。" : validProjects.length
+            ? "可以直接提问。让助手执行任务前，请先授权项目。"
+            : "可以直接提问，或添加一个项目，让助手帮你处理任务。"
+        : mode === "smart" ? "已开启智能执行，助手可以在当前项目中处理任务。" : currentProject
+          ? "当前仅聊天。切换到「智能执行」后，助手可以处理项目任务。"
+          : "当前仅聊天。选择项目后可以开启智能执行。"}</p>}
       {conversation ? <>
         <span>{currentProject?.name ?? (conversation.global?.unified ? "全局统筹" : conversation.global ? "全局会话" : conversation.projectId ? conversation.projectId + "（原项目）" : "普通聊天")}</span>
         {title === null ? <button type="button" onClick={() => setTitle(sidebarTitle ?? conversation.title)}>重命名</button> :
@@ -482,7 +525,7 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
         onClick={() => setPicker(true)}>
         <ChoiceIcon size={16} /><strong>{modeLabel}</strong><span>{selectionLabel}</span><ChevronDown size={14} />
       </button>}
-      <textarea aria-label="会话消息" placeholder={id ? (isGlobal ? "继续对话、提出跨项目任务或查询进度…" : "继续对话…") : "输入问题或任务，Shift + Enter 换行"} maxLength={4000} value={message}
+      <textarea aria-label="会话消息" placeholder={id ? (isGlobal ? "继续对话、提出跨项目任务或查询进度…" : "继续对话…") : "提个问题，或说说你想完成的任务…"} maxLength={4000} value={message}
         onChange={(event) => setMessage(event.target.value)}
         onKeyDown={event => {
           if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -490,17 +533,19 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
           if (!pending && !draft && !event.repeat) send();
         }} />
 
-      {staleTarget && <small role="alert" className="workspace-warning">项目工作区已变更或暂不可用，请重新选择项目。</small>}
+      {unresolved && !projects.length && <small role="status" className="workspace-warning">等待项目加载。若项目不可用，请重新选择。</small>}
+      {staleTarget && !(unresolved && !projects.length) && <small role="alert" className="workspace-warning">项目工作区已变更或暂不可用，请重新选择项目。</small>}
       {!draft && isGlobal && <div className="compose-options">
         <label className="compose-choice workspace-choice" data-bound={!!pinnedProject} title={pinnedProject ? "本次指定项目：" + pinnedProject.name : "由统筹 AI 自动匹配项目"}>
           <Folder size={16} aria-hidden="true" />
-          <span aria-hidden="true">{pinnedProject ? pinnedProject.name : "自动匹配项目"}</span>
+          <span aria-hidden="true">{missingPin ? "重新选择项目" : pinnedProject ? pinnedProject.name : "自动匹配项目"}</span>
           <ChevronDown size={13} aria-hidden="true" />
-          <select aria-label="统筹目标项目" value={pinnedProject?.id ?? ""} disabled={busy} onChange={(event) => {
+          <select aria-label="统筹目标项目" value={missingPin ? "!" : pinnedProject?.id ?? ""} disabled={busy} onChange={(event) => {
             setChoice(undefined);
             setGlobalTier("");
             setGlobalTarget(event.target.value);
           }}>
+            {missingPin && <option value="!" disabled>重新选择项目</option>}
             <option value="">自动匹配项目</option>
             {visibleGlobalProjects.map(({ id, name }) => <option value={id} key={id}>
               {name}{executableGlobalIds.includes(id) ? "" : "（仅可见）"}
@@ -533,7 +578,7 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
             const value = event.target.value;
             setChoice(undefined);
             if (value === "__global__") { setManualMode(false); setTarget(undefined); setPolicy("chat"); return; }
-            setTarget(projects.find(project => project.id === value));
+            setTarget(projects.find(project => project.id === value) ?? null);
             setPolicy("chat");
           }}>
             {staleTarget && <option value="!" disabled>请重新选择工作区</option>}
@@ -547,6 +592,20 @@ export function ConversationPanel({ csrf, id, initialProject, sidebarTitle, task
       <button type="submit" aria-label={draft && !busy ? "重试发送" : "发送消息"}
         disabled={busy || pending || staleTarget || (staleChoice && !draft) || (!message.trim() && !draft)}>{draft && !busy ? "重试发送" : <ArrowUp size={19} />}</button>
     </form>}
+    {!id && !draft && <div className="starters">
+      <div className="starter-caption"><span>从示例开始</span><span>Enter 发送 · Shift + Enter 换行</span></div>
+      <div className="starter-list">
+        {starters.map(({ icon: Icon, title, note, prompt }) => <button type="button" key={title}
+          title="将示例添加到输入框，可编辑后发送" disabled={busy || message.length + prompt.length + 1 > 4000}
+          onClick={() => {
+            setMessage(old => old ? old + "\n" + prompt : prompt);
+            composer.current?.querySelector("textarea")?.focus();
+          }}>
+          <span className="starter-icon"><Icon size={19} /></span>
+          <strong>{title}</strong><small>{note}</small><ArrowUpRight size={16} aria-hidden="true" />
+        </button>)}
+      </div>
+    </div>}
     {pickerProject && picker && <ExecutionPicker key={pickerProject.scope} project={pickerProject}
       act={(path, body) => api(path, { csrf, body })} changed={reloadProjects} selected={choice}
       choose={value => { setChoice(value); setPicker(false); }} close={() => setPicker(false)} />}

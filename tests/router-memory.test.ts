@@ -215,3 +215,25 @@ test("sidebar edits survive restart, preserve run links and exclude deleted conv
     assert.throws(() => store.editSidebarTask(independent, "误恢复"), /已删除/);
   } finally { store.close(); }
 });
+
+test("sidebar cursor preserves ties, visibility and case-insensitive search", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "router-sidebar-"));
+  const store = openRouterMemory(home);
+  t.after(async () => {
+    store.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  const raw = new DatabaseSync(join(home, "router-memory", "router-memory.sqlite"));
+  try {
+    raw.exec(`INSERT INTO router_sessions(id,title,created,updated,archived) VALUES
+      ('a','Api',1,5,NULL),('b','Docs',1,5,NULL),('c','API',1,5,NULL),
+      ('d','hidden',1,4,NULL),('e','archived',1,3,3),('f','deleted',1,2,2),('0','older',1,1,NULL);
+      INSERT INTO router_sidebar(item,deleted) VALUES ('hidden:d',1),('chat:f',1);`);
+  } finally { raw.close(); }
+  const ids = (cursor: string, search = "", archived = false) =>
+    store.list(5, cursor, search, archived).map(item => item.id);
+  assert.deepEqual(ids(""), ["a", "b", "c", "0"]);
+  assert.deepEqual(ids("b"), ["c", "0"]);
+  assert.deepEqual(ids("", "api"), ["a", "c"]);
+  assert.deepEqual(ids("", "", true), ["d", "e"]);
+});

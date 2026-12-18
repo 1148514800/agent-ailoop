@@ -1,5 +1,7 @@
 # Agent Autoloop Console
 
+[新版工作台预览与性能复核](docs/CONSOLE_REVIEW.md) · [手机界面](docs/screenshots/workspace-mobile.png)
+
 **v1.0.0 RC2** 增加 Hub 维护门禁、升级事实连续性核对和加密备份改进。 [RC2 验收报告](docs/V1.0.0_RC2_REPORT.md) · [安装](docs/INSTALLATION.md) · [服务管理](docs/SERVICE_MANAGEMENT.md) · [备份升级](docs/BACKUP_AND_UPGRADE.md) · [验收报告](docs/V1.0.0_REPORT.md)
 
 **统筹模型负责理解与分配，Harness 负责规划、实施和验证。** 默认新建会话即进入全局统筹模式，用户可直接聊天或提出跨项目任务，统筹模型结合项目名称、项目描述与历史上下文自主匹配项目，程序按统一项目授权与 Fast / Strong 机制选择助手、模型与思考强度。也可在输入框随时手动指定项目与档位，或从项目菜单创建单项目会话。每个开发目标由接单的 Harness 自主规划、实施与验证。见[架构边界](docs/SUPER_AGENT_ARCHITECTURE.md)、[全局统筹验收](docs/GLOBAL_COORDINATOR_REPORT.md)与[暂停补跑验收](docs/RC2_REPLAY_SAFETY_REPORT.md)。

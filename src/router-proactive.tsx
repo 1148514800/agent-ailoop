@@ -1,3 +1,4 @@
+import { ArrowUpRight, Bell, CircleAlert, CircleHelp, ClipboardCheck } from "lucide-react";
 import { usePolling } from "./live.ts";
 import { useState } from "react";
 import type { InboxItem, ProactiveInput, ProactivePage, ProactivePolicy } from "../shared/router-proactive.ts";
@@ -162,16 +163,26 @@ export function ProactiveWork({ csrf, projects, open }: { csrf: string; projects
 }
 
 export function RouterInbox({ cards }: { cards: Card[] }) {
-  const { data: items = [], error } = usePolling<InboxItem[]>("/router/conversations/inbox", 5000);
-  const labels: Record<InboxItem["group"], string> = { confirm: "待确认", exception: "执行异常", unknown: "结果待核对", notification: "通知" };
-  return <section className="conversation-panel" aria-label="待处理事项">
+  const { data: items, error } = usePolling<InboxItem[]>("/router/conversations/inbox", 5000);
+  const groups = [
+    ["confirm", "待确认", ClipboardCheck], ["exception", "执行异常", CircleAlert],
+    ["unknown", "结果待核对", CircleHelp], ["notification", "通知", Bell],
+  ] as const;
+  return <section className="conversation-panel inbox" aria-label="待处理事项">
     <header><h1>待处理事项</h1><a href="#router?global=proactive">主动工作</a></header>
     {error && <p role="alert">{error}</p>}
-    {Object.entries(labels).map(([group, label]) => <div key={group}>
-      <h2>{label}</h2>
-      {cards.filter((card) => card.state === "open" && (group === "confirm" ? card.kind === "ask" : group === "notification" && card.kind === "notice"))
-        .map((card) => <p key={card.id}><a href={"#approvals/" + card.id}>{card.title}</a></p>)}
-      {items.filter((item) => item.group === group).map((item) => <p key={item.id}><a href={item.href}>{item.title}</a></p>)}
-    </div>)}
+    {!items && !error && <p role="status">正在读取待处理事项…</p>}
+    {groups.map(([group, label, Icon]) => {
+      const entries = [
+        ...cards.filter(card => card.state === "open" && (group === "confirm" ? card.kind === "ask" : group === "notification" && card.kind === "notice"))
+          .map(card => ({ id: "card:" + card.id, title: card.title, href: "#approvals/" + card.id })),
+        ...(items?.filter(item => item.group === group) ?? []),
+      ];
+      return <div key={group} className="inbox-group">
+        <div className="inbox-title"><h2><Icon size={18} />{label}</h2>{items && <span>{entries.length} 项</span>}</div>
+        {entries.map(item => <a key={item.id} href={item.href}>{item.title}<ArrowUpRight size={15} /></a>)}
+        {items && !entries.length && <p className="muted">暂无{label}</p>}
+      </div>;
+    })}
   </section>;
 }

@@ -41,13 +41,24 @@ export const factLabels: Record<string, string> = {
   tell: "创建卡片", key: "访问权限变更", removeKey: "访问权限撤销",
 };
 
+// The console normally uses a single Hub timezone. Bound the cache across Hub switches.
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
 export function fmtDate(value: string | number | null | undefined, tz: string, format: "full" | "short" | "time" = "short") {
-  if (value == null || !Number.isFinite(new Date(value).getTime())) return "—";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: tz, hourCycle: "h23",
-    ...(format === "full" ? { year: "numeric", month: "2-digit", day: "2-digit" } : format === "short" ? { month: "2-digit", day: "2-digit" } : {}),
-    hour: "2-digit", minute: "2-digit", ...(format === "short" ? {} : { second: "2-digit" }),
-  }).format(new Date(value));
+  if (value == null) return "—";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "—";
+  const key = format + ":" + tz;
+  let formatter = dateFormats.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: tz, hourCycle: "h23",
+      ...(format === "full" ? { year: "numeric", month: "2-digit", day: "2-digit" } : format === "short" ? { month: "2-digit", day: "2-digit" } : {}),
+      hour: "2-digit", minute: "2-digit", ...(format === "short" ? {} : { second: "2-digit" }),
+    });
+    if (dateFormats.size >= 12) dateFormats.clear();
+    dateFormats.set(key, formatter);
+  }
+  return formatter.format(date);
 }
 
 export const amount = new Intl.NumberFormat("zh-CN");
